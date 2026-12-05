@@ -64,11 +64,49 @@ static VkPhysicalDevice choose_device(VkInstance instance, bool software_control
     return selected;
 }
 
+static void probe_wsi(VkPhysicalDevice gpu) {
+    uint32_t count = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL));
+    VkExtensionProperties *extensions = calloc(count ? count : 1, sizeof(*extensions));
+    if (!extensions) {
+        perror("calloc");
+        exit(1);
+    }
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, extensions));
+    const char *names[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                           VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                           VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        bool found = false;
+        for (uint32_t j = 0; j < count; j++) {
+            if (strcmp(names[i], extensions[j].extensionName) == 0) {
+                found = true;
+                break;
+            }
+        }
+        printf("%s=%s\n", names[i], found ? "yes" : "no");
+    }
+    free(extensions);
+
+    VkPhysicalDeviceExternalSemaphoreInfo info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    VkExternalSemaphoreProperties sync = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    vkGetPhysicalDeviceExternalSemaphoreProperties(gpu, &info, &sync);
+    printf("sync_fd_importable=%s sync_fd_exportable=%s\n",
+           (sync.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) ? "yes" : "no",
+           (sync.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) ? "yes" : "no");
+}
+
 int main(int argc, char **argv) {
-    bool control = argc == 2 && strcmp(argv[1], "--software-control") == 0;
+    bool wsi = (argc == 2 || argc == 3) && strcmp(argv[1], "--wsi-probe") == 0;
+    bool control = (argc == 2 && strcmp(argv[1], "--software-control") == 0) ||
+                   (wsi && argc == 3 && strcmp(argv[2], "--software-control") == 0);
     bool victim = argc == 2 && strcmp(argv[1], "--kill-in-flight") == 0;
-    if (argc != 1 && !control && !victim) {
-        fprintf(stderr, "Usage: %s [--software-control | --kill-in-flight]\n", argv[0]);
+    if ((argc != 1 && !control && !victim && !wsi) || (argc == 3 && !control)) {
+        fprintf(stderr, "Usage: %s [--software-control | --kill-in-flight | --wsi-probe [--software-control]]\n",
+                argv[0]);
         return 2;
     }
     const uint64_t start = now_ns();
@@ -77,6 +115,11 @@ int main(int argc, char **argv) {
     VkInstance instance;
     VK_CHECK(vkCreateInstance(&ci, NULL, &instance));
     VkPhysicalDevice gpu = choose_device(instance, control);
+    if (wsi) {
+        probe_wsi(gpu);
+        vkDestroyInstance(instance, NULL);
+        return 0;
+    }
     uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, NULL);
     VkQueueFamilyProperties *families = calloc(count, sizeof(*families));

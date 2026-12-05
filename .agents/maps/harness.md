@@ -95,6 +95,7 @@ Android builds `android/build`, rootfs fetching `android/setup`, kernel run/cons
 
 - `tests/survey/gpu/` contains the native Vulkan Android instrumentation probe and an ARM64
   distribution fixture builder. The compute sample checks each shader result and reports stage timings.
+  Its `--wsi-probe` mode reports guest presentation-related Vulkan extensions and SYNC_FD capabilities.
   The DRM lifetime sample exercises shared mapping access after GEM close, fd close and fork.
 
 - `survey` keeps a store with 36 packages (network needed to build it; one whose creation did not

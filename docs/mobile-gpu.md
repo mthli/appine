@@ -12,6 +12,22 @@ For a short command that requires the hardware GPU, prefix the command with `app
 
 The tested workload uses ordinary storage buffers, a compute shader and a fence. Window presentation, OpenGL, OpenCL, external image sharing and PRIME fd exchange require additional interfaces.
 
+## Probe guest presentation capabilities
+
+Build the compute fixture as described under [Reproduce](#reproduce), then run
+`appine-gpu /tmp/compute --wsi-probe` in the fixture guest. The probe queries device
+extensions and binary semaphore SYNC_FD capabilities without creating a surface.
+To compare with Lavapipe, run `/tmp/compute --wsi-probe --software-control`.
+
+On Debian trixie with Mesa 25.0.7 and an Adreno 825, the Venus guest device reported
+`VK_KHR_swapchain=no`, `VK_KHR_external_memory_fd=no` and
+`VK_EXT_external_memory_dma_buf=no`. The compute fixture verified all 65,536 words
+on the same device. Mesa 25.0.7's Venus WSI advertises the swapchain extension only
+when it detects compatible external memory and renderer-side semaphore SYNC_FD
+import. The probe reports guest capabilities. Guest semaphore support by itself
+does not establish that the renderer meets the WSI requirements or that a particular
+surface can present.
+
 ## How a submission reaches the phone
 
 1. When Vulkan GPU is enabled in Settings, the private Android `:venus` service tests Vulkan export, reimport, GPU copy, fence completion and CPU readback at machine startup. Appine registers `/dev/dri/renderD128` (226:128, mode 0666) and the platform device in sysfs when the probe and mapper initialization succeed. When the toggle is off (the default) or in the CLI, Appine starts without a renderer and skips the `:venus` probe. Both packaged libdrm versions inspect `/sys/dev/char/226:128/device/drm`, its sibling `subsystem` link and the device's `uevent`.
