@@ -1588,10 +1588,17 @@ netns = "host"
         progress: (Long, Long) -> Unit = { _, _ -> },
         cancelled: () -> Boolean = { false },
     ) {
-        val download = distro.download ?: return
+        val download = effectiveDownload(context, distro) ?: return
         val tarball = tarball(context, distro)
         if (tarball.length() == download.size && sha256(tarball) == download.sha256) return
         fetch(download, tarball, cancelled, progress)
+    }
+
+    /** The distro's download with the configured GitHub proxy URLs, followed by direct fallback. */
+    private fun effectiveDownload(context: Context, distro: Distro): Download? {
+        val base = distro.download ?: return null
+        val urls = base.urls.flatMap { GithubProxy.urls(context, it) }.distinct()
+        return if (urls == base.urls) base else base.copy(urls = urls)
     }
 
     /**
