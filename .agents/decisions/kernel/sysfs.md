@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/sysfs"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on kernel/sysfs made before it was split from kernel/procfs keep their `kernel/procfs` tags and live in `.agents/decisions/kernel/procfs.md`: D14, D29, D42 and the sysfs parts of D2, D3, D9, D25 and D31.
 
@@ -55,6 +55,14 @@
 - **Tradeoffs**: Relies on three focused `netdev` lookup entry points rather than one generic `Interface`-cloning helper.
 - **Watch out**: Non-UTF-8 virtual bridge port names in `SysBrif` now preserve raw bytes directly in symlink targets instead of lossy UTF-8 formatting.
 - **Source**: b0e174f1
+
+### D7: Host CPU sysfs file visibility is cached per guest CPU in a process-wide tri-state table
+
+- **What**: Cache per-`(guest CPU, HOST_CPU_FILES index)` visibility as `UNKNOWN`/`ABSENT`/`PRESENT` `AtomicU8` entries in `HOST_CPU_PRESENT` via binary search over `HOST_CPU_FILES`, probing each entry at most once through `appine_hal::cpu_sysfs_readable`.
+- **Why**: Walking `/sys/devices/system/cpu/cpu<n>/` previously ran uncached host probes for all 68 `HOST_CPU_FILES` entries during both `readdir` and follow-up `lookup` calls.
+- **Tradeoffs**: Assumes host CPU sysfs attribute presence and SELinux readability remain unchanged for the lifetime of the process.
+- **Watch out**: Hot-plugged CPUs whose `cpufreq/` files appear or disappear at runtime retain their first-probed visibility until restart.
+- **Source**: 870c9810
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/process"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D13 were seeded by hand from the retired design
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D13 were seeded by hand from the retired design
 > doc §6 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -95,7 +95,7 @@
 - **D75** — `Fast` caches namespace-translated `ns_tgid`, `ns_ppid`, `ns_tid`, `uid`, `euid`, `gid` and `egid` for BKL-free read-only ID syscalls gated by `fast_epoch`, so every mutation to creds, tids, live `ThreadGroup::ppid` or `uid_map`/`gid_map` must call `fast_changed()` (a1fe8a19, de152464)
 - **D76** — `TaskSync` is 64-byte aligned, non-sleeping fast syscalls stay `InGuest` (skipping `KernelEntry`, `in_guest` toggling, `resume_checks` and TLB reloads; single-stepped tasks must still `Fallback`), full guest entry uses relaxed `in_guest` plus a `SeqCst` fence, and `post_syscall_sweeps` is dirty-flag gated so every producer must set its dirty flag (da5ba1ef)
 - **D77** — `Bkl::drop` skips `bug::catch` when `has_closed()` and `has_pending_wakeups()` are false, retains cleared `PENDING` capacity after `flush_wakeups`, and isolates `Hold::held` on its own 64-byte cache line ahead of `HoldInfo` (keep `kernel/bug` synchronized) (de152464)
-- **D78** — `Machine::wait_deadline` resolves at most one optional `wake::Object` lazily under the BKL only when blocking (with `read_console_run_state` backing console timeouts); generalize back to a slice if a future `Machine` helper waits on multiple objects (2f321b12)
+- **D78** — `Machine::wait_deadline` resolves at most one optional `wake::Object` lazily under the BKL only when blocking (console reads now bypass the BKL per D92); generalize back to a slice if a future `Machine` helper waits on multiple objects (2f321b12)
 
 ## Active (full detail)
 
@@ -230,6 +230,30 @@
 - **Watch out**: Keep cache invalidation acquiring only the leaf `HOST_INTERFACES` mutex before locking the BKL so lock ordering stays acyclic.
 - **Source**: b0e174f1
 
+### D91: `Fast::paths` runs for all initial-user-namespace credentials while `faccessat` stays gated on `searches_all`
+
+- **What**: Gate `Fast::new`'s `Paths` snapshot on `cred.in_init_user_ns()` (added on `Cred`), pass `self.eaccess_cred` into `Cached::{stat,readlink}`, and keep `Paths::faccessat` falling back to the BKL whenever the chosen `CachedCred` lacks `searches_all()`.
+- **Why**: Gating `Fast::paths` on `cred.searches_all()` forced every non-root `newfstatat`, `statx`, and `readlinkat` onto the BKL, slowing cold traversals under non-root accounts by ~30%.
+- **Tradeoffs**: Processes in child user namespaces and non-root `faccessat`/`faccessat2` calls still fall back to the BKL.
+- **Watch out**: Every future credential or user-namespace mutation affecting `in_init_user_ns()`, `fsuid`, or capabilities must call `fast_changed` so `Fast::refresh` rebuilds `Paths`.
+- **Source**: 52f254c5
+
+### D92: Lock-free console reads and BKL-free foreground TTY writes coordinate through `Shared` and `FastPipeGate`
+
+- **What**: Store `consoles_out` (`RwLock<BTreeMap<u32, Arc<TtyOutput>>>`), `console_meta_epoch`, and `shutting_down` on `Shared` so `Machine::read_console*` drains via `TtyOutput::read_blocking` (taking the BKL only on epoch mismatch or `guest_waiting`), and extend `Fast` with `ttys` and cached `pgid` under `FastPipeGate` + `FdTable::pipe_epoch` for BKL-free foreground slave `write`/`writev` (staging up to 8 iovecs / 4096 B on stack) while bumping `console_meta_changed()`/`fast_changed()` on lifecycle and termios mutations.
+- **Why**: Host console reads previously acquired the BKL on every drain via `Machine::wait_deadline`, and ordinary foreground guest TTY writes always serialized on the BKL.
+- **Tradeoffs**: `Fast::tty_writev` stages up to 4096 B on stack before entering `FastPipeGate` so user faults never happen inside the gate, and larger or special writes fall back to the BKL.
+- **Watch out**: Missing a `console_meta_changed()` or `fast_changed()` call on a future process-group, session, exec, or comm mutation will serve stale `ConsoleRead` metadata or stale cached `pgid` until the next invalidation.
+- **Source**: 3fb3c170
+
+### D93: Lock-free console reads isolate panics via `Machine::on_console_unlocked` and test hooks wake parked consoles
+
+- **What**: Wrap `Machine::read_console` and `Machine::read_console_run_state` in `Machine::on_console_unlocked` (catching panics without the BKL and acquiring it only on unwind to close the console, removing the duplicate inner `on_console` from `refresh_console_meta`), and add debug/`test-hooks`-only `Kernel::wake_all_consoles` cloning `consoles_out` values before waking them.
+- **Why**: Moving `Machine::read_console*` off the BKL dropped `bug::host_call` containment and console hangup-on-panic isolation, and `Kernel` had no non-closing way to wake parked console readers for test hooks.
+- **Tradeoffs**: Introduces a second console containment helper (`on_console_unlocked`) alongside the BKL-held `on_console`.
+- **Watch out**: Any future lock-free `Machine` console method must wrap itself in `on_console_unlocked` to preserve console hangup-on-panic isolation.
+- **Source**: 9e8077b7
+
 ## Superseded
 
 - ~~Deadlines stay plain `Instant`s (D15 in part, 96cd8bd)~~ → replaced by **D19** in 63b9e59 (2026-11-07)
@@ -246,3 +270,4 @@
 - ~~Recording `TaskSync::KernelEntry` on non-sleeping fast-path syscalls (D55 in part, f1212d8)~~ → narrowed by **D76** in da5ba1ef (2026-11-27, no SUPERSEDES declared).
 - ~~Keeping `Hold::held` and `HoldInfo` on one 64-byte cache line (D38 in part, 64a6107) and entering `bug::catch` unconditionally on every `Bkl::drop` (D63 in part, 15347732)~~ → refined by **D77** in de152464 (2026-11-27, no SUPERSEDES declared).
 - ~~Clearing an anonymous VMA name on an empty string and checking its address range before reading the name (3dbd72b8)~~ → replaced by **D84** in 44857822 (2026-12-02)
+- ~~BKL-guarded `Machine::wait_deadline` console read path (D78 in part, 2f321b12)~~ → replaced by **D92** in 3fb3c170 (2026-12-05)

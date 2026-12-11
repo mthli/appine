@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/service"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D6 were seeded by hand from the retired design
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D6 were seeded by hand from the retired design
 > doc §11.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -209,13 +209,13 @@
 - **Watch out**: Relies on nothing deleting `/var/lib/appine/openrc-setup-done` between `prepareStart` and `Native.start`.
 - **Source**: 641769ab
 
-### D40: `saveTabs` captures transcripts on the worker and runs before `trimMemory` on memory pressure
+### D40: `saveTabs` runs on the worker, defers during active output, and foreground trims spare the visible tab
 
-- **What**: `saveTabs()` captures only the live session list and `unshown` restored records (`s.tab == 0L`) on the main thread, calls `session.takeTranscript()` alongside `consoleCwd` and `snapshotOf` on `worker` in one pass, and `onTrimMemory()` enqueues `saveTabs()` before `trimMemory()`.
-- **Why**: Calling `VtSession.transcriptText` on the main thread synchronously decompressed cold scrollback pages under `Tab.term`, and running `trimMemory()` before `saveTabs()` re-inflated pages just queued for `compressAll()`.
-- **Tradeoffs**: A process kill while the worker queue is backed up leaves an in-flight transcript save unwritten, matching `cwd`, snapshots, and `Tabs.save`.
-- **Watch out**: Serialization latency on the service worker remains shared across save and trim operations.
-- **Source**: 2f321b12
+- **What**: `saveTabs()` captures live sessions and unshown restored records on main and reads transcripts, cwds and snapshots on `worker`, `PeriodicSaveGate` defers minute `periodicSave` by 5 s up to 30 s while a visible tab had output within 1 s, and `onTrimMemory()` enqueues `saveTabs()` before `trimMemory(includeCurrent = false)` so foreground trims exclude `current.tab` from synchronous `compressAll()` while hidden trims compress all tabs.
+- **Why**: Main-thread transcript decompression, undelayed minute snapshots, and foreground `compressAll()` could stall active scrolling output under `Tab.term` or re-inflate pages queued for compression.
+- **Tradeoffs**: A process kill during a 5–30 s output burst deferral or backed-up worker queue can lose up to 30 s of additional scrollback, and foreground memory pressure relies on incremental `vt-compress` for the visible tab.
+- **Watch out**: Serialization latency on the service worker stays shared across save and trim operations, and Android 13 and earlier foreground pressure depends on incremental `vt-compress` reclaiming cold pages touched by `saveTabs()`.
+- **Source**: 2f321b12, 870c9810
 
 ### D41: Port mappings and the phone’s LAN address are queried together
 
@@ -232,6 +232,30 @@
 - **Tradeoffs**: Background tabs also receive theme changes, and four internal helpers centralize normalization, night overrides, light-mode resolution and activity recreation.
 - **Watch out**: Direct preference writes bypass the service setter and its live updates.
 - **Source**: 4976b6f2, 3ddcc3bb
+
+### D43: Default English keyboard preference is persisted in `Settings` and broadcast by the service
+
+- **What**: Store `english_keyboard` (default `false`) in `Settings` and expose `englishKeyboard` and `setEnglishKeyboard` on `TerminalService` calling `settingsChanged()`, matching `fillWide` and `showTabList`.
+- **Why**: Centralizing terminal preferences in `Settings` and broadcasting through `TerminalService` lets active activities apply changes immediately without a second store.
+- **Tradeoffs**: Adds another boolean entry to the `settings` shared preferences file and service API surface.
+- **Watch out**: Direct writes to `Settings.setEnglishKeyboard` bypassing `TerminalService` skip `settingsChanged()`.
+- **Source**: 30970360
+
+### D44: Backups run on `appine-backup` with wake lock, 0–99% streaming progress, finalizing phase, and leftmost Cancel
+
+- **What**: `TerminalService` owns `BackupJob`/`BackupKind` (`canExport`/`canImport`/`startExport`/`startImport`/`cancelBackup`) on `appine-backup` with `ServiceLifecycle.wantsWakeLock(..., backup)` across all `RunPolicy` values, puts `ACTION_CANCEL_BACKUP` ahead of Exit all on ongoing notification id 1 while `canCancel`, caps streaming progress at 99% before entering a non-cancellable `backup_finalizing` phase, shows `restarting` before `startOrImport()`, attempts `DocumentsContract.deleteDocument` on export cancel/failure, and clears login/tabs and revokes document grants on import success.
+- **Why**: Backups require stopping the guest cleanly, staying awake with screen off, showing truthful progress and safe cancellation order on notification id 1, and automatically restarting the guest afterward.
+- **Tradeoffs**: All guest sessions and services stop during both export and import, `PARTIAL_WAKE_LOCK` stays held even under `RunPolicy.SLEEP`, Exit all temporarily shifts to slot 1 while a backup is cancellable, and Cancel hides once uninterruptible post-stream validation/sync/swap begins.
+- **Watch out**: Cloud or third-party SAF providers may ignore `DocumentsContract.deleteDocument` or omit `OpenableColumns.SIZE`, and notification action ordering and truncation on narrow screens, Privacy mode, and non-English/Chinese locales still need device verification.
+- **Source**: 7c8c57c9, 0e8b2b24
+
+### D45: Pending service notices carry a toast presentation flag
+
+- **What**: Wrap pending service messages in `TerminalService.Notice(text, toast = false)` delivered via `tell`/`takeNotice`, passing `toast = true` only for `finishBackup` while keeping dialogs for distro-switch and setup failures.
+- **Why**: Backup outcomes should appear as non-blocking toasts without giving up single-slot deferred delivery across backgrounding or privacy lock.
+- **Tradeoffs**: Toast and dialog notices share one pending slot, so a newer notice arriving while the UI is detached overwrites an unconsumed earlier one.
+- **Watch out**: Future callers of `tell(..., toast = true)` share these single-slot deferral semantics and cannot rely on queuing multiple toasts while backgrounded.
+- **Source**: 8ec2095f
 
 ## Superseded
 
@@ -256,3 +280,5 @@
 - ~~Starting a post-import mirror thread and joining it on replacement~~ → replaced by **D25** in 568b6a48 (2026-11-24)
 - ~~Reducing background Kitty image storage only under memory pressure~~ → replaced by **D4** in 19e8be6f (2026-11-25)
 - ~~Fail startup on per-start container or bash-startup store write errors (D17 in 0eb9e19, D34 in 9f3e93ed)~~ → replaced by **D37** in 12ac97cf (2026-11-26)
+- ~~Unconditional foreground `compressAll()` on `onTrimMemory` and undelayed minute `periodicSave` (D40 in 2f321b12)~~ → replaced by **D40** in 870c9810 (2026-12-05)
+- ~~Reporting 0–100% streaming progress without a finalizing phase and placing `ACTION_CANCEL_BACKUP` after Exit all on ongoing notification id 1 (7c8c57c9)~~ → replaced by **D44** in 0e8b2b24 (2026-12-09, implicit refinement)

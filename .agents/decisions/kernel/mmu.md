@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mmu"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Soft-MMU decisions made before kernel/mmu was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D1, D13, D16, D39 and the page-table half of D4.
 
@@ -175,7 +175,16 @@
 - **Watch out**: Preserves correctness only while every `group.disk_sources` entry was already registered in `DbtDiskCache::tracked` by its inserting member and `members > 1` always keeps `prune = false`.
 - **Source**: d5a7dd75
 
+### D22: `kernel/mmu` narrows to soft-MMU and `mm.rs` hooks after splitting `kernel/dbt-cache`
+
+- **What**: `kernel/mmu` narrows to `mmu.c`, the soft-TLB and `mm.rs` (`Consistency and code`, entry population, shootdowns/quiescing, in-memory code groups and outbound `mm.rs` hooks into `kernel/dbt-cache`), moving `core/kernel/src/dbt_cache.rs` to `kernel/dbt-cache` and reducing `kernel/mmu.md` to 32,755 B (71.1%) under its `2026-11-27` `Verified` baseline.
+- **Why**: Adding persistent on-disk DBT template caching (`core/kernel/src/dbt_cache.rs`, 1,919 lines) pushed `kernel/mmu.md` to 81.4% of one read while `dbt_cache.rs` evolved mostly independently (25% co-change).
+- **Tradeoffs**: `mm.rs` disk-source eligibility and `CodeGroup::record_disk_sources` hooks stay in `kernel/mmu` while persistence policy lives in `kernel/dbt-cache`, so changes crossing that seam read both maps.
+- **Watch out**: Post-`2026-11-27` added-line drift on `kernel/mmu.md` is 29.2%, so large future edits to `Consistency and code` will require a full map refresh.
+- **Source**: f89d75eb
+
 ## Superseded
 
 - ~~128 MiB / 256-file DBT disk cache budget (D16 in part, b661cf60)~~ → replaced by **D19** in dd20574e (2026-12-03)
 - ~~512-entry persisted LRU cap for warm-pool DBT cache tracking (D18 in part, 2405d40e)~~ → replaced by **D19** in dd20574e (2026-12-03)
+- ~~Placing `core/kernel/src/dbt_cache.rs` under `kernel/mmu` (D16 in part, b661cf60)~~ → replaced by **D22** and `kernel/dbt-cache` **D1** in f89d75eb (2026-12-04)

@@ -2,19 +2,19 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cow"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on kernel/cow made before it was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D6, D10, D11, D19, D24, D25 and the fork/copy-on-write parts of D15, D16, D18, D20, D22, D31 and D39.
 
 ## Active
 
-### D1: Fork and page-granular copy-on-write have a dedicated module
+### D1: Fork and copy-on-write have a dedicated module
 
-- **What**: kernel/cow owns the `fork` section (`Mm::fork`, `commit_too_big`, `carve`, `spare_below`) and the `Copy-on-write` section (`MmRef`, `Loan`, `PageHasher`, `Loans`, `Runs`, `Borrowed`, `Cow` and CoW `impl Mm` methods except `kernel/mmu`'s `shootdown`) in `core/kernel/src/mm.rs`.
-- **Why**: Fork and page-granular copy-on-write (~820 lines across two contiguous sections of `mm.rs`) needed a focused map of their own.
-- **Tradeoffs**: Pre-split decisions remain in `.agents/decisions/kernel/mm.md`, and section boundaries inside `mm.rs` live in `.agents/MODULES.md`.
-- **Watch out**: Changes to `mprotect`, `munmap`, `mremap`, `MADV_DONTNEED`, `Mm::write`, futex writes or fork carving require reading `kernel/cow` alongside `kernel/mm` or `kernel/hostmem`.
-- **Source**: 610d623f
+- **What**: kernel/cow owns the `fork` section (`Mm::fork`, `commit_too_big`, `carve`, `spare_below`) and the `Copy-on-write` section (`MmRef`, `Loan`, `LoanTable`, `Loans`, `OwnerReturns`, `Runs`, `Borrowed`, `Cow`, `GuestExtent`, `LendingPlan`, `StagedLeaf` and CoW `impl Mm` methods including `copy_pinned_anon`, except `kernel/mmu`'s `shootdown` and `shootdown_users`) in `core/kernel/src/mm.rs`, verified against current source in `.agents/maps/kernel/cow.md`.
+- **Why**: Fork and copy-on-write across two contiguous sections of `mm.rs` needed a focused, source-verified map and an updated registry boundary after lazy-split extents replaced `PageHasher`.
+- **Tradeoffs**: Pre-split decisions remain in `.agents/decisions/kernel/mm.md`, section boundaries inside `mm.rs` live in `.agents/MODULES.md`, and the refreshed map grew to 17,335 B (37.6% of budget) to capture extent and rollback invariants.
+- **Watch out**: Changes to `mprotect`, `munmap`, `mremap`, `MADV_DONTNEED`, `Mm::write`, futex writes, `has_io_write_pins`, `shootdown`/`shootdown_users` or fork carving require reading `kernel/cow` alongside `kernel/mm`, `kernel/mmu` or `kernel/hostmem`.
+- **Source**: 610d623f, f89d75eb
 
 ### D2: Copy-on-write lending publishes only completed page-table transitions
 

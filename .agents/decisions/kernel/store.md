@@ -2,173 +2,44 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/store"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D9 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D9 were seeded by hand from the retired design doc
 > §8.1 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
-## Active
+## Constraint index (compressed active decisions)
 
-### D1: The rootfs is an inode store — SQLite for the namespace, one host file per regular file
-- **What**: Directories, names, inodes, symlinks, device nodes, xattrs and hardlinks live in SQLite; each regular file's data is `objects/<ino>`, opened by number relative to the objects directory.
-- **Why**: A real directory tree plus a metadata database (iSH fakefs style) was rejected: Android cannot create hardlinks, and keeping the tree and the database consistent across rename and unlink is hard. SQLite gives atomic metadata operations; it is bundled as the amalgamation (rusqlite `bundled`) because the NDK exposes no system SQLite.
-- **Tradeoffs**: Every metadata operation goes through SQLite; host tools cannot browse the rootfs as plain files.
-- **Watch out**: Objects must always be addressed by inode number, never by guest path.
-- **Source**: design review 2026-10-24 (§8.1, §15)
+> Full text of D1–D9, D11–D22: `git show 408a94cd4ca8d1c91fe5bcf3b07b1cec5f7253f2:.agents/decisions/kernel/store.md`
 
-### D2: Guest atime is stored separately from host object size and modification times
+- **D1** — Directories, names, inodes, symlinks, device nodes, xattrs and hardlinks live in bundled SQLite while each regular file's data is `objects/<ino>`, always addressed by inode number and never by guest path (design review 2026-10-24 §8.1, §15)
+- **D2** — Guest atime stays in SQLite with verified relatime freshness caching (excluding writable shared mappings and memfds), regular-file size and modification times come from the host object, and metadata updates that advance regular-file ctime touch the host object (design review 2026-10-24 §8.1, round 73; aeaffd4b, 30e5002e, 7a039c93, df6ee707, 1f99a1c4)
+- **D3** — Write transactions defer up to 5 ms with one savepoint per operation rolled back alone on error or panic, guest fsync/host sync/shared connections force immediate commits, and the timer thread must commit overdue transactions when idle (rounds 06, 32)
+- **D4** — Dentries (including negative ones), rows, symlink targets and listings are cached in memory with exact own-write invalidation and a shared `lock`-file commit counter bumped only after `COMMIT` to invalidate foreign readers (rounds 13, 25)
+- **D5** — A background reaper thread with its own connection runs PASSIVE WAL checkpoints while keeping the inline fallback when the WAL grows very large (round 111; lazy spawn refined in D28)
+- **D6** — Power-loss ordering mimics ext4 `data=ordered` with `auto_da_alloc`: normal commits do not sync, fsync/sync reach disk, rename-over flushes file data under the BKL before committing, and unlinked objects are deleted only after the unlinking commit is durable (round 198)
+- **D7** — Multiple connections share one store via shared `flock`s, a shared-mapped `lock` header (commit counter, users, uncommitted inode range) and `BEGIN IMMEDIATE`, disabling commit deferral while another connection is open (a crashed connection leaves `users` high until the next exclusive open) (rounds 32, 196, 197, 201)
+- **D8** — tmpfs mounts are detached directory trees backed by store objects rather than guest RAM, cleaned up on last unmount and at boot (round 117; ephemeral in-memory layer in D28)
+- **D9** — DocumentsProvider mutations decode only hexadecimal escapes, validate permitted interactive non-protected homes inside the mutation transaction, sync staged files, publish without replacing competing entries, and notify guest watchers only after commit (rounds 196, 197, 201; d5dbe29, 6e9bd7a7, f6a9510b, 4afada09)
+- **D11** — Exclusive boot cleanup locks before create or recovery using independent mapping and store lock descriptors, cleans in one transaction, clears the boot token, commits and syncs the WAL before unlinking orphans (retaining doomed objects on sync failure and restoring recovery state on error), and joins before downgrading (b8bf44c, 68b70897, 11c74fa5, 5772f924, be442caa, 2173fed5, 66bcd1b0, e3e6cb18; clean-open WAL sync skip in D28)
+- **D12** — `set_owner` takes `keep_sgid` from the syscall layer, clearing setgid when false or when the file is group-executable and clearing setuid for every caller (ce7d0d8, ab694aab)
+- **D13** — Store files read in execution order (`SCHEMA`, `struct Store`, sectioned `impl Store`, `Drop`, operations, shared state, cache, lock counters, reaper, errors/names in `store.rs`; path resolution last in `browse.rs`; `import_tar_gz` first in `import.rs`; host wrappers in JNI order in `lib.rs`) (27365c6)
+- **D14** — `create_anonymous` takes explicit uid and gid in the same creation transaction so memfds belong to their creator's fsuid/fsgid (kernel/vfs D27) (907b82b)
+- **D15** — `Store::link` returns `ENOENT` for ordinary link-count-0 rows after the directory check (kernel/vfs D28), with a transactional in-memory exception only for non-`O_EXCL` `O_TMPFILE` unnamed inodes rolled back alongside SQLite (c108be0, 65e10e36)
+- **D16** — `Stat::blocks` is an `Option<u64>` populated from host object `st_blocks` by `fill_from_host`/`fill_from_object` (falling back to size elsewhere) so `st_blocks` and tmpfs accounting follow host storage allocation (kernel/vfs D37) (5d7b936)
+- **D17** — Clone sharing and mappings select and lock the backing object in one write transaction, probe both clone endpoints, split before private mmap or provider writes, and release unused held objects only after scanning mappings, open descriptions, unsharing and inotify holders (df6ee70, 1f99a1c, 523ae8a9, f495f2cc, 68130f74, 11816722, d96f5d63)
+- **D18** — `appine_kernel::write_file` requires explicit new-file `uid` and `gid` parameters and delegates to `vfs::write_file_owned` (125f3d00)
+- **D19** — Savepoint rollback tracks and removes newly created host objects while clearing creation and replacement bookkeeping, and import and device-node setup each run in one transaction (0e02d7cd)
+- **D20** — Store handle lookup walks the acyclic parent chain to the fixed-point filesystem root and rejects unlinked inodes so handles against another tmpfs instance return stale (6fcaff37)
+- **D21** — Rootfs import validates capability versions and POSIX ACL encodings before storing supported security, trusted, user and ACL PAX extended attributes, skipping unsupported or malformed ones (6fcaff37)
+- **D22** — Removing a published object pins its host identity without following symlinks, reads `(dev, ino)` from the pin, and forgets writable-sharing state only after successful unlink while holding the pin until registry update completes (9163f493, 4768d932, 9951951a)
 
-- **What**: Keep guest atime in SQLite, seed it from legacy storage, and cache verified relatime freshness while using object metadata for regular-file size and modification times.
-- **Why**: Host reads and independent writers must not corrupt guest-visible access time.
-- **Tradeoffs**: Freshness caching requires a per-store epoch and writer tracking.
-- **Watch out**: Exclude writable shared mappings and memfds from the relatime cache, and touch the host object when a metadata update must advance regular-file ctime.
-- **Source**: design review 2026-10-24 (§8.1), round 73 (`73-timestamps`), aeaffd4b, 30e5002e, 7a039c93, df6ee707, 1f99a1c4
-
-### D3: Writes are deferred up to 5 ms in one transaction with a savepoint per operation
-- **What**: A write transaction stays open up to 5 ms; each operation is a savepoint that alone is rolled back on error or panic.
-- **Why**: A commit costs far more than the operation itself (package installs were dominated by per-operation commits); if the app is killed only the last few milliseconds are lost and the store stays at a consistent commit.
-- **Tradeoffs**: A failed commit loses every deferred operation in it; guest fsync, host sync and sharing with another connection force immediate commits.
-- **Watch out**: The timer thread must commit overdue transactions even when no further operation arrives.
-- **Source**: rounds 06 (`06-m4`, risk R5), 32 (`32-workloads-file-ops`)
-
-### D4: A metadata cache, invalidated across connections by a shared commit counter
-- **What**: Dentries (including negative ones), rows, symlink targets and listings are cached in memory; own writes invalidate precisely, and a foreign change of the counter in the `lock` file clears everything.
-- **Why**: Path lookup and stat dominated file-heavy workloads; the counter keeps several users of one store from reading stale data.
-- **Tradeoffs**: No eviction (cleared wholesale after a fill budget); readers without the BKL must fall back on any miss.
-- **Watch out**: The counter must be bumped only after `COMMIT`, so nothing older can be filled under a newer label.
-- **Source**: rounds 13 (`13-profiling`), 25 (`25-stat-without-bkl`)
-
-### D5: WAL checkpoints run on a background thread
-- **What**: A reaper thread with its own connection runs PASSIVE checkpoints; the committing thread only checkpoints when the WAL grows very large.
-- **Why**: SQLite's automatic checkpoint (two fsyncs) ran in the committing connection, usually under the BKL; on phone UFS/f2fs an fsync often takes milliseconds to tens of milliseconds, stalling every guest thread entering the kernel.
-- **Tradeoffs**: An extra thread and connection per store connection.
-- **Watch out**: Keep the inline fallback so the WAL cannot grow without bound.
-- **Source**: round 111 (`111-background-checkpoint`)
-
-### D6: Power-loss ordering mimics ext4 `data=ordered` with `auto_da_alloc`
-- **What**: Commits do not sync; fsync/sync really reach disk; files renamed over others are flushed before the rename commits; objects are deleted only after the unlinking commit is durable.
-- **Why**: Android kills apps routinely and phones lose power; a corrupted store (a `/bin/sh` that was not an ELF was once seen) would make the whole environment unusable, and programs like apk and editors rely on ext4's rename-over behaviour without calling fsync.
-- **Tradeoffs**: Rename-over commits flush data while holding the BKL.
-- **Watch out**: The crash test (`tests/crash`) only covers ext4 hosts.
-- **Source**: round 198 (`198-power-loss`)
-
-### D7: Several connections share one store through the `lock` file
-- **What**: Shared `flock`s, a shared-mapped header (commit counter, users, uncommitted inode range), `BEGIN IMMEDIATE`, no deferral while another connection is open, boot cleanup only with an exclusive lock.
-- **Why**: The app's DocumentsProvider must read and write the same store as the running kernel without stale or lost metadata.
-- **Tradeoffs**: Commits become immediate while the provider has a connection open.
-- **Watch out**: A crashed connection leaves `users` high, disabling deferral until the next exclusive open.
-- **Source**: rounds 32 (`32-workloads-file-ops`), 196 (`196-documents-read`), 197 (`197-documents-write`), 201 (`201-documents-notify`)
-
-### D8: tmpfs trees live in the store, not in memory
-- **What**: A tmpfs mount is a detached directory tree in the store whose files are ordinary objects, removed at the next boot if left over.
-- **Why**: bubblewrap builds its new root on a tmpfs, and keeping tmpfs data in host files avoids consuming the app's memory.
-- **Tradeoffs**: tmpfs is as fast as the store, not as RAM.
-- **Watch out**: Detached trees must be cleaned up when their last mount goes away and at boot.
-- **Source**: round 117 (`117-tmpfs`)
-
-### D9: Provider mutation validates the destination at publication
-
-- **What**: Decode only hexadecimal escapes, check the permitted home inside the mutation transaction, sync the staged file and publish without replacing a competing entry.
-- **Why**: A path or home can change during a slow copy.
-- **Tradeoffs**: Guest permission bits do not restrict the provider, but custom homes must belong to a validated interactive account outside protected roots.
-- **Watch out**: Notify guest watchers only after commit.
-- **Source**: rounds 196 (`196-documents-read`), 197 (`197-documents-write`), 201 (`201-documents-notify`); d5dbe29, 6e9bd7a7, f6a9510b, 4afada09
+## Active (full detail)
 
 ### D10: The inode store is a module of its own, below the VFS
-- **What**: kernel/store covers `vfs/store.rs`, `vfs/import.rs`, `vfs/browse.rs` and the host wrappers in `lib.rs` (the namespace and objects, deferred commits and power-loss ordering, the reaper and checkpoints, boot cleanup, the metadata cache, import and the browse API), with the VFS layer above it in kernel/vfs.
-- **Why**: The retired design doc's §8.1 described the store in prose that had drifted from the code.
-- **Tradeoffs**: The rationale lives only in this decisions file, and rounds keep § references to the design doc of their time.
-- **Watch out**: Current object-pinning, relatime and last-reference cleanup contracts are recorded in D2 and D17, and a clone can still require a whole-file copy.
-- **Source**: c5236a1 (bug list since updated by 907b82b, c108be0, df6ee70 and 1f99a1c), 68130f74, 30e5002e, d96f5d63
-
-### D11: Exclusive boot cleanup makes metadata durable before unlinking objects
-
-- **What**: Lock before create or recovery, clean in one transaction, clear the boot token, commit and sync the WAL unconditionally before unlinking orphans, then join before downgrading.
-- **Why**: A crash or failed sync can leave recoverable SQLite references to objects queued for deletion.
-- **Tradeoffs**: Exclusive opens incur a sync even when the unlink set is empty and the reaper may back off.
-- **Watch out**: Use independent mapping and store lock descriptors, retain doomed objects on sync failure and restore recovery state on error.
-- **Source**: b8bf44c, 68b70897, 11c74fa5, 5772f924, be442caa, 2173fed5, 66bcd1b0, e3e6cb18
-
-### D12: chown's setgid clearing is decided by the syscall layer
-- **What**: `set_owner` takes `keep_sgid` from its caller and clears setgid when it is false as well as when the file is group-executable, while setuid is still cleared for every caller. Writes and chown clear setgid according to group execute and the caller's authority to retain it.
-- **Why**: The store alone could not know the caller's group membership.
-- **Tradeoffs**: None.
-- **Watch out**: None known; the only other caller is a unit test.
-- **Source**: ce7d0d8, ab694aab
-
-### D13: Store files read in the order their code runs
-- **What**: store.rs runs constants and `SCHEMA`, then `struct Store` with `impl Store` right under it in sections (opening and boot cleanup, reads, changes, transactions and deferred commits, metadata cache, objects, connection) and its Drop, then operations, shared state, cache entries, the lock file's counters, reaper and checkpoints, errors and names; browse.rs ends with path resolution, import.rs starts with `import_tar_gz`, and lib.rs's host wrappers follow their JNI functions.
-- **Why**: The user wanted each Rust file to read in the order its code runs, as the Kotlin code does since a546fea; store.rs had no sections and kept `impl Store` hundreds of lines below its struct.
-- **Tradeoffs**: git blame on the moved lines points at this commit unless read with -M or an ignore-revs file; `remove_lost_objects` stays in boot cleanup although commit calls it too.
-- **Watch out**: Code appended at the end of `impl Store` or of a file drifts from this order.
-- **Source**: 27365c6
-
-### D14: memfds belong to their creator's filesystem ids
-- **What**: `create_anonymous` takes a uid and gid and writes them into the new row in the same transaction, and memfd_create passes the caller's fsuid and fsgid (kernel/vfs D27).
-- **Why**: Linux's memfd inode is owned by its creator, and root-owned memfds broke fchmod and ownership checks for every other user.
-- **Tradeoffs**: None known.
-- **Watch out**: None known.
-- **Source**: 907b82b
-
-### D15: Only a linkable unnamed inode can acquire its first name after creation
-- **What**: `Store::link` returns `ENOENT` for an ordinary row with link count 0, after the directory check, as Linux's `vfs_link` does (kernel/vfs D28). O_TMPFILE creates a transactional linkable exception for an unnamed inode unless O_EXCL was requested, with bookkeeping rolled back alongside SQLite.
-- **Why**: An nlink-0 inode's object is deleted after the next commit, so a new name would dangle and boot cleanup would never remove it.
-- **Tradeoffs**: The store tracks linkable unnamed files in memory and rolls that state back with failed transactions.
-- **Watch out**: None known.
-- **Source**: c108be0, 65e10e36
-
-### D16: st_blocks comes from the host object
-- **What**: `Stat::blocks` is an `Option<u64>` filled from the host object's st_blocks by `fill_from_host` and `fill_from_object` and `None` elsewhere, where the size stands in, and st_blocks and tmpfs accounting follow it (kernel/vfs D37).
-- **Why**: Now that holes are real holes in the host object, st_blocks and tmpfs accounting must follow the storage a file takes, which only the host object knows.
-- **Tradeoffs**: st_blocks varies with the host filesystem (APFS on a macOS development host frees zeroed ranges; f2fs keeps inline data).
-- **Watch out**: Hosts that report delayed allocation late would undercount tmpfs writes until the instance is recounted.
-- **Source**: 5d7b936
-
-### D17: Clone sharing and mappings use transactional object pins
-
-- **What**: Select and lock the backing in one write transaction, probe both clone endpoints, split before private mmap or provider writes and release unused held objects after the last reference.
-- **Why**: Mapped files and external writers must stay coherent without changing independent clones.
-- **Tradeoffs**: A pin can force a whole-file copy, a missing provider-close report can keep a writer registered, and older builds cannot interpret shared objects.
-- **Watch out**: The live scan must include mappings, open descriptions, unsharing and inotify holders.
-- **Source**: df6ee70, 1f99a1c, 523ae8a9, f495f2cc, 68130f74, 11816722, d96f5d63
-
-### D18: `appine_kernel::write_file` accepts explicit new-file `uid` and `gid`
-- **What**: `appine_kernel::write_file` takes `uid: u32` and `gid: u32` parameters and delegates to `vfs::write_file_owned`.
-- **Why**: The host-facing store wrapper must expose new-file ownership to JNI callers seeding regular guest accounts.
-- **Tradeoffs**: Changes the Rust crate's `write_file` signature (currently used only by `hosts/android`).
-- **Watch out**: Any future host caller outside `hosts/android` must pass explicit ownership IDs.
-- **Source**: 125f3d00
-
-### D19: Savepoint rollback removes newly created host objects
-
-- **What**: Track new object numbers during writes and make import and device-node setup one transaction.
-- **Why**: Rolling back SQLite alone leaves object files behind.
-- **Tradeoffs**: A transaction temporarily tracks new objects.
-- **Watch out**: Clean both creation and replacement bookkeeping on rollback.
-- **Source**: 0e02d7cd
-
-### D20: Store handle lookup identifies the inode's filesystem root
-
-- **What**: Follow the inode or dentry parent chain to the fixed-point root and reject an unlinked inode.
-- **Why**: A handle opened against a different tmpfs instance must be stale.
-- **Tradeoffs**: Determining the root can require several SQLite lookups.
-- **Watch out**: The walk relies on acyclic parent links.
-- **Source**: 6fcaff37
-
-### D21: Rootfs import validates PAX extended attributes
-
-- **What**: Import supported security, trusted, user and POSIX ACL attributes after checking the file kind and encoded value.
-- **Why**: Tarballs carry permissions and capabilities outside ordinary mode bits.
-- **Tradeoffs**: Unsupported or malformed attributes are skipped.
-- **Watch out**: Validate capability versions and ACL encodings before storing them.
-- **Source**: 6fcaff37
-
-### D22: Removing a published object pins its host identity across unlink
-
-- **What**: Open the object without following symlinks, obtain device and inode from the pin and forget writable-sharing state only after successful unlink.
-- **Why**: The host can recycle an inode number immediately after its last reference closes.
-- **Tradeoffs**: Deletion of a published object takes an extra descriptor.
-- **Watch out**: Hold it until the content registry update completes.
-- **Source**: 9163f493, 4768d932, 9951951a
+- **What**: kernel/store covers `vfs/store.rs`, `vfs/import.rs`, `vfs/browse.rs` and the host wrappers in `lib.rs` (including `with_store`, `write_file_in`, `read_file_in`), with the VFS layer above it in kernel/vfs and `kernel/dbt-cache` cross-referenced on `dbt-cache/`, kept below 75% of one read via an in-place map refresh.
+- **Why**: The retired design doc's §8.1 described the store in prose that had drifted from the code, and `kernel/store.md` later reached 78.6% of one read with 36.9% line drift while `.agents/MODULES.md` omitted three host wrappers.
+- **Tradeoffs**: The rationale lives only in this decisions file, rounds keep § references to the design doc of their time, and leaving `kernel/store.md` near 74.2% means further large additions to `store.rs` or `browse.rs` may eventually warrant extracting `vfs/browse.rs` and `vfs/import.rs`.
+- **Watch out**: Current object-pinning, relatime and last-reference cleanup contracts are recorded in D2 and D17, a clone can still require a whole-file copy, and the `import_tar_gz` directory-over-non-directory collision bug confirmed during the `f89d75eb` refresh was fixed in D33 (`7c8c57c9`).
+- **Source**: c5236a1 (bug list since updated by 907b82b, c108be0, df6ee70 and 1f99a1c), 68130f74, 30e5002e, d96f5d63, f89d75eb
 
 ### D23: Sole-user `mapping_object`, `remove_object`, and unlink/atime updates take cached fast paths
 
@@ -226,6 +97,38 @@
 - **Watch out**: Relies on SQLite's `ORDER BY d.name` on the `BLOB` column matching `[u8]::cmp` and on every dentry mutation invalidating cached `listings` through `touch_name`.
 - **Source**: b0e174f1
 
+### D30: `Store::readdir` prefills plain child rows and `with_row` uses rotation-safe ACL/shared skip-sets
+
+- **What**: Maintain rotation-safe `Cache::acl_inos` and `Cache::shared_inos` skip-sets so `with_row` serves plain inodes via single-table `query_plain_row` while caching symlink targets, and pre-populate up to `READDIR_PREFILL_MAX` (8,192) plain child rows and symlink targets in `Store::readdir` (`insert_listing_with_rows`).
+- **Why**: Cold directory traversals still paid a 4-table SQLite `LEFT JOIN` per file for `Store::stat`, a second query per symlink for `readlink`, and BKL fallbacks on cold `lstat`.
+- **Tradeoffs**: Adds one-time `xattrs` ACL and `shared` scans per store open and allocates plain child `Stat` rows up to 8,192 entries per listed directory even when callers do not stat every entry.
+- **Watch out**: Any mutation to `shared` or POSIX ACL `xattrs` bypassing `touch_shared_inos` or `touch_acl_inos` leaves stale skip-sets until the next commit-counter change.
+- **Source**: 870c9810
+
+### D31: `Store::readdir` prefills subdirectory parent/name links and `store_atime` applies `Fill::Atime` in place
+
+- **What**: Prefill up to `READDIR_PREFILL_MAX` `S_IFDIR` children into `hot.parents` and `hot.names` inside `Cache::insert_listing_with_rows` (`prefill_dir_links`), and record `Fill::Atime(ino, time)` in `store_atime` so `Op::drop` updates cached atime in place, clears `relatime_fresh`, and bumps `Meta::mutations` without evicting the row.
+- **Why**: Cold directory traversals missed SQLite on `Store::parent`/`Store::name_of` for listed subdirectories, and `Store::accessed` evicted cached directory rows via `invalidate_ino` only to re-query them immediately.
+- **Tradeoffs**: Directories with many subdirectories use extra `hot.entries` budget up to `READDIR_PREFILL_MAX` and allocate `hot.names[dir]`.
+- **Watch out**: `invalidate_ino` must keep stripping pending `Fill::Atime` entries when the same operation mutates the inode structurally, and `Op::drop` must call `Meta::note_mutation()` so unlocked `Reader::stat` misses cannot observe torn timestamps.
+- **Source**: 52f254c5
+
+### D32: Schema v2 persists clean regular-file stats with write-before-exposure clearing and background `meta.db` warmup
+
+- **What**: Bump `SCHEMA_VERSION` to 2 with nullable `obj_size`/`obj_blocks` columns served when `sole_users_state()` and non-null `atime_ns` hold, clear and immediately commit them to `NULL` before exposing any writable/provider/mmap handle (tracking `dirty_objects`/`dirty_all` and clearing all on unclean-reboot exclusive opens), populate eagerly on import/`write_file_owned` and lazily via `Meta::pending_obj_stats`, and issue best-effort `POSIX_FADV_WILLNEED` readahead on `meta.db` (`64 KiB..=32 MiB`) from a `store-warmup` thread on long-lived opens.
+- **Why**: Cold traversals issued tens of thousands of synchronous host `fstatat` calls and 4 KiB SQLite B-tree reads, causing multi-hundred-millisecond D-state disk stalls and terminal pump pauses.
+- **Tradeoffs**: Adds two nullable columns to `inodes`, a synchronous WAL commit on the first writable transition of a cached clean file, and one-time best-effort backfill writes on migrated v1 stores.
+- **Watch out**: Any host regular-file object or metadata mutation bypassing `clear_persisted_object_stat`/`clear_persisted_object_stat_in_tx` will serve stale size, blocks, mtime or ctime until reboot.
+- **Source**: 3fb3c170
+
+### D33: Guest backup export streams PAX `.tar.gz` archives and cancellable import validates Alpine/Debian `aarch64` roots
+
+- **What**: Stream POSIX.1-2001 PAX `.tar.gz` (gzip level 3) rootfs backups in `export_tar_gz` over `Store::open_short`, `snapshot`, and write-free `open_object_readonly` with deterministic DFS, hardlink dedup, CoW materialization, and transient/socket exclusions; add `import_tar_gz_cancellable` rejecting directory-over-non-directory collisions with `ENOTDIR` and draining the gzip trailer; and validate restored stores in `validate_imported_store` for Alpine/Debian, `/etc/passwd`, and `/bin/sh` resolving to an executable 64-bit LE `EM_AARCH64` ELF.
+- **Why**: Backups must stream standard Linux rootfs archives without coupling to SQLite schema versions, mutating the stopped store, or staging temporary copies, while rejecting malformed, wrong-architecture, or unsupported-distro archives before activation.
+- **Tradeoffs**: CoW shared files expand into independent archive payloads, gzip trades CPU for smaller portable archives, and unsupported distros or non-aarch64 roots are rejected even if well-formed tarballs.
+- **Watch out**: Non-POSIX tar variants or non-cyclic `/bin/sh` symlink chains deeper than 40 hops fail as `InvalidArchive`, and large-rootfs export throughput and memory overhead should be monitored on lower-end devices.
+- **Source**: 7c8c57c9
+
 ## Superseded
 
 - ~~Leaving mapped readers on the old backing object after a provider write~~ → replaced by **D17** in 523ae8a9 (2026-11-24)
@@ -236,3 +139,5 @@
 - ~~Mapping the commit header through the live store lock descriptor and locking only after connecting during create~~ → replaced by **D11** in 66bcd1b0 (2026-11-26)
 - ~~Unconditional transactional `mapping_object` (D17 in part, f495f2cc) and always-pinned `remove_object` (D22 in part, 9163f493, 4768d932)~~ → replaced by **D23** in b38371ff (2026-11-27)
 - ~~SQLite-backed tmpfs trees (D8 in part, round 117), eager background reaper spawn (D5 in part, round 111), and unconditional WAL sync on clean exclusive opens (D11 in part, 2173fed5)~~ → replaced by **D28** in db56ac02 (2026-12-02, no SUPERSEDES declared)
+- ~~Leaving `Store::readdir` to cache only `listings` without pre-populating plain child rows (D29 in part, b0e174f1)~~ → replaced by **D30** in 870c9810 (2026-12-05)
+- ~~SQLite `PRAGMA user_version = 1` without persisted clean regular-file stats (D28 in part, db56ac02)~~ → replaced by **D32** in 3fb3c170 (2026-12-05, no SUPERSEDES declared)

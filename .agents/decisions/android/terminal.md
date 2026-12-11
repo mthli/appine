@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/terminal"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D3 were seeded by hand from the retired design
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D3 were seeded by hand from the retired design
 > doc §11.5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -23,7 +23,6 @@
 - **D22** — `revealCurrentTab` brings the current tab back into view `RETURN_TO_CURRENT_TAB_MS` (3 s) after the tab row rests, a touch on the row cancelling the wait and a release or finger-less scroll restarting it, while a tab change still scrolls at once (1118f81)
 - **D23** — The tab bar less its buttons and, while it can scroll, the extra keys up to the last column are excluded from the left-edge back gesture, within Android's 200 dp per window edge, which the selection handles' rectangles (D34) share (ced9f06, 9f21a29)
 - **D24** — `TabBarView.render` keeps one holder per session and matches tabs by position, sliding moved tabs and the indicator (200 ms) and rolling only the changed digits (300 ms), which relies on sessions being added only at the end and on tabular digits (afd086a, 1c6c1bc, 759d0b4)
-- **D26** — The root is padded by the system bars, the cutout and the IME without clipping, and a `WindowInsetsAnimationCompat` callback draws the extra keys along the IME's animation, so a view added to the root that draws past its bounds shows in the bars' room and another view meant to follow the IME needs its own translation (cee87ba)
 - **D27** — `TabBarView` owns the tab bar (tabs, numbers, animations, the return to the current tab, the back-gesture exclusion and its constants) behind a `Target` that `MainActivity` implements, and must be built after DynamicColors is applied because it reads its colours when built (d965886)
 - **D28** — Strings naming the app say Appine in both locales, while the package, `libappine.so`, log tags, thread names and XTVERSION keep "appine" (3f04bf5)
 - **D29** — ⋮ opens a `PopupMenu` with `Gravity.END` in `Widget.Appine.MorePopup` (a toolbar overflow style) offset by -3.5 dp and 4 dp, tuned by eye for left-to-right with ⋮ at the screen's edge (1ee3562)
@@ -67,7 +66,7 @@
 - **D65** — `TabListView` keeps `DefaultItemAnimator` while nonempty `DiffUtil` payloads perform partial content binds and empty payloads force full binds, with rapid closes and shrinking viewports still needing verification (3cdebc8f; 39e55b4b)
 - **D68** — Short Settings summaries omit trailing periods, separate clauses with commas, use `HOME` in file-access copy and spell out volume directions while explanatory prose keeps punctuation, with device wrapping unverified (84866dc1, 5bd37526; 39e55b4b)
 
-> The earlier pins for D38 and D50 preserve their pre-theme wording. Both entries now appear in full detail below.
+> The earlier pins for D26, D38 and D50 preserve their pre-update wording. All three entries now appear in full detail below.
 
 > Full text of D12, D31, D60, D67, D70 and D71: `git show 44857822d009281d401464f940c755961582312e:.agents/decisions/android/terminal.md`
 
@@ -78,14 +77,24 @@
 - **D70** — In all five locales, keep the detailed activity error and a separate short `start_failed_title` for the notification with the reason in its body, use running-policy text for privacy, and keep the retired `privacy_running` and `run_notification` strings out of translations, with device typography still to verify. (c7e338a5, c97b00bf)
 - **D71** — Keep “Vulkan GPU” non-translatable, translate the summary, unavailable state and both confirmation messages in all five locales, and reuse `restart_title` and `restart`, with native-speaker device review outstanding for languages other than English and Chinese. (b605a0a3)
 
-## Active (full detail)
+> Full text of D5, D7, D14, D15, D18, D20, D25, D32, D39, D40, D43, D48, D54 and D56: `git show 2c2bd7fe30adf6cee669991b3cea64e6d55bc048:.agents/decisions/android/terminal.md`
 
-### D15: A SYM page swaps the scrolling keys for ASCII symbols
-- **What**: SYM toggles the symbol page with $, *, & and ; replacing duplicate /, -, | and ~ keys, retaining brackets and a fixed % in two-row mode but placing scrolling % after & and before the bracket pairs in single-row mode.
-- **Why**: The symbols retain additional shell characters while the single-row sequence follows two-row reading order.
-- **Tradeoffs**: The single-row semicolon is the final scrolling key, removed duplicates remain on the main page, and users must learn the new positions.
-- **Watch out**: A held key still depends on view-removal touch cancellation; android/keys D2 records the temporary ! and @ replacements and the restoration of % and ^, with device interaction still unverified.
-- **Source**: 2c024c1, d70ee01; 34df148a; d053be24; 7690ee7f; 5576cc1d; 39e55b4b; 7c3725c1, 718d7f26, d3723ec7
+- **D5** — `libghostty-vt` 1.0.0 runs natively per tab with a pump thread writing replies and dirty-row frames rendered evenly in JetBrains Mono (mode 2027, 1 s sync output), keeping `vt.c`/`VtFrame` and `VtKeys` in lockstep and checking `void *` option types on upgrades (394aecf; 0478dd5; 172be7c; 49e8b08 (the frame's reader moved to `VtFrame`))
+- **D7** — Selection, `ghostty_terminal_paste` (preview on REJECTED), mouse/wheel/mode 1007/mode 1004, Kitty key releases/modifiers and multi-line IME paste go through libghostty-vt under the tab lock, taking fresh grid refs per call while unpopped Kitty flags can leave shells in CSI u (ee830a0; 62f6092 (mouse tracking and double taps replaced by D25); f77b591 (handles at the edges, D34); ddbfb9b, 48982fe (lines, rectangles and the gesture, D40))
+- **D14** — Extra keys switch to one 16-column 32 dp row (45 dp min, remainder in SYM; main order `ESC TAB / - ↑ ↓ ← → HOME END | ~ CTRL ALT SHIFT SYM`, SYM long press for F1–F12/PGUP/PGDN) at width >= 600 dp or landscape height <= 480 dp and keep two rows elsewhere, cancelling pending presses and resetting scroll on layout change with device touch/TalkBack/rotation unverified (883e652, 969e714, 394cd83, d70ee01, a8bdaa2, ed8c208a, b79baa10; 20137e4c; d053be24; 7690ee7f; eae9a4b2; 39e55b4b)
+- **D15** — SYM swaps scrolling keys to ASCII symbols (`$`, `*`, `&`, `;` replacing duplicate `/`, `-`, `|`, `~`; `%` fixed in two-row mode and after `&` in single-row mode), relying on view-removal touch cancellation with `android/keys` D2 history and device interaction unverified (2c024c1, d70ee01; 34df148a; d053be24; 7690ee7f; 5576cc1d; 39e55b4b; 7c3725c1, 718d7f26, d3723ec7)
+- **D18** — The 32 dp numbered tab bar keeps busy-tab close confirmation, current-directory new tabs, Find/Clear/Reset/Settings and close-other/all actions, selects the following (or preceding last) tab on close, offers optional `⧉` list (D63) and `android/tabbar` D3 tooltips, with unmarked shells still busy and compact targets/OEM fonts/tooltips needing device checks (a8bdaa2, 1eac62e, 7c35183; 6c5f921 (closing at the prompt and new tabs' directory); ddbfb9b, 600700b (Find, Clear screen and Reset terminal in ⋮); 34348eda; 655d37ec; 39e55b4b)
+- **D20** — Containers draw a rounded 16 × 1 dp selected-color bar 4 dp below baseline via `ExtraKeysView.drawIndicator` under the current tab, locked modifiers and active SYM while one-shot modifiers use color alone (`android/keys` D3, `android/tabbar` D4), requiring container invalidation and assuming no descenders with only API 34 emulator verification (d48dd10; 71e94b55)
+- **D25** — Under mouse tracking (Shift overrides), long press selects and drags left-button while mice/touchpads send buttons, hover and deduplicated motion; otherwise mice use libghostty-vt pointer selection (double/triple/Ctrl/Ctrl+Alt/Shift, right-click menu, Ctrl+click links, plain click moves prompt cursor/shows IME) while touchpad swipes/pinches stay finger gestures, with Android 11–13 touchpad classification, raw JNI gesture enums and mode-1003 scroll-back jumps verified only via uinput mouse on API 34 (62f6092, 77d7f36)
+- **D32** — Kitty graphics accept direct transmissions up to 32 MiB per screen (file/shm return `EINVAL`), decode PNG via Wuffs under the tab lock, send 64-byte headers/56-byte placements for per-generation Bitmaps and leave the Glyph Protocol off, keeping `vt.c`/`vt.rs`/`VtFrame` in lockstep with real devices, tmux placeholders and full 32 MiB stores untried (fcf4c93, c510bee; d89b5fa; 8811c32; 49e8b08 (read by `VtFrame`))
+- **D39** — OSC 9;4 and up to 64 OSC 7501 records per tab follow foreground-group ownership (`kernel/tty` D22), drop non-done/error state on group change (done/error on view), render via `ProgressLine` (`Ui.line()` 1 dp, jumping immediately on equal non-null reports) and background tab bars/dots/notifications (`android/service` D21) while XTGETTCAP TN answers `xterm-256color`, keeping `AppineVtEffects`/`RawEffects` aligned with real programs/devices untried (22c8ab0; 37fa3f17)
+- **D40** — Without mouse tracking, double/triple taps and long presses start libghostty-vt's selection gesture (word/line with prompt boundaries), finger drags extend through the gesture, handles use `select_to`, the menu toggles linear/rectangular and Shift+navigation adjusts selection, depending on libghostty-vt untimed presses/behaviour tables with only emulator `sendevent` testing (ddbfb9b, 5256ae2, 600700b, 48982fe)
+- **D43** — Prompt marks drive `VtSession.busy`, Ctrl+Shift+Up/Down prompt jumps on the primary screen, menu Select output, `consoleCwd` (taking BKL) for new tabs and C-to-D command timing (`android/service` D21) while OSC 7 stays unwired, with libghostty-vt clearing prompt rows on resize and Debian bash/real devices/TalkBack untried (6c5f921, 5256ae2; a7d8c9f5; a809c5a8; daab4446; 7aa817af (child-module refinements); 20137e4c; d053be24; 39e55b4b)
+- **D48** — OSC 133;A `prompt_click` sends arrows or Kitty SGR on taps, `password_input` switches cursor style 4 to a padlock (polled every 200 ms while visible, `kernel/tty` D23) with password-mode IME restarts, and frame byte 59 maps OSC 22 pointers (hand over links) via `onResolvePointerIcon`, keeping the frame format aligned with API 34-only pointer checks and CJK IME/hardware keyboard restarts untried (2b04a43; a809c5a8; daab4446 (child-module refinements); 20137e4c; d053be24; 39e55b4b)
+- **D54** — Shared `TabMarks` renders progress, dots and TalkBack text for both tab bar and identity-matched list snapshots while containers keep redraw scheduling and bar animations, preserving Kotlin property-initializer order, report precedence and hide cleanup with TalkBack/OEM fonts needing device checks (807e9ba1, 20137e4c, d053be24, d729eaf1; 39e55b4b)
+- **D56** — Settings labels distinguish login choices from username summaries and writable home from read-only system files behind the shared access gate, keep Tier numbers and screen-off notification state, add project/version labels and offer "Paste as is" or "Drop trailing newlines", preserving placeholders with final copy/vendor fonts/large scales needing visual checks (b2f96a63, 75123eef, cf4f5e20, 1e5de64e; 20137e4c; d0a74e94, 0b3c5d8a, d0ddf170, 6f5be4da; d053be24; 39e55b4b)
+
+## Active (full detail)
 
 ### D13: The terminal follows the selected theme and blends controls against its background
 
@@ -102,41 +111,6 @@
 - **Watch out**: Preserve final input and clipboard checks, explicit shared-file exclusions and the distinction between frame-driven search highlights and view overlays; these pre-split qualifications remain discoverable through the child maps and are not resolved by the ownership split.
 - **Source**: 12c4afa, d42013d (file list since updated by 394aecf, 6ffb912, b38d29c, d965886 and 4311150; map fully refreshed in d9e1f0c; debts since closed by 22c8ab0, ddbfb9b, 3f45ad0, 600700b and e12f560); b58c6494, 165b5f99, 9c6c51a7, 9015b244, 81f60bef; d053be24; 60790c14; 39e55b4b, 7a931d97, 43a93c0a, 0e3bd4c3
 
-### D5: Terminal state lives in libghostty-vt inside the native library, drawn by Appine's own view
-- **What**: Each tab has one libghostty-vt 1.0.0 terminal in the native library, fed straight from the kernel console by a pump thread that writes the terminal's replies back and asks for one frame of dirty rows per burst; `VtView` mirrors the frames onto an integer cell grid in JetBrains Mono (glyphs scaled evenly, never stretched, with wide cells filled as in D9; box drawing, blocks and Powerline triangles as shapes; ligatures off), keys go through libghostty-vt's encoder, grapheme clustering (mode 2027) is on and synchronized output holds the screen for at most 1 s.
-- **Why**: The Termux view flattened CJK (horizontal-only scaling to the cell), broke box-drawing lines between rows, showed Powerline symbols as boxes and split emoji sequences; Ghostty's full renderer targets macOS and GTK, while libghostty-vt is a plain C library for the terminal state, released on its own with a stable C ABI since 1.0.
-- **Tradeoffs**: CJK glyphs still come from the system fallback fonts; programs that count widths per codepoint disagree with mode 2027 on emoji sequences; the 1.0 port made a line drag take in blank rows and gave terminals DECIC, DECDC, DECBI and DECFI.
-- **Watch out**: The frame format (vt.c and `VtFrame`, android/vtview D3) and the key numbers (`VtKeys`, from libghostty-vt's header, which its stable ABI keeps) must change together with their counterparts, and `void *` get and set values are not type checked, so each upgrade must check every key's documented type.
-- **Source**: 394aecf; 0478dd5; 172be7c; 49e8b08 (the frame's reader moved to `VtFrame`)
-
-### D7: Selection, paste, mouse and focus go through libghostty-vt
-- **What**: Under the tab's lock, vt.c keeps the selection as the terminal's own (started by a long press or a double or triple tap through libghostty-vt's selection gesture, D40, extended by drags and handles and autoscrolled beyond the grid), pastes through `ghostty_terminal_paste` (asking with a preview when it returns REJECTED), and encodes mouse clicks and wheel, alternate-scroll arrows (mode 1007) and focus (mode 1004); frame and row headers carry the selection for `VtView`'s highlight and handles, keys add releases and lone modifiers for the Kitty protocol, and the IME turns a lone newline into Enter and a multi-line commit into a paste.
-- **Why**: The prototype could only type keys and scroll: no copy or paste, no mouse for programs that track it, and unsafe multi-line pastes ran at once; libghostty-vt's selection tracks its cells through output, soft wraps and scrollback, which a Kotlin selection over the screen mirror could not.
-- **Tradeoffs**: Every selection change costs a full frame, and typing ends a selection.
-- **Watch out**: Grid references from the API are valid only until the terminal changes, so vt.c must take fresh ones per call; under the Kitty protocol a program that exits without popping its flags leaves the shell receiving CSI u keys, Ctrl-C included.
-- **Source**: ee830a0; 62f6092 (mouse tracking and double taps replaced by D25); f77b591 (handles at the edges, D34); ddbfb9b, 48982fe (lines, rectangles and the gesture, D40)
-
-### D18: The tab bar is one 32 dp row of numbered tabs
-- **What**: The 32 dp numbered bar retains busy-tab close confirmation, current-directory new tabs and the existing Find/Clear/Reset/Settings and close-other/all actions, shows the following tab after closing the current one (or the preceding last tab), adds a default-visible optional ⧉ list control, and delegates title tooltips to android/tabbar D3 while D63 describes the list overlay.
-- **Why**: Numbered tabs provide quick switching while a title list and anchored tooltips make sessions easier to identify.
-- **Tradeoffs**: Tabs cannot be renamed or swiped, controls remain 32 dp, long titles need the list or a tooltip, and shells without prompt marks still count as busy.
-- **Watch out**: Preserve close policy and input focus; compact targets, large numbers, OEM fonts and tooltip behavior across IME/privacy transitions need device checks.
-- **Source**: a8bdaa2, 1eac62e, 7c35183; 6c5f921 (closing at the prompt and new tabs' directory); ddbfb9b, 600700b (Find, Clear screen and Reset terminal in ⋮); 34348eda; 655d37ec; 39e55b4b
-
-### D25: Mice select as on a desktop; mouse-tracking programs get drags, hover and real clicks
-- **What**: Under mouse tracking without Shift, a long press selects the word and becomes a left-button drag past the touch slop, mouse and touchpad presses go to the program with their buttons and modifiers, hover goes as button-less motion and vt.c deduplicates motion per cell except in SGR-Pixels; otherwise a mouse press takes a pointer path through libghostty-vt's selection gesture with timed presses (clicks counting to words and lines, Ctrl for a command's output, Ctrl+Alt for rectangles, Shift extending), a right click selects the word unless a selection holds the cell and pins the floating menu there, Ctrl+click opens a link, a plain click moves the prompt's cursor and shows the IME, and touchpad swipes and pinches stay finger gestures.
-- **Why**: Programs tracking the mouse could not be dragged in or hovered over and lost a double click's second click, and elsewhere a mouse or touchpad acted like a finger (a drag scrolled, selecting needed a long press, and under tracking a mouse could not select at all).
-- **Tradeoffs**: A finger drag in a program needs a long press first and a still long press stays the terminal's selection; a plain click no longer opens links, a left-button selection shows no handles or menu (Ctrl+Shift+C or a right click), Shift always overrides tracking, the middle button only focuses, and the extra keys' CTRL counts for neither Ctrl+click nor the link hand.
-- **Watch out**: Touchpads reporting taps without `SOURCE_MOUSE` go through the gestures, and on Android 11–13 touchpad swipes are not classified and could select; mode 1003 hover while scrolled back returns the view to the bottom; gesture behaviours cross JNI as raw libghostty-vt enum values; tried only with a uinput mouse on an API 34 emulator.
-- **Source**: 62f6092, 77d7f36
-
-### D32: Kitty graphics are drawn from direct transmissions; the Glyph Protocol stays off
-- **What**: Each screen stores up to 32 MiB of Kitty images sent by direct transmission (file, temporary-file and shared-memory media answer `EINVAL`, since they would name the host's files), PNG is decoded with the Wuffs libghostty-vt.a contains, frames carry a 64-byte image header and 56-byte placements sorted as Ghostty sorts them with a virtual placement's rows joined, and `VtView` keeps one Bitmap per shown image by generation, painting the three layers into each row with bilinear filtering; the Glyph Protocol stays off, and the libghostty-vt features still unwired (OSC 7, the two-phase render update) are listed in the map.
-- **Why**: Programs that show images (chafa, yazi, timg, `kitten icat`) fell back to text though libghostty-vt stores Kitty images and its render state says where to draw them, while registered glyphs cannot be drawn through the C API, so advertising the Glyph Protocol would bring glyphs that never appear.
-- **Tradeoffs**: The shown tab's images take memory twice (the library's and the Bitmaps; the view drops its copies while hidden, android/vtview D2, and background tabs can also lose theirs after the service grace period, android/vt D3); any image change repaints every row; placeholder rows partly in the viewport keep the rounding of their first visible source row; chafa's own detection still picks symbols.
-- **Watch out**: Decoding a large PNG holds the tab's lock on the pump thread; the frame format, vt.rs's FFI and `VtFrame` must change together; tried only on a 4 KB-page API 34 emulator and macOS, not with yazi, timg, `kitten icat`, tmux placeholders, real devices or a full 32 MiB store.
-- **Source**: fcf4c93, c510bee; d89b5fa; 8811c32; 49e8b08 (read by `VtFrame`)
-
 ### D36: Bells, OSC 52 clipboard writes and reads, OSC 9/777 notifications and cursor blinking are wired
 - **What**: vt.c records effects during `feed` (a bell count, the last clipboard write as text/plain up to 256 KiB or a clear, the last notification's title and body up to 4 KiB, and OSC 52 reads, found by stopping at OSC boundaries), the pump takes them after each read (`appine_vt_take_effects`) and calls `VtSession.onBell`, `onClipboard`, `onNotification` and the clipboard-read path (routed by android/service D19), a read from the tab in front is asked about in `MainActivity` and answered through the tab's writer in Ghostty's form (empty when denied), `VtView.bell` vibrates with the REJECT haptic at most every 100 ms, the cursor blinks every 500 ms while the terminal's cursor blinks (D47) and the view and window have focus, and `MainActivity` shows the tab a notification names (`EXTRA_TAB`) once bound. A resumed, focused and unlocked activity claims one session batch before reading a clipboard preview, rechecks authorization on acceptance and resolves a dismissed active prompt with an empty reply.
 - **Why**: Programs' bells, OSC 52 writes and reads, OSC 9/777 notifications and blinking cursors were ignored though libghostty-vt reports them and Ghostty asks before a read, so copying from tmux or neovim and noticing a CLI waiting for input in another tab were impossible.
@@ -144,56 +118,12 @@
 - **Watch out**: The effects struct is shared by vt.c and vt.rs and must change on both sides; any app write that can end a program's string must clear vt.c's `osc_open`; the vibration depends on the system's touch-feedback setting; real devices and Android 11 and 12 were not tried.
 - **Source**: d89b5fa (with android/service D19); 90911a2, 600700b (clipboard reads), d10f2973, f3d226d5, ab417943
 
-### D39: Programs' progress and status reports show on the tabs until their program gives the terminal back
-- **What**: vt.c keeps the last OSC 9;4 report and queues every OSC 7501 report, `VtSession` keeps the 7501 records as the specification says (one per id, at most 64) and the one most in need of the user, and the pump notes the console's foreground group after a report (kernel/tty D22), dropping progress and the working, blocked and idle records once another group has the terminal while done and error go when the tab is seen; `ProgressLine` draws the current tab's progress with the shared `Ui.line()` thickness (1 dp, at least one pixel), a sweep without a percentage and a 15 s duration, the other tabs get a bar in the indicator's place and a status dot read by TalkBack, background statuses notify (android/service D21), and XTGETTCAP TN answers xterm-256color, the console's TERM; switching to an equal non-null report takes the immediate jump path instead of retaining the previous animation.
-- **Why**: Programs' progress and status reports were dropped, so a tab could not show that its program was working or waiting for the user, and TN went unanswered.
-- **Tradeoffs**: A report from a command that exits at once is dropped at the next read, and a background job's report is tied to whatever group had the foreground; XTGETTCAP still answers other capabilities from Ghostty's own entry; the tab row redraws every frame during a sweep.
-- **Watch out**: A nearly full background progress bar looks like the current tab's indicator (open in the map); a program that hands the foreground to a child group of its own loses its marks; `AppineVtEffects` and `RawEffects` must change together; untried with real programs and on devices.
-- **Source**: 22c8ab0; 37fa3f17
-
-### D40: Taps, long presses and keys select through libghostty-vt's selection gesture, by words, lines or rectangles
-- **What**: Without mouse tracking `VtView` counts taps and starts libghostty-vt's selection gesture on a second or third tap's press (words, or lines through `ghostty_terminal_select_line` with semantic prompt boundaries, as Ghostty's double and triple clicks) and on a long press, finger drags extend it through the gesture while handle drags use `select_to`, the floating menu toggles a selection between linear and rectangular, and Shift with the arrows, Page Up/Down or Home/End adjusts an existing selection (`appine_vt_select_adjust`).
-- **Why**: The terminal could select neither a line nor a rectangle and no drag followed a double or triple tap, though libghostty-vt derives line selections, takes rectangular ones and offers Ghostty's own click-selection gesture.
-- **Tradeoffs**: A tap followed at once by a drag selects instead of scrolling; a long-press word drag over cells whose word has gone keeps the selection, as Ghostty does; the gesture's own click counting, autoscroll ticks and deep press stay unused; fingers have no Alt-drag rectangles; the release of a Shift key that adjusted a selection still reaches the program; a double tap right after hiding the keyboard can select another row.
-- **Watch out**: A libghostty-vt upgrade that changes untimed presses or the behaviour table breaks the gesture; drags were tried only with sendevent on an API 34 emulator, not with a real finger or past the grid's edges.
-- **Source**: ddbfb9b, 5256ae2, 600700b, 48982fe
-
 ### D41: The scrollback is searched from a bar in the tab bar's place, with matches marked in the cells and on the scroll bar
 - **What**: `SearchBarView` stands in for `TabBarView` (Find in ⋮ or Ctrl+Shift+F; Enter or ↑ for older, Shift+Enter or ↓ for newer, nothing selected until a step; AndroidX Back, ×, Esc or another tab closing it, the last text kept); vt.c drives one `GhosttySearch` from `appine_vt_frame` for at most 4 ms per frame, marks the viewport's matches in cell attribute bits 14–15 with the count in the header and steps back to the selected match's place after a resize, and `appine_vt_search_rows` gives the matches' rows for 2 dp marks under the scroll bar's thumb, taken again when the count or the selected match changes or every 500 ms while frames change. Focused search consumes extra-key editing and navigation locally, with Escape closing search, arrows stepping matches or moving the selection, and the privacy gate checked first.
 - **Why**: There was no way to find text in the scrollback, though libghostty-vt searches the screen and scrollback and lists every match.
 - **Tradeoffs**: The tab bar is hidden while searching, so Ctrl+Tab or enabled volume-key switching ends the search; the focused search field consumes extra keys; a resize with a match selected blocks on finishing the search; vt.c keeps a copy of all matches (about 64 bytes each) while searching, and marks may lag a pruned scrollback by up to 500 ms.
 - **Watch out**: The frame format changes in vt.c and `VtFrame` together; reselecting by place could pick another match if a resize changed which exist; libghostty-vt's search (case-insensitive for ASCII only) may change with an upgrade; the Android 16 Back path is untried on a device; native tooltips, permission banners and the search field inherit disabled fallback line spacing from the terminal theme, and the count uses 14 dp labels, risking tall-glyph clipping and less input width on narrow screens.
 - **Source**: ddbfb9b, 48982fe; 49e8b08 (read by `VtFrame`); 61df6915; dfbf8eab; 5e1f851d; 20137e4c; f61072f3; d053be24; 39e55b4b; b5303dd3, 5fed6c24
-
-### D43: Prompt marks let tabs close at the prompt, jump between commands, select output and time commands
-- **What**: vt.c reads libghostty-vt's prompt state only: `appine_vt_at_prompt` makes `VtSession.busy` false so closing does not ask (D18), `appine_vt_jump_prompt` serves Ctrl+Shift+Up/Down on the primary screen (passed to the program on the alternate one), `appine_vt_output_at` backs the menu's Select output, new tabs start in the current tab's foreground-group directory (`consoleCwd`), and `on_semantic_prompt` times a command from the C mark (for busybox ash, from the cursor leaving the prompt) to the next D for `VtSession.onCommandFinished` (android/service D21); OSC 7 stays unwired.
-- **Why**: Every × on a live tab asked even with the shell idle at its prompt, there was no way to move between commands or take one command's output, new tabs always started at home and long commands ended unnoticed, though libghostty-vt tracks prompts, input and output once shells mark them (android/setup D20).
-- **Tradeoffs**: Unmarked shells still ask on close and lack prompt features, but zsh, fish/nushell and supported nested bash/ash now have integration (android/setup D20 and android/vt D5–D7); Ctrl+Shift+Up/Down remain reserved on the primary screen and consoleCwd takes the BKL on tab creation.
-- **Watch out**: With marks libghostty-vt clears the prompt's rows on every resize and relies on the shell to redraw them; `busy` follows whatever the shell sends, so a user's own prompt changes it; bash in the app on Debian, real devices, hardware keyboards and TalkBack are untried.
-- **Source**: 6c5f921, 5256ae2; a7d8c9f5; a809c5a8; daab4446; 7aa817af (child-module refinements); 20137e4c; d053be24; 39e55b4b
-
-### D48: Taps move the shell's cursor, password prompts show a lock, and OSC 22 sets the pointer
-- **What**: vt.c keeps `prompt_click` from OSC 133;A (read from an OSC of at most 64 bytes, forgotten on a reset) and `appine_vt_prompt_click` leaves arrows (or Kitty's SGR press for `click_events`) in the replies for a tap without mouse tracking that opened no link; the frame's cursor style 4 is a padlock while vt.c's `password_input` is set (by the pump at each read and every 200 ms while the lock shows in a visible window, kernel/tty D23), and the IME then gets `TYPE_TEXT_VARIATION_PASSWORD` with `IME_FLAG_NO_PERSONALIZED_LEARNING` through a posted `restartInput`; header byte 59 carries OSC 22's shape, and `VtView` sets Android's closest system pointer (a hand over a link without mouse tracking) and returns it from `onResolvePointerIcon` for non-mouse events.
-- **Why**: After comparing libghostty-vt 1.0.0's C API with vt.c, the user chose three Ghostty behaviours the tabs lacked: taps on the prompt moving the shell's cursor (most useful on a touch screen), the lock cursor at password prompts with the IME's password mode as the counterpart of macOS secure input, and OSC 22 pointers.
-- **Tradeoffs**: Taps move nothing for shells that declare no `cl=` or `click_events` while marked ash continuation rows now work (android/vtview D6); after background output, earlier-row movement remains limited (android/vt D6); a program that turns echo off without printing shows no lock until its next output; each password prompt restarts the IME, ending a composition and changing Gboard's layout; hovering calls `VtNative.link` once per cell; Ghostty's modifier pointers have no counterpart.
-- **Watch out**: The frame format changed on both sides (cursor style 4, byte 59); `onResolvePointerIcon`'s handling of non-mouse events was seen on API 34 only, and the IME restart is untried with CJK IMEs and hardware keyboards.
-- **Source**: 2b04a43; a809c5a8; daab4446 (child-module refinements); 20137e4c; d053be24; 39e55b4b
-
-### D14: Extra keys adapt between two rows and one shared-width row
-
-- **What**: Extra keys use one 32 dp row at available width >= 600 dp or landscape configuration height <= 480 dp, sharing 16 columns with a 45 dp minimum and remainder in SYM; the main order is ESC TAB / - ↑ ↓ ← → HOME END | ~ CTRL ALT SHIFT SYM, alternate pages fix only SYM, and SYM long press toggles F1–F12 and repeating PGUP/PGDN, a tap returns to the main page, and other windows retain two rows with function-page SHIFT.
-- **Why**: Adaptive rows reclaim scarce height while the revised main order groups command entry and cursor movement.
-- **Tradeoffs**: Pages still scroll at 600–719 dp, alternate pages hide modifiers, the fully fitting function page leaves a blank column, SYM has no one-shot/lock state or page hint and users must learn the new order.
-- **Watch out**: Layout changes preserve page/modifier state but cancel pending presses and reset scrolling; touch accuracy, TalkBack and rotation during repeats remain unverified on physical devices.
-- **Source**: 883e652, 969e714, 394cd83, d70ee01, a8bdaa2, ed8c208a, b79baa10; 20137e4c; d053be24; 7690ee7f; eae9a4b2; 39e55b4b
-
-### D56: Settings labels distinguish choices, current values and screen-off policy
-
-- **What**: English and Chinese labels keep login choices distinct from username summaries, distinguish writable home from read-only system files behind the shared access gate, simplify CJK/cursor/volume hints, retain Tier numbers and session/screen-off notification state, add project/version labels and offer Paste as is or Drop trailing newlines.
-- **Why**: Settings and paste actions need concise labels that describe the actual choice and access boundary.
-- **Tradeoffs**: Summaries omit tutorials, performance ratios, wraparound examples and instantaneous lock status, revocation limits stay in developer documentation, and long English paste buttons stack while the checked Chinese layout uses one row.
-- **Watch out**: Preserve placeholders and confirmation meaning; final copy, vendor fonts and larger accessibility scales still need visual checks.
-- **Source**: b2f96a63, 75123eef, cf4f5e20, 1e5de64e; 20137e4c; d0a74e94, 0b3c5d8a, d0ddf170, 6f5be4da; d053be24; 39e55b4b
 
 ### D62: The file button imports copies into the resolved login home
 
@@ -211,14 +141,6 @@
 - **Watch out**: Preserve focus, close policy and unclipped IME-translated keys; animation clipping, TalkBack and live split-screen dismissal remain incompletely verified.
 - **Source**: 34348eda, 5c49c5a7, 562f2d78, 4918eabc; 39e55b4b; 71e94b55, 4976b6f2
 
-### D54: Shared TabMarks renders progress and status for both tab views
-
-- **What**: TabMarks owns shared progress, dots and accessible status text; list entries snapshot reports and bind callbacks by session identity, while containers retain redraw scheduling and existing bar animations, matching sessions by identity and preserving Kotlin property-initializer order.
-- **Why**: The list needs the same status visibility as the bar without duplicate rendering logic.
-- **Tradeoffs**: Open lists diff status snapshots and animate visible sweeps, show the current row status and omit marks for ended sessions.
-- **Watch out**: Preserve report precedence, last-bound snapshots, primary selection text, fading scrollbar thumb and cleanup when hiding the list; TalkBack and OEM fonts need device checks.
-- **Source**: 807e9ba1, 20137e4c, d053be24, d729eaf1; 39e55b4b
-
 ### D66: Notification authorization is explicit and the banner can stay dismissed
 
 - **What**: A start-aligned 32 dp banner uses 14 dp text, 10 dp horizontal padding and a separate accessible close button with fallback line spacing disabled and shared button styling, persists dismissal independently of attempts, and shares NotificationPermission with Settings while preserving privacy checks, Android 13+ request-once behavior and settings fallback.
@@ -226,13 +148,6 @@
 - **Tradeoffs**: Dismissal survives permission revocation, upgraded installations without request history may go straight to settings, and disabled individual channels do not trigger the banner.
 - **Watch out**: Keep notification request history in the original MainActivity preference file when sharing the runtime launcher and request-once helper with local-network access, refresh on results and resume, and check Android 11–12, vendor settings, fallback navigation, TalkBack and spacing on devices.
 - **Source**: f61072f3, 4918eabc, ce38e763; 39e55b4b, 0e3bd4c3
-
-### D20: An indicator bar marks the current tab, locked modifiers and SYM
-- **What**: A rounded 16 × 1 dp bar in the selected terminal control colour, centred 4 dp below the label's baseline (whole pixels, rounded down), is drawn by the containers in `dispatchDraw` through `ExtraKeysView.drawIndicator` under the current tab, a locked modifier and SYM while the symbols show; numbers use the default weight, and one-shot modifiers use the selected colour alone (android/keys D3, android/tabbar D4).
-- **Why**: The current tab's 2 dp box looked heavy, bold numbers outweighed every other label, the primary colour cannot be told from muted labels in grayscale (both tone 80 in Material 3's dark scheme), and a locked modifier's underline matched nothing in the tab bar.
-- **Tradeoffs**: A one-shot modifier still relies on colour alone, a state change must invalidate the drawing container rather than the label, and the bar is 2 px at densities from 2 to 3.
-- **Watch out**: Seen only on an API 34 emulator at density 2.75 with Roboto; the 4 dp gap assumes labels without descenders; changing a label's opacity (as D24's renumbering might) would fade the indicator too.
-- **Source**: d48dd10; 71e94b55
 
 ### D69: The terminal can request a battery optimization exemption
 
@@ -305,6 +220,38 @@
 - **Watch out**: Keep request history separate from dismissal in MainActivity preferences through the shared `requestPermissionOnce` helper, refresh on result and resume, and verify the API 37 dialog, fallback, three-banner layout and translations on device.
 - **Source**: 43a93c0a, 0e3bd4c3
 
+### D26: The terminal clears the cutout and bottom mandatory gesture zone while extra keys follow the IME
+
+- **What**: Pad `TerminalLayout`'s root with `systemBars() | displayCutout() | ime()` without clipping, floor only the bottom edge with `maxOf(room.bottom, mandatorySystemGestures().bottom)`, and translate extra keys along the IME's `WindowInsetsAnimationCompat` (`DISPATCH_MODE_STOP`) without altering `ExtraKeysView` touch handling or `keysFollowIme`.
+- **Why**: Edge-to-edge windows can reach into display cutouts in landscape, and under gesture navigation `navigationBars().bottom` is often shorter than the bottom swipe-up gesture strip (or zero when the pill is hidden), leaving extra keys inside the home/recents trigger area.
+- **Tradeoffs**: Reclaims slightly less terminal height when the IME is hidden under gesture navigation (typically ~8 dp, or ~24–32 dp with a hidden pill) and adds a black cutout strip in landscape, while adding zero extra padding when the IME is open or under 3-button navigation and letting root children draw into bar room.
+- **Watch out**: OEM ROMs such as HyperOS may report `mandatorySystemGestures().bottom` equal to a thin navigation bar, any other view meant to follow the IME needs its own translation, and gesture-pill visible/hidden clearance, OEM cutouts and non-Gboard IMEs still need device verification.
+- **Source**: cee87ba, 49c99c9f
+
+### D77: The default English keyboard hint applies to both the terminal and the search bar
+
+- **What**: Sync `Settings.englishKeyboard` to both `layout.screen` and `layout.searchBar` in `MainActivity.onSettingsChanged()`, update `SearchBarView.setEnglishKeyboard(on)` to set `field.imeHintLocales` directly with early return and `InputMethodManager.restartInput(field)`, and localize the title and on/off summaries across all five app locales.
+- **Why**: Applying the English keyboard preference consistently to both the terminal and its find bar matches user expectations while keeping five-locale copy honest about IME dependence.
+- **Tradeoffs**: Users searching CJK output in the find bar receive the same English default hint when enabled, though manual IME language switching remains available.
+- **Watch out**: `EditText.setImeHintLocales` depends on the active IME honoring `EditorInfo.hintLocales`.
+- **Source**: 30970360
+
+### D78: Full-screen status hosts backup progress, finalizing copy, and a softer cancellable button
+
+- **What**: Extend `TerminalLayout.showStatus` with an optional `LinearProgressIndicator` (`statusProgress`) and `OutlinedButton` (`statusCancel`, styled with `colorOnSurfaceVariant` text, `colorOutlineVariant` stroke, and 24 dp top margin), wire `MainActivity.onProgress` to `service.backup` gating `onCancel` on `bk?.takeIf { it.canCancel }`, and localize backup UI, error, and `backup_finalizing` strings across all five app locales.
+- **Why**: After Settings finishes on backup confirmation, `MainActivity` needs determinate progress and a muted, accessible Cancel action that disappears once uninterruptible finalizing begins.
+- **Tradeoffs**: Reuses the full-screen status container rather than adding a separate activity, and lower-contrast outline/text reduces button prominence relative to default primary styling.
+- **Watch out**: Keep `TerminalService`'s 150 ms UI progress throttle to avoid excessive layout passes, and verify button contrast on Catppuccin Latte (`#eff1f5`) and pure black (`#000000`) under varied dynamic palettes plus non-English/Chinese `backup_finalizing` translations on device.
+- **Source**: 7c8c57c9, 0e8b2b24
+
+### D79: Toast-flagged service notices use privacy-aware long toasts with concise backup copy
+
+- **What**: Dispatch toast-flagged `TerminalService.Notice` values in `MainActivity.onNotice` through `showToast(..., long = true)` (inheriting privacy-lock suppression and `onPause` cancellation), condense `export_backup_message` and `import_backup_message` into single paragraphs, and strip trailing periods from single-sentence backup and mirror toasts across all five app locales while retaining punctuation on multi-sentence toasts.
+- **Why**: Backup outcomes should surface as non-blocking privacy-aware toasts, backup confirmation copy needed to match sibling Settings dialogs, and single-sentence toasts needed consistent punctuation.
+- **Tradeoffs**: Long backup error messages shown as toasts auto-dismiss after `Toast.LENGTH_LONG` rather than waiting for dismissal, though full traces stay in `Diagnostics`.
+- **Watch out**: Non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) and long backup error toast wrapping still need native-speaker and physical-device visual review.
+- **Source**: 8ec2095f
+
 ## Superseded
 
 - ~~D1: Termux's terminal libraries are vendored, with `TerminalSession` rewritten around a PTY interface~~ → replaced by **D8** in b38d29c (2026-11-04)
@@ -366,3 +313,5 @@
 - ~~Pure-white light background and black text (4976b6f2)~~ → replaced by **D13 and D38** in 6bf21519 (2026-12-01, implicit for the shared color resources)
 - ~~Use unblended Material colors for light-mode controls (4976b6f2)~~ → replaced by **D13** in 934a0e9a (2026-12-01)
 - ~~Request local-network permission automatically on resume or privacy unlock (43a93c0a)~~ → replaced by **D76** in 0e3bd4c3 (2026-12-01)
+- ~~D26’s root bottom padding using only `systemBars()`, `displayCutout()`, and `ime()` (cee87ba)~~ → replaced by **D26** in 49c99c9f (2026-12-04)
+- ~~Showing `TerminalLayout.statusCancel` in primary outline colors even while a backup is finalizing (7c8c57c9)~~ → replaced by **D78** in 0e8b2b24 (2026-12-09, implicit refinement)

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: hal"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D7 were seeded by hand from the design doc §3 and
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D7 were seeded by hand from the design doc §3 and
 > the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Active
@@ -188,6 +188,22 @@
 - **Tradeoffs**: Depends on `AF_PACKET` entries appearing for standard Linux and Android links, with a small post-loop fallback scan when absent.
 - **Watch out**: An unusual host reporting a stale `sll_ifindex` would diverge from `if_nametoindex`, which the unit test checks against `if_nametoindex`.
 - **Source**: b0e174f1
+
+### D27: Host CPU sysfs presence probes check readability without reading files to EOF
+
+- **What**: `appine_hal::cpu_sysfs_readable(cpu, path)` returns `true` for directories via `metadata` and verifies regular-file readability with `File::open` plus a 1-byte stack `read`.
+- **Why**: Probing host CPU sysfs presence through `cpu_sysfs` allocated a `Vec<u8>` and read the full file to EOF on every directory entry check.
+- **Tradeoffs**: Adds one small public helper to `appine-hal` alongside `cpu_sysfs`.
+- **Watch out**: Matches `cpu_sysfs().is_some()` on standard Linux and Android sysfs attributes, though a hypothetical attribute failing only after byte 1 would still fail on full read.
+- **Source**: 870c9810
+
+### D28: Asynchronous file readahead hints go through `appine_hal::fadvise`
+
+- **What**: `core/hal/src/lib.rs` exposes `pub fn fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> Result<(), i32>` forwarding `libc::posix_fadvise` across Android bionic and Linux glibc hosts and returning raw positive host errnos on non-zero return.
+- **Why**: `kernel/store` needed a cross-target wrapper to hint asynchronous `meta.db` readahead without duplicating unsafe `libc` calls.
+- **Tradeoffs**: Relies on host kernel best-effort handling of `POSIX_FADV_WILLNEED` rather than guaranteeing pages are resident before the first query.
+- **Watch out**: Host filesystems or kernels that ignore `posix_fadvise` turn warmup into a harmless no-op without affecting correctness.
+- **Source**: 3fb3c170
 
 ## Superseded
 

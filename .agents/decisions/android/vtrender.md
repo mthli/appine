@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/vtrender"`
 >
-> Last distilled: 2026-11-27 (HEAD = 2f321b12)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions made before android/vtrender was split from android/vtview retain their tags in `.agents/decisions/android/vtview.md`: D1–D3 and the rendering part of D5; earlier `android/terminal` decisions remain in `.agents/decisions/android/terminal.md`: D5, D9, D16, D17, D32 and the frame/rendering parts of D7, D30, D36, D41 and D46–D48.
 
@@ -63,6 +63,14 @@
 - **Tradeoffs**: Ordinary output emitted right before a multi-frame hold remains hidden until the hold releases (at most 1 s), matching desktop Ghostty.
 - **Watch out**: On-device `VtShellIntegrationTest` and `TerminalResizeTest` execution remains pending, and `.agents/maps/android/vtrender.md` remains due for a full map refresh.
 - **Source**: 2f321b12
+
+### D8: Row unpacking uses a pooled `IntArray` while rendering skips blank NBSP and merges collinear box arms
+
+- **What**: `VtFrame.takeRows` (kept non-inline with private layout constants and `decodeCoordinate`) bulk-copies each frame's row payload via `asIntBuffer().get` into a pooled `VtScreen.rowBuffer`, `VtRenderer.isBlankCodepoint` classifies `0`, `' '`, and `U+00A0` so undecorated NBSP skips `drawText` and decorated NBSP draws as `' '`, and `VtGlyphs.emitLineRects` merges collinear equal-weight single arms.
+- **Why**: Per-cell `DirectByteBuffer` reads in `VtFrame.takeRows`, `Canvas.drawText` calls for invisible `U+00A0` indentation, and redundant overlapping box-drawing rectangles slowed cold and steady-state `tree /` frame draws.
+- **Tradeoffs**: Each `VtScreen` retains one reusable `IntArray` sized to its largest unpacked frame payload, and `VtGlyphs.emitLineRects` stays `inline` with `@PublishedApi internal` helpers to avoid per-glyph lambda allocations.
+- **Watch out**: Custom fonts that paint a visible `U+00A0` glyph will render it blank, and any change to `vt.c`'s little-endian 32-bit row/cell word layout requires matching updates to `VtFrame.takeRows` word offsets.
+- **Source**: 52f254c5
 
 ## Superseded
 

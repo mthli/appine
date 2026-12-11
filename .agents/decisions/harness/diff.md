@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/diff"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on harness/diff made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34 and D36–D41.
 
@@ -159,6 +159,14 @@
 - **Tradeoffs**: Rust tests assert Appine’s exact minor 41 and zero upper-word offer.
 - **Watch out**: Wait for the asynchronous RELEASE acknowledgment before detaching the mount.
 - **Source**: 6dfc05ec
+
+### D20: Differential BPF device tests verify `BPF_PROG_TYPE_CGROUP_SKB` probe loads portably
+
+- **What**: `tests/diff/bpf-devices.sh` tests `BPF_PROG_TYPE_CGROUP_SKB` bad `expected_attach_type`, probe load, `BPF_OBJ_GET_INFO_BY_FD` program type, and cross-type `BPF_CGROUP_DEVICE` attach rejection against native Linux while leaving Appine-only `BPF_CGROUP_INET_INGRESS` attach refusal to Rust unit tests.
+- **Why**: Asserting `BPF_CGROUP_INET_INGRESS` attach rejection in the differential suite would diverge from native Linux, where attaching cgroup-skb programs succeeds.
+- **Tradeoffs**: Refusal of `BPF_CGROUP_INET_INGRESS` attachment is pinned by unit tests rather than differential comparison.
+- **Watch out**: All four added differential checks depend only on standard Linux 4.10+ behavior and must not add Appine-only cgroup-skb attach assertions.
+- **Source**: b277501e
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/setup"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D8 were seeded by hand from the retired design doc
 > §11.1 and §11.4 and the round records in `docs/rounds/`, so their sources cite rounds; later
 > entries cite commits.
 
@@ -234,6 +234,14 @@
 - **Watch out**: An edited profile can skip migration, and replacing `PROMPT_COMMAND` can disable the save hook.
 - **Source**: 35c0736b
 
+### D50: Rootfs backup import swaps atomically with crash recovery and asynchronous cleanup
+
+- **What**: `Rootfs` streams exports and staged `rootfs.tmp` imports with cancellation checks before validation/sync/swap, `onFinalizing` callbacks, atomic `rootfs -> rootfs.old` and `rootfs.tmp -> rootfs` swap with `recoverSwap` (run from `startOrImport` and `prepare`, avoiding `access.write` in `isReady`), `commitDistro`, `BackupFailure`/`BackupError` mapping, and `stageForCleanup()` retiring replaced or aborted trees to sibling `rootfs.trash-*` directories deleted on a serial daemon `appine-rootfs-cleanup` executor drained before a new import or reset.
+- **Why**: Restoring a backup must preserve the existing rootfs across cancellation, validation errors, `ENOSPC`, or mid-swap crashes without racing `DocumentsProvider` opens or stalling completion on synchronous directory deletion under `access.write`.
+- **Tradeoffs**: Import requires headroom for both `rootfs` and `rootfs.tmp`, disk space from retired trees is reclaimed asynchronously in the background, and an immediate crash leaves `rootfs.trash-*` until the next `recoverSwap`, `importBackup`, or `reset`.
+- **Watch out**: A crash between `swapStore`'s directory sync and `commitDistro` can briefly desync the stored distro preference, rapidly filling the new guest before background deletion finishes sees reduced free space, and large-store device testing remains pending.
+- **Source**: 7c8c57c9, 0e8b2b24
+
 ## Superseded
 
 - ~~The execution tier is chosen in Settings in every build (5c34951, round 190)~~ → replaced by **D10** in 62a8c07 (2026-11-04)
@@ -259,3 +267,4 @@
 - ~~Losing the ash ENV hook under stock doas -s~~ → replaced by **D20** in 6e0c0f16 (2026-11-26)
 - ~~Failing startup before boot on existing-store per-start configuration write errors (including a non-directory `/etc/skel` in D42)~~ → replaced by **D47** in 12ac97cf (2026-11-26, implicit refinement)
 - ~~D4 limited package-source writes to import, even for an explicit user selection (568b6a48)~~ → replaced by **D4** in b7f8f58f (2026-11-28)
+- ~~Deleting `rootfs.old` and aborted `rootfs.tmp` trees synchronously inside `swapStore`, `importBackup` and `recoverSwap` (7c8c57c9)~~ → replaced by **D50** in 0e8b2b24 (2026-12-09, implicit refinement)

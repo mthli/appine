@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/vtcore"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions made before android/vtcore was split from android/vt retain their `android/vt` tags in `.agents/decisions/android/vt.md`: D1, D3, D4 and the parsing side of D5–D7; earlier `android/terminal` decisions remain in `.agents/decisions/android/terminal.md`: D2, D5, D6, D8, D16, D17, D32, D33, D35–D39 and D42–D49.
 
@@ -87,6 +87,22 @@
 - **Tradeoffs**: Some pastel ANSI colours have contrast ratios of only 1.6–3.0 to 1, and 256-colour and truecolour output have no minimum contrast guarantee.
 - **Watch out**: Check yellow, pink, white and faint text on a phone display.
 - **Source**: 6bf21519
+
+### D11: Frame captures take priority over foreground feeds and active-tab compression
+
+- **What**: `Tab` adds `frame_waiting`, leaf `frame_gate` (lock order `render -> term -> frame_gate`), and `last_output_ms` so `Tab::feed_run` yields between 8 KiB foreground slices (draining replies before unlocking) and `vt-compress` yields and paces active-tab steps at 25 ms whenever `FrameWait::enter` signals a waiting frame, while exposing lock-free `VtNative.recentlyActive` and `VtNative.compressAll(excludeTab)`.
+- **Why**: 64 KiB `appine_vt_feed` holds, unfair bionic mutex barging, 1 ms active-tab `vt-compress` steps, and foreground `compressAll` could starve UI frames under high-throughput console output.
+- **Tradeoffs**: `Tab` grows slightly and foreground reads split into 8 KiB feed calls when a frame arrives mid-burst, while uncontended reads still complete in one lock hold.
+- **Watch out**: On-device frame pacing under heavy continuous output and Android < 14 memory pressure has been verified by builds and unit tests only and still needs physical-device profiling.
+- **Source**: 870c9810
+
+### D12: `vt-pump` caches synced fallback titles across chunks using a reset epoch
+
+- **What**: `Tab` adds `title_reset_epoch: AtomicU64` (bumped under `term` when `VtNative_reset` clears `Term.1`) and `TitleSync` caches the last synchronized fallback title per pump so unchanged `update.title` values skip re-locking `Tab::term` under both `PROMPT_FULL` and `PROMPT_ASH`.
+- **Why**: `VtNative_pump` previously re-acquired `Tab::term` on every 64 KiB output chunk to compare `term.1` against `update.title` even when steady-state output produced the same fallback title.
+- **Tradeoffs**: Adds one atomic field on `Tab` and one `Acquire` load per output chunk whenever `update.title` is `Some`.
+- **Watch out**: Any future code path that clears or mutates `Term.1` outside `TitleSync::sync` must also bump `Tab::title_reset_epoch` while holding `term`, or `vt-pump` can skip re-syncing `Term.1`.
+- **Source**: 52f254c5
 
 ## Superseded
 

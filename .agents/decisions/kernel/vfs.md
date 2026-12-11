@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/vfs"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D14 were seeded by hand from the retired design
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D14 were seeded by hand from the retired design
 > doc §8.2–§8.3 and §11.1 and the round records in `docs/rounds/`, so their sources cite rounds;
 > later entries cite commits.
 
@@ -66,6 +66,19 @@
 - **D53** — `Mounts::sb_flags` tracks per-instance superblock flags (`ro`, `sync`, `dirsync`, `mand`, `lazytime`) by device number; every new filesystem instance must call `new_superblock`, and write checks must consult `Vfs::readonly` rather than a single mount's flags (f52bde6, 9b99931)
 - **D56** — `dotdot` returns `ENOENT` outside a bind root by walking the store's parent chain, and tmpfs mount/remount maps `uid`/`gid` options through the caller's user namespace, rejecting unmapped IDs with `EINVAL` (01bfd882; 20137e4c; d053be24; 39e55b4b)
 
+> Full text of D59–D68: `git show 7d5944a3fc6525b64094b83529fe0a48b340a51e:.agents/decisions/kernel/vfs.md`
+
+- **D59** — Timestamp updates treat two `OMIT` values as a no-op, allow write permission for `NULL` or two `NOW` values, require ownership or capability for mixed updates, and emit notifications only after a successful change (3a90a0ef, 515ecd7f)
+- **D60** — File creation atomically intersects the parent's default ACL with the requested mode, preserves the unmodified default ACL on new directories, and uses the same helper for overlay-backed store paths (68b70897)
+- **D61** — File metadata resolves PTY/overlay device-inode values and per-instance store roots, reports fdinfo's legacy mount ID in `statx` unless `STATX_MNT_ID_UNIQUE` selects the never-reused 64-bit ID (taking the BKL, using the opened mount after rename and the reserved unique ID for `ANON_MOUNT`), and leaves `STATX_SUBVOL`/`STATX_WRITE_ATOMIC` clear (d10f2973, f985c1f8, 6fcaff37, 65e10e36, fa4ebff0)
+- **D62** — Cgroup chmod, chown, and timestamp updates route through shared attributes and reject stale controller generations so old handles never mutate recreated files (865d24c1)
+- **D63** — Create and link share parent admission helpers that check existing names before read-only or write-permission errors where Linux requires, distinguish read-only superblocks from bind flags, and enforce `protected_regular`/`protected_fifos` on sticky-directory targets (d96f5d63, e6495409, ab417943)
+- **D64** — Immutable and append inode flags persist across store migrations and are enforced before overlay mutation, xattrs, and writable shared mmap, while socket and pipe ownership live in shared attributes (initializing both socket owner IDs) (ba194fea, 977989d5)
+- **D65** — Restricted proc and mqueue directories use shared live-group rules in `faccessat` and path traversal (allowing nonwrite access to own `fd` and search-only access to own `ns`), so new non-world-searchable synthetic directories must join this policy (36005e07, 3ad68857)
+- **D66** — Non-FUSE `faccessat` resolves full backing ACLs, immutable flags, and unlinked `O_PATH` tmpfs fallbacks via `access_attrs` (must handle new `PseudoNode` magic links), and `FileKind::GpuFence(_)` joins `file_stat_attrs`'s `ANON_DEV` arm (0160070e)
+- **D67** — Tmpfs faults batch across `SEEK_HOLE` extents via `TmpfsMapping::fault_range`/`fit_fault_range` (falling back to single-page allocation on exhaustion), and `unlink` runs from one `resolve_parent` via `Store::remove_checked`, `removed_dir`, and `LazyCell` `store.attrs` keeping Linux 6.1 error precedence (b38371ff)
+- **D68** — `Vfs::walk_in` uses a 32-slot stack-backed `WalkPending` queue with indexed symlink buffers, and `Cached::readlink`/`access` run without the BKL using `CachedCred` and snapshotted `ROOT_MOUNT` flags (falling back for non-root group/ACL checks; keep `rebuild_cached` synchronized with root mount flags) (cb0f3059)
+
 ## Active (full detail)
 
 ### D3: tmpfs is a detached tree in the store, accounted by the pages its objects take
@@ -83,11 +96,11 @@
 - **Source**: rounds 116 (`116-store-binds`), 168 (`168-open-tree`); f52bde6, 9b99931, 30e5002e
 
 ### D15: kernel/vfs owns resolution, metadata and tmpfs; open files belong to kernel/files
-- **What**: kernel/vfs keeps path resolution, mount-flag checks, tmpfs instances and accounting, metadata and namespace calls, getdents64 and device nodes, while kernel/files owns fd tables, opening, data I/O, truncation and syncing alongside the already separate filesystem modules.
-- **Why**: The fully refreshed VFS map reached 61.5 KB, beyond one read, and open files form a coherent subsystem apart from resolution and metadata.
-- **Tradeoffs**: Boundaries run inside shared files, opens and writes need both maps for mount flags and tmpfs duties, and pre-split decisions retain their original tags and IDs here; device checks and cgroup mkdir/rmdir policy belong to kernel/cgroup while synthetic node adapters stay in kernel/procfs.
-- **Watch out**: The confirmed reopen and file-position bugs moved to kernel/files, where 01bfd882 fixes reopens and write-position checks but leaves the lseek race; tmpfs accounting and remaining VFS fidelity gaps stay in this module’s map.
-- **Source**: c5236a1, a536142, cc160c1, 5f327de (scope since extended by 3f3db11 and 2a244d2 and narrowed by d2b1dc3; bug list since updated by 3f3db11, 4e64e74, 70c1bc6, ce8a9ce, 2aca260, d9e1f0c, 9b99931 and a36860b); ce193253; 01bfd882; 20137e4c; cf029f9a; d053be24; 39e55b4b
+- **What**: kernel/vfs keeps path resolution, mount-flag checks, tmpfs instances and accounting, metadata and namespace calls, getdents64 and `/dev` device nodes (kept in place below 75% of one read via a full map refresh rather than splitting out `vfs/dev.rs` or tmpfs), while kernel/files owns fd tables, opening, data I/O, truncation and syncing alongside the already separate filesystem modules.
+- **Why**: The fully refreshed VFS map reached 61.5 KB (beyond one read) when open files split out, and later crossed 80% with 41.4% line drift where splitting small high-co-change pieces would hurt locality.
+- **Tradeoffs**: Boundaries run inside shared files, opens and writes need both maps for mount flags and tmpfs duties, pre-split decisions retain their original tags and IDs here, and `/dev` population and tmpfs accounting stay inside `kernel/vfs`; device checks and cgroup mkdir/rmdir policy belong to kernel/cgroup while synthetic node adapters stay in kernel/procfs.
+- **Watch out**: The confirmed reopen and file-position bugs moved to kernel/files (where 01bfd882 fixes reopens and write-position checks but leaves the lseek race), while open map bugs stay in `kernel/vfs.md` (including `Attrs::of_fd` resolving node-less devpts slaves and `MessageQueue` fds before mount `readonly` checks, and `file_in_use`/`used_store_dirs`/`live_store_inodes` missing AIO `PendingPoll`, `SCM_RIGHTS` dir fds, bind roots, overlay dirs, and ordinary dir/FIFO/device descriptions).
+- **Source**: c5236a1, a536142, cc160c1, 5f327de (scope since extended by 3f3db11 and 2a244d2 and narrowed by d2b1dc3; bug list since updated by 3f3db11, 4e64e74, 70c1bc6, ce8a9ce, 2aca260, d9e1f0c, 9b99931 and a36860b); ce193253; 01bfd882; 20137e4c; cf029f9a; d053be24; 39e55b4b; f89d75eb
 
 ### D32: Inherited mounts are locked, and proc, sysfs and cgroup2 check their namespace's owner
 - **What**: Copying a mount namespace into one owned by another user namespace locks every copy (`Mount::locks`: the mount itself and its ro, nodev, nosuid, noexec and atime flags), so umount2, moves and pivot_root refuse a locked mount (`EINVAL`), remount and mount_setattr refuse to clear a locked flag (`EPERM`), and a non-recursive bind or clone of a tree with locked mounts below is `EINVAL`; lazy unmounts and namespace collection keep a locked mount on a parent detached with it, as 6.1's `disconnect_mount` does; proc, sysfs and cgroup2 need `CAP_SYS_ADMIN` over the owner of their pid, network or cgroup namespace, and outside the initial user namespace proc and sysfs also need a fully visible instance, whose locked flags the new mount takes over.
@@ -138,92 +151,12 @@
 - **Watch out**: A new way of removing a name that skips `detach_points` leaves its mounts' roots looking alive in mountinfo.
 - **Source**: 5760479
 
-### D59: Timestamp updates share ownership checks and notification handling
-
-- **What**: Treat two OMIT values as a no-op, allow write permission for NULL or two NOW values, and require ownership or equivalent capability for mixed updates.
-- **Why**: Linux distinguishes setting arbitrary times from touching a writable file.
-- **Tradeoffs**: The exact pair of timestamp selectors changes authorization.
-- **Watch out**: Issue the appropriate event only after a successful change.
-- **Source**: 3a90a0ef, 515ecd7f
-
-### D60: Creation applies inherited ACLs atomically with the requested mode
-
-- **What**: Intersect the parent's default ACL with the creation mode and preserve the unmodified default on new directories.
-- **Why**: Children need correct immediate permissions and correct inheritance for later descendants.
-- **Tradeoffs**: Access and default ACLs can differ.
-- **Watch out**: Use the same creation helper for overlay-backed store paths.
-- **Source**: 68b70897
-
-### D61: File metadata reports the guest mount and filesystem identity
-
-- **What**: Resolve PTY and overlay device/inode values and the per-instance store root, and report fdinfo's legacy mount ID in `statx` unless `STATX_MNT_ID_UNIQUE` selects the never-reused 64-bit ID and supersedes the legacy mask bit.
-- **Why**: Host backing and guest mount identity can differ.
-- **Tradeoffs**: Anonymous and reopened fds require explicit mount identity, and unique-ID queries take the BKL because the fast path caches only the legacy ID.
-- **Watch out**: Use the opened mount after a rename and the reserved unique ID for `ANON_MOUNT`, leaving `STATX_SUBVOL` and `STATX_WRITE_ATOMIC` clear.
-- **Source**: d10f2973, f985c1f8, 6fcaff37, 65e10e36, fa4ebff0
-
 ### D36: File syscalls follow 6.1's argument checks and error order
 - **What**: getdents64 checks `O_PATH`, removed directories and an int count and copies out entry by entry; copy_file_range follows `generic_copy_file_checks` and `rw_verify_area` (`EXDEV` between devices); fcntl and flock refuse `O_PATH`; truncate checks the type before the mount and permission, and synthetic regular files succeed unchanged; `O_DIRECT` is accepted on store and tmpfs regular files (including tmpfs `O_TMPFILE`) and on loop devices; openat validates `O_TMPFILE`; alarm-clock timerfds need `CAP_WAKE_ALARM`; AIO maps restart codes to `EINTR`; renameat2 `NOREPLACE` onto `.` or `..` is `EEXIST` and synthetic filesystems follow `vfs_rename`'s order; directory `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` answer per filesystem (the store as ext4's hashed directories, procfs, sysfs and cgroup2 at 0, others `EINVAL`); utimensat reports an event for one time alone; procfs and devpts report an `st_blksize` of 1024. Share validation of known flags while keeping statx-specific combined-sync and reserved-mask checks.
 - **Why**: These calls answered with other errors or in another order than 6.1, which Starnix's, gVisor's and LTP's tests check.
 - **Tradeoffs**: `O_DIRECT` is checked before the file's own open, where Linux opens first (a FIFO waits for its peer before `EINVAL`).
 - **Watch out**: Opens of character devices with `O_DIRECT` fail, and copies between tmpfs and the store are `EXDEV`, which callers handle by falling back.
 - **Source**: dcacfb6, 5d7b936, 37051c60, 9123f950 (kernel/files)
-
-### D62: Cgroup metadata changes validate the node generation
-
-- **What**: Route chmod, chown and timestamp updates through shared attributes and reject stale controller generations.
-- **Why**: An old dentry can name a file recreated by enabling a controller.
-- **Tradeoffs**: Generation checks accompany mutable metadata.
-- **Watch out**: A stale handle must not update the replacement file.
-- **Source**: 865d24c1
-
-### D63: Create and link check parent search, existence and writability in Linux order
-
-- **What**: Share parent admission helpers, distinguish read-only superblocks from bind flags and enforce protected_regular and protected_fifos on existing sticky-directory targets.
-- **Why**: Overlapping failures expose different errors depending on their order.
-- **Tradeoffs**: Several creation paths share the ordering contract.
-- **Watch out**: Check existing names before returning a read-only or write-permission error where required.
-- **Source**: d96f5d63, e6495409, ab417943
-
-### D64: Inode flags and anonymous object attributes survive descriptor aliases
-
-- **What**: Persist immutable and append flags, enforce them across mutation, xattrs and writable shared mmap, and preserve socket and pipe ownership in shared attributes.
-- **Why**: Separate opens or aliases must observe the same restrictions and owners.
-- **Tradeoffs**: Older stores need a flags-column migration.
-- **Watch out**: Initialize both socket owner IDs and perform flag checks before overlay mutation.
-- **Source**: ba194fea, 977989d5
-
-### D65: Synthetic search checks cover restricted proc and mqueue directories
-
-- **What**: Use shared live-group rules in faccessat and path traversal, allowing nonwrite access to own fd directories and search-only access to own ns.
-- **Why**: A nondumpable task must traverse its own directories while other callers face the actual mode.
-- **Tradeoffs**: W_OK on the read-only own fd directory remains denied.
-- **Watch out**: Add new mutable or non-world-searchable synthetic directories to the policy.
-- **Source**: 36005e07, 3ad68857
-
-### D66: Non-FUSE `faccessat` checks full backing ACLs and GPU fence fds support anonymous stat
-
-- **What**: Resolve full backing inode attributes (including extended access ACLs, immutable flags, and unlinked `O_PATH` tmpfs fallbacks) through `access_attrs` in `faccessat`, and include `FileKind::GpuFence(_)` in `file_stat_attrs`'s `ANON_DEV` arm.
-- **Why**: Non-FUSE `faccessat` rebuilt a bare `Stat` without access ACLs and disagreed with `open()`, while `fstat` and empty-path `statx` on GPU fence fds returned `EBADF`.
-- **Tradeoffs**: `access_attrs` branches on store, overlay, proc-fd, and proc-exe targets separately from `node_stat` instead of extending the ABI stat buffer.
-- **Watch out**: Any new `PseudoNode` magic-link variant resolving to a store or overlay inode must be handled in `access_attrs` to preserve ACL fidelity.
-- **Source**: 0160070e
-
-### D67: Tmpfs faults batch across extents and `unlink` runs from one parent lookup
-
-- **What**: Batch tmpfs mapping faults with `TmpfsMapping::fault_range`/`fit_fault_range` across populated `SEEK_HOLE` extents and quota-bounded hole allocations, and dispatch `unlink` from one `resolve_parent` using `store.attrs` in `may_delete`, `Store::remove_checked`, `removed_dir` in `detach_points`, and `LazyCell` `store.attrs` loading in `roots_removed`.
-- **Why**: Per-page tmpfs faults ran multiple host syscalls under the BKL, and `unlink` repeated `resolve_parent` five times alongside redundant host `fstatat` and `store.attrs` calls.
-- **Tradeoffs**: `fit_fault_range` falls back to single-page allocation when a multi-page `fallocate` hits quota or host-space exhaustion.
-- **Watch out**: Future changes to `unlink` error precedence must keep the single-walk `remove_checked` closure aligned with Linux 6.1 checks.
-- **Source**: b38371ff
-
-### D68: Path walks use a stack-backed queue and `Cached` serves no-BKL `readlink` and `access`
-
-- **What**: Replace per-component heap allocations in `Vfs::walk_in` with a stack-backed `WalkPending` borrowing slices from the input path and indexed symlink buffers, and add no-BKL `Cached::readlink` and `Cached::access` using `CachedCred` and snapshotted `ROOT_MOUNT` flags.
-- **Why**: Ordinary BKL path walks allocated a `VecDeque` and a `Vec<u8>` per component, and `readlinkat`/`faccessat` lacked no-BKL fast paths.
-- **Tradeoffs**: `WalkPending` reserves a 32-slot inline array on `walk_in`'s stack, and `Cached::access` falls back to the BKL for non-root group or ACL checks.
-- **Watch out**: Symlink target storage still grows up to `MAX_SYMLINKS` per walk, and any new `ROOT_MOUNT`/`ROOT_DEV` flag mutation must keep `rebuild_cached` in sync.
-- **Source**: cb0f3059
 
 ### D69: `fchmodat2` preserves lookup, error and notification order
 
@@ -264,6 +197,14 @@
 - **Tradeoffs**: An extra fd lookup before `lookup_at_or_fd` preserves error order, with `EBADF` for an invalid fd before `ENOENT` for failed authorization, then `ENOTDIR` if directory lookup fails.
 - **Watch out**: An fd created without `record_opener` requires `CAP_DAC_READ_SEARCH` in the initial user namespace.
 - **Source**: 44857822
+
+### D74: Cold `getdents64` and `reach_in` reads batch under `Store::snapshot`, and `Cached::walk` enforces directory search checks
+
+- **What**: Wrap `getdents64`'s `entries.is_none()` fill (leaving `Vfs::accessed` outside so 5 ms deferred commits stay intact) and `Vfs::{found_path,path_of,reach,mounts_from}` in `Store::snapshot`, and enforce `CachedCred::can_search` via `Cached::search_dir` in `Cached::walk` for `Cached::{stat,readlink}`.
+- **Why**: Cold `getdents64` and `reach_in` climbs opened separate SQLite read transactions per miss, and `Cached::walk` previously could not serve non-root `stat`/`readlink` without checking directory search permissions.
+- **Tradeoffs**: Adds one cached `Stat` check per traversed directory in `Cached::walk` (short-circuited for `searches_all`) and still falls back to the BKL for group-dependent (`0750`) or non-owner POSIX ACL directories.
+- **Watch out**: `CachedCred::can_search` and `Cached::search_dir` must preserve strict error precedence (`ENAMETOOLONG` -> `ENOTDIR` -> `EACCES`) matching `Cred::permission` and `Vfs::walk_in`.
+- **Source**: 52f254c5
 
 ## Superseded
 

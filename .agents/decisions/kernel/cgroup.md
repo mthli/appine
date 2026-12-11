@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cgroup"`
 >
-> Last distilled: 2026-12-04 (HEAD = b0e174f1)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions made before kernel/cgroup was split from kernel/procfs retain their `kernel/procfs` tags in `.agents/decisions/kernel/procfs.md`: D4–D6, D9, D24, D26, D37, D41 and the cgroup parts of D1–D3, D13, D25, D31 and D38.
 
@@ -96,8 +96,17 @@
 - **Watch out**: Any future exit or reap path that removes a `ThreadGroup` without calling `cgroup::prune_removed` leaks a `RemovedCgroup` entry until the next prune.
 - **Source**: 380ff224
 
+### D12: `BPF_PROG_LOAD` accepts context-free `BPF_PROG_TYPE_CGROUP_SKB` probes as load-only programs
+
+- **What**: Store `prog_type` on `bpf::Prog`, allow `BPF_PROG_TYPE_CGROUP_SKB` in `BPF_PROG_LOAD` when `expected_attach_type` is `BPF_CGROUP_INET_INGRESS` or `BPF_CGROUP_INET_EGRESS`, report `prog.prog_type` in `BPF_OBJ_GET_INFO_BY_FD`, and reject `Ty::Ctx` loads as well as `BPF_PROG_ATTACH`/`BPF_PROG_DETACH` (including `replace_bpf_fd`) for non-`BPF_PROG_TYPE_CGROUP_DEVICE` programs.
+- **Why**: Older `cilium/ebpf` releases (such as `v0.11.0` in Debian 13's `runc 1.1.15`) probe `BPF_PROG_ATTACH` support by loading a two-instruction `BPF_PROG_TYPE_CGROUP_SKB` program before attaching cgroup device filters.
+- **Tradeoffs**: `struct __sk_buff` context access and cgroup-skb attachment or packet filtering remain unimplemented so BPF stays scoped to cgroup device enforcement.
+- **Watch out**: Real `BPF_PROG_TYPE_CGROUP_SKB` programs that read `__sk_buff` fields receive `EACCES` from the verifier, and attempts to attach `BPF_CGROUP_INET_INGRESS` or `BPF_CGROUP_INET_EGRESS` continue returning `EINVAL`.
+- **Source**: b277501e
+
 ## Superseded
 
 - ~~Unconditional content comparisons for observed cgroup files in affb1e2d (pre-split kernel/procfs D38)~~ → replaced by **D2** in 0f5c5132 (2026-11-17).
 - ~~Disallowing chmod/chown delegation on cgroup nodes (kernel/procfs D4)~~ → replaced by **D4** in 865d24c1 (2026-11-25)
 - ~~Hardcoding `nr_dying_subsys_*` counters to zero in `cgroup.stat` (D9's tradeoff, 88ce4487)~~ → replaced by **D11** in 380ff224 (2026-12-02, no SUPERSEDES declared)
+- ~~Rejecting all non-`BPF_PROG_TYPE_CGROUP_DEVICE` program types on `BPF_PROG_LOAD` (pre-split kernel/procfs D6, 5d7b936)~~ → replaced by **D12** in b277501e (2026-12-04, no SUPERSEDES declared)

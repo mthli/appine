@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/build"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on android/build made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D2–D7, D10, D12–D14, D20–D22, D24–D26, D28 and the dependency portion of D32.
 
@@ -50,11 +50,11 @@
 
 ### D6: Cargo and Android use the same release version
 
-- **What**: Keep Cargo.toml, Cargo.lock and Gradle aligned at Appine 1.2.0 (`versionCode 4` on Android), and keep local `android/app/release` exports out of Git.
-- **Why**: SQLite WAL support on FUSE and nftables monitoring warranted a minor release with the same version in the APK and native packages.
+- **What**: Keep Cargo.toml, Cargo.lock and Gradle aligned at Appine 1.3.0 (`versionCode 5` on Android), and keep local `android/app/release` exports out of Git.
+- **Why**: The APK and native packages must identify the same Appine release.
 - **Tradeoffs**: Cargo and Gradle still declare versions separately and require manual synchronization.
-- **Watch out**: Check both declarations and the lockfile when preparing a release.
-- **Source**: 295fbe95, 3a7019eb, 09645b4f, c1ec39df
+- **Watch out**: Check both declarations and Cargo.lock when preparing a release so neither drifts out of sync.
+- **Source**: 295fbe95, 3a7019eb, 09645b4f, c1ec39df, 85f70179
 
 ### D7: The pinned virglrenderer Venus decoder is verified, patched separately and built with CMake
 

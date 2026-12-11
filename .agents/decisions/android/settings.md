@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/settings"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on android/settings made before it was split from android/setup keep their `android/setup` tags and live in `.agents/decisions/android/setup.md`: D10–D12, D21–D23, D25, D26, D28, D31–D33, D35, D36, D38, D41, and the Settings halves of D1, D3, D9, D14 and D15.
 
@@ -39,3 +39,27 @@
 - **Tradeoffs**: After the first request, the row opens app details, where the user must find the Nearby devices permission.
 - **Watch out**: The Android 17 settings flow and vendor permission layouts still need device verification.
 - **Source**: 0e3bd4c3
+
+### D5: Settings exposes a default English keyboard toggle in the Terminal group
+
+- **What**: Add a nonpersistent `englishKeyboard` switch after `volumeKeys` in the Terminal category, disabled while unbound and rendered with localized on/off summaries through `TerminalService.setEnglishKeyboard`.
+- **Why**: Multilingual users need an accessible, off-by-default Terminal setting that applies immediately and tracks service binding state.
+- **Tradeoffs**: Adds one row to the Terminal settings category.
+- **Watch out**: Standard layout checks across locales and font scales remain needed.
+- **Source**: 30970360
+
+### D6: Backup export and import rows hand off SAF URIs through `PendingBackupExport`
+
+- **What**: Add Export backup and Import backup rows to the System group with `showPrivate()` confirmation dialogs, `CreateDocument("application/gzip")`, broadened `OpenDocument` MIME filters, and a fragment-scoped `PendingBackupExport` ViewModel for single-use authorization, deferred URI dispatch across rebind, and `Privacy.deferNextUnlock`.
+- **Why**: Returning from Android's SAF document picker delivers `ActivityResultCallback` before `SettingsFragment` rebinds `TerminalService`, and Privacy mode background-locks Settings while the picker is open.
+- **Tradeoffs**: Transient picker state lives in a fragment-scoped ViewModel and is intentionally discarded on process death to prevent stale replays.
+- **Watch out**: Some OEM document pickers may still grey out `.tar.gz` files based on local MIME sniffing despite the broadened filter list.
+- **Source**: 7c8c57c9
+
+### D7: Settings displays toast-flagged service notices as long toasts
+
+- **What**: Update `SettingsFragment.onNotice` to display toast-flagged `TerminalService.Notice` values with `Toast.LENGTH_LONG` while keeping `showPrivate()` dialogs for non-toast notices.
+- **Why**: Reopening Settings before `MainActivity` consumes a pending backup result must honor the service's toast presentation flag.
+- **Tradeoffs**: `SettingsFragment` does not retain a cancelable toast handle on privacy pause, matching its existing diagnostic-export and mirror toasts.
+- **Watch out**: Keep `SettingsFragment.onNotice` aligned with `MainActivity.onNotice` if future `TerminalService.Notice` presentation modes are added.
+- **Source**: 8ec2095f

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/native"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D4 were seeded by hand from the retired design
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D4 were seeded by hand from the retired design
 > doc §11 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -198,6 +198,14 @@
 - **Tradeoffs**: The exception affects linting only and leaves runtime initialization unchanged.
 - **Watch out**: Keep the initializer constant when editing this declaration because Clippy’s check is suppressed here.
 - **Source**: 0483e1a0
+
+### D44: Backup JNI streams over duplicated SAF fds with a handle-table cancel flag and `backup:*` error sentinels
+
+- **What**: `hosts/android/src/lib.rs` and `Native.kt` add `newCancelFlag`/`cancelFlag`/`freeCancelFlag` (backed by a mutex-guarded `BTreeMap` `CANCEL_FLAGS` table of `Arc<AtomicBool>`), `exportRootfs`, `importRootfsFd` (duplicating SAF fds via `F_DUPFD_CLOEXEC`), and `validateBackupStore`, map `ECANCELED`/`ENOSPC`/validation errors to `backup:*` `IOException` sentinels, and keep `BackupProgress.onProgress` in `proguard-rules.pro`.
+- **Why**: Multi-GB rootfs backups must stream directly over SAF file descriptors without staging in `cacheDir` and check cancellation without JNI upcalls inside the 64 KiB I/O loop.
+- **Tradeoffs**: Adds a small global handle table (`CANCEL_FLAGS`) and string-sentinel error decoding across JNI instead of custom Java exception classes.
+- **Watch out**: Keep `proguard-rules.pro` and `Native.kt` signatures synchronized with `hosts/android/src/lib.rs` so R8 never strips `BackupProgress.onProgress`.
+- **Source**: 7c8c57c9
 
 ## Superseded
 

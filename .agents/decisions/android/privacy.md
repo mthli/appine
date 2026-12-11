@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/privacy"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions made before android/privacy was split from android/terminal retain their `android/terminal` tags in `.agents/decisions/android/terminal.md`: the boundary in D4, lifecycle protection in D60 and export authorization in D61 (f61072f3 Decision 1 and c7309c0c Decision 3).
 
@@ -23,3 +23,11 @@
 - **Tradeoffs**: Tapping Copy can require the user to unlock before the address reaches the clipboard.
 - **Watch out**: A copy action posted before privacy mode changed must honor the lock state at delivery.
 - **Source**: 118e3d96
+
+### D3: Backup exports require a separate fresh authentication purpose
+
+- **What**: Extend `Privacy.Purpose` with `EXPORT_BACKUP`, tag `ExportAuthorization` and `canExport` with their `Purpose`, and route backup export authentication through `Privacy.requestBackupExport` and `ExportListener.onBackupExportAuthorized`.
+- **Why**: Plaintext rootfs backups contain credentials and shell history, so Privacy mode must require fresh authentication that cannot be cross-substituted with diagnostic log export grants.
+- **Tradeoffs**: Every backup export under Privacy mode requires a fresh biometric or device-credential prompt even when Settings is already unlocked.
+- **Watch out**: Any future export surface must pass its own `Purpose` to `canExport` rather than relying on the `EXPORT_LOGS` default.
+- **Source**: 7c8c57c9

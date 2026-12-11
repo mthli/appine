@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -151,3 +151,27 @@
 - **Tradeoffs**: The automated case keeps the Android instrumentation process alive across the guest restart.
 - **Watch out**: Android process and activity restoration still need a separate app-level force-stop check.
 - **Source**: 35c0736b
+
+### D19: Terminal input tests cover IME shadow-buffer diffing and unsafe replacements
+
+- **What**: `TerminalInputTest` updates `replacementIsDeliveredImmediatelyAndNotReplayedOnFinish` for the mirrored `editable` buffer and adds six cases covering `replaceText` diffs, `setComposingRegion` replacement and undo-commit preedit, selection swipe-to-delete, emoji surrogate pairs, CJK composition after committed text, Backspace/Enter/extra-key sync, and unsafe `replaceText` confirmation without premature deletions.
+- **Why**: Shadow-buffered IME diffing, batch edits, code-point deletion, CJK preedit, key synchronization, and unsafe replacement handling require automated regression coverage against the real `VtView` connection and native encoder.
+- **Tradeoffs**: Instrumentation drives `InputConnection` directly rather than automating vendor keyboard UIs.
+- **Watch out**: Verified on `Pixel_10_Pro_Fold_API_37` and `Pixel_4a_API_34`, leaving physical devices and third-party keyboards outside automated coverage.
+- **Source**: 9de434e3
+
+### D20: English keyboard tests check default-off persistence and `EditorInfo.hintLocales`
+
+- **What**: `TerminalInputTest.englishKeyboardSettingControlsHintLocales` (using an isolated `ContextWrapper`) and `SearchExtraKeysInstrumentedTest.englishKeyboardSettingUpdatesSearchFieldHintLocales` verify `Settings` default-off persistence, `EditorInfo.hintLocales` propagation in `VtView` and `SearchBarView`, password-mode coexistence, and the absence of `IME_FLAG_FORCE_ASCII`.
+- **Why**: Default English keyboard preference propagation across both input surfaces needs regression coverage without forcing ASCII-only layouts.
+- **Tradeoffs**: Tests inspect `EditorInfo.hintLocales` directly rather than driving real IME layouts, and were not executed on a device in that change.
+- **Watch out**: Run `connectedDebugAndroidTest` on a device or emulator alongside manual Gboard and CJK IME checks before release.
+- **Source**: 30970360
+
+### D21: Backup tests cover atomic swaps, wake locks, round-trip boot, isolation, and toast notices
+
+- **What**: `BackupUnitTest`, `TerminalServiceLifecycleTest`, and five `BackupTest` instrumentation cases exercise atomic store swaps, error mapping, backup wake locks, round-trip guest boot, rollback, Privacy cross-purpose isolation, store-lock exclusion, and `TerminalService.Notice` toast-flag assertions across backup outcomes.
+- **Why**: Guest system backup spans JNI fd duplication, atomic filesystem swaps, `Rootfs.access` locking, Privacy isolation, and `TerminalService` lifecycle and toast notices, requiring both fast JVM tests and emulator coverage.
+- **Tradeoffs**: Emulator tests use `Uri.fromFile` and local `ParcelFileDescriptor` rather than interactive SAF pickers or biometrics, and the `Notice.toast` update was compile-checked only without re-running on an emulator.
+- **Watch out**: Provider-specific SAF quirks, real biometric prompts, and on-device `Toast.LENGTH_LONG` rendering under Privacy mode or activity transitions remain outside automated instrumentation coverage.
+- **Source**: 7c8c57c9, 8ec2095f

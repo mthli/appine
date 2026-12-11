@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -87,6 +87,22 @@
 - **Tradeoffs**: Both filesystem fixtures need an extra close and reopen to observe the released device.
 - **Watch out**: An fd held across the release checks keeps the device in rundown.
 - **Source**: ef32d35f
+
+### D11: Console panic-containment tests park a `read_console_run_state` reader before fault injection
+
+- **What**: `host_calls_survive_kernel_bugs` in `hosts/cli/tests/guest_programs.rs` spawns a scoped thread that parks in `Machine::read_console_run_state` before launching `bugs host-call-then-read`, asserting `Err(Errno::EIO)`, guest `SIGHUP` termination, and subsequent `Err(Errno::ENOENT)`.
+- **Why**: Testing only `Machine::read_console` did not deterministically cover a `read_console_run_state` caller already parked when `HOOK_PANIC_IN_HOST` fires.
+- **Tradeoffs**: Adds a 20 ms wait per tier in `host_calls_survive_kernel_bugs` so the reader thread reliably parks before spawn.
+- **Watch out**: Even if heavy host load outraces the 20 ms wait, `on_console_unlocked` still catches `Trap::HostCall` on entry so the test remains deterministic.
+- **Source**: 9e8077b7
+
+### D12: `appine-run --export` exports an inode store directly alongside `--import`
+
+- **What**: `hosts/cli/src/main.rs` adds `--export <tar.gz>` (mutually exclusive with `--import`, backed by `appine_kernel::export_rootfs` and removing partial output files on failure), paired with the `export_and_import_round_trip_runs_guest` integration test in `hosts/cli/tests/rootfs_programs.rs`.
+- **Why**: Desktop users and host-side integration tests need a direct CLI path to export an inode store rather than restricting backup export to Android.
+- **Tradeoffs**: CLI export passes a fixed `AtomicBool(false)` cancel flag instead of installing a `SIGINT` handler.
+- **Watch out**: Interrupting `appine-run --export` with `SIGINT` leaves a truncated archive on disk until manually removed.
+- **Source**: 7c8c57c9
 
 ## Superseded
 
