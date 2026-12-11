@@ -97,6 +97,7 @@ void dbt_trace_free(struct appine_dbt *d)
     d->prof_evict = 0;
     d->prof_dirty = false;
     d->reject_dirty = false;
+    d->prewarm_next_slot = 0;
 }
 
 static void prof_clear_state_locked(struct appine_dbt *d)
@@ -119,6 +120,7 @@ void dbt_trace_flush_locked(struct appine_dbt *d)
     atomic_store_explicit(&d->trace_live, 0, memory_order_relaxed);
     d->trace_high = 0;
     atomic_store_explicit(&d->prof_tramps, 0, memory_order_relaxed);
+    d->prewarm_next_slot = 0;
     prof_clear_state_locked(d);
 }
 
@@ -432,9 +434,11 @@ static uint32_t *emit_prof_trampoline(struct appine_dbt *d, unsigned slot, uint6
 
 uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cursor,
                                             uint64_t head_pc, uint32_t *orig_target,
-                                            uint64_t *prewarm_used)
+                                            uint16_t *next_slot, bool hinted)
 {
-    if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
+    if (!orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0 || !next_slot)
+        return NULL;
+    if (*next_slot >= TRACE_PREWARM_SLOTS)
         return NULL;
     if (atomic_load_explicit(&d->trace_live, memory_order_relaxed) >= TRACE_MAX)
         return NULL;
@@ -444,15 +448,12 @@ uint32_t *dbt_trace_emit_prewarm_trampoline(struct appine_dbt *d, uint32_t **cur
         return NULL;
     if (trace_is_rejected(d, head_pc))
         return NULL;
-    unsigned ctr_slot = trace_key_hash(head_pc) & (TRACE_PREWARM_SLOTS - 1u);
-    if (prewarm_used && ((prewarm_used[ctr_slot >> 6] >> (ctr_slot & 63)) & 1u))
-        return NULL;
+    unsigned ctr_slot = (*next_slot)++;
     uint32_t *tramp = *cursor;
     size_t ctr_off = TRACE_PREWARM_OFF + (size_t)ctr_slot * sizeof(uint16_t);
-    emit_prof_trampoline_at(d, tramp, ctr_off, TRACE_PREWARM_HOT_SHIFT, head_pc, orig_target, 0);
+    unsigned shift = hinted ? TRACE_HOT_SHIFT : TRACE_PREWARM_HOT_SHIFT;
+    emit_prof_trampoline_at(d, tramp, ctr_off, shift, head_pc, orig_target, 0);
     *cursor = tramp + TRACE_TRAMP_WORDS;
-    if (prewarm_used)
-        prewarm_used[ctr_slot >> 6] |= UINT64_C(1) << (ctr_slot & 63);
     atomic_store_explicit(&d->prof_tramps, tramps + 1, memory_order_relaxed);
     return tramp;
 }
@@ -515,7 +516,7 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
         return orig_target;
     if (!site || !orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
         return orig_target;
-    if (d->flushing || d->flush_wanted || d->poisoned)
+    if (dbt_flush_pending_relaxed(d) || d->poisoned)
         return orig_target;
     if (atomic_load_explicit(&d->trace_live, memory_order_relaxed) >= TRACE_MAX)
         return orig_target;
@@ -807,8 +808,7 @@ static bool trace_record(struct appine_dbt_thread *t, struct appine_cpu *c, stru
             return true;
         }
         if ((pc & (3 | ~PC_MASK)) || pc == 0 || c->nwatch != 0 ||
-            __atomic_load_n(&d->flushing, __ATOMIC_RELAXED) ||
-            __atomic_load_n(&d->flush_wanted, __ATOMIC_RELAXED)) {
+            dbt_flush_pending_relaxed(d)) {
             tb->tail_pc = pc;
             return tb->nsteps > 0;
         }
@@ -1024,24 +1024,33 @@ enum hoist_cand_kind {
     HOIST_CAND_NONE = 0,
     HOIST_CAND_REG = 1,
     HOIST_CAND_CONST = 2,
+    HOIST_CAND_MREG = 3,
 };
 
 struct hoist_cand {
     uint8_t kind;
-    uint8_t base_reg;
+    uint8_t base_reg; /* 0..30 = GPR, 31 = SP, 32 = HOIST_BASE_TPIDR */
+    uint8_t idx_reg;  /* M_REG index GPR (0..30) */
+    uint8_t option;
+    uint8_t shift;
     uint8_t write;
     uint32_t bytes;
-    int64_t val; /* signed offset from entry(base_reg) for REG; guest VA for CONST */
+    int64_t val; /* signed offset from entry base for REG/MREG; guest VA for CONST */
 };
 
-#define TRACE_HOIST_CONST_CANDS 8
+#define TRACE_HOIST_PLAN_MAX 64
+#define TRACE_HOIST_CONST_CANDS 16
 
 struct hoist_plan_group {
-    bool known;
+    uint8_t kind;
     uint8_t rn;
+    uint8_t rm;
+    uint8_t option;
+    uint8_t shift;
     bool write;
     unsigned count;
     int64_t lo, hi;
+    int64_t anchor;
     uint64_t kval;
 };
 
@@ -1086,12 +1095,14 @@ static inline bool hoist_const_addr_ok(uint64_t addr, unsigned bytes)
            ((addr + bytes - 1) >> APPINE_VA_BITS) == 0;
 }
 
-/* Abstract-interpret `tb->steps` to record register-relative and compile-time constant memory
- * candidates in `cand[]`, returning the bitmask of live-in bases returning to entry(r) + 0. */
-static uint32_t trace_collect_hoist_cands(const struct appine_dbt *d, const struct trace_buf *tb,
+/* Abstract-interpret `tb->steps` to record register-relative (including TPIDR_EL0), M_REG, and
+ * compile-time constant memory candidates in `cand[]`, returning the bitmask of loop-invariant
+ * bases (bits 0..30 = GPRs, 31 = aligned SP, 32 = HOIST_BASE_TPIDR). */
+static uint64_t trace_collect_hoist_cands(const struct appine_dbt *d, const struct trace_buf *tb,
                                           struct hoist_cand *cand)
 {
     struct hoist_state st = {.valid = ~0u, .konst = 0, .sp_align_ok = true};
+    bool tpidr_invariant = true;
     for (unsigned r = 0; r < 32; r++) {
         st.root[r] = (uint8_t)r;
         st.off[r] = 0;
@@ -1133,11 +1144,8 @@ static uint32_t trace_collect_hoist_cands(const struct appine_dbt *d, const stru
             if (FIELD(insn, 28, 24) == 0x10) { /* ADR/ADRP */
                 unsigned rd = insn & 31;
                 if (rd < 31) {
-                    uint64_t imm = ((uint64_t)FIELD(insn, 23, 5) << 2) | FIELD(insn, 30, 29);
-                    int64_t disp = (int64_t)(imm << 43) >> 43;
                     st.valid &= ~(1u << rd);
-                    st.kval[rd] = BIT(insn, 31) ? (pc & ~UINT64_C(0xfff)) + ((uint64_t)disp << 12)
-                                                : pc + (uint64_t)disp;
+                    st.kval[rd] = dbt_decode_adr(insn, pc);
                     st.konst |= 1u << rd;
                 }
                 continue;
@@ -1151,8 +1159,7 @@ static uint32_t trace_collect_hoist_cands(const struct appine_dbt *d, const stru
             unsigned rd = insn & 31, rn = FIELD(insn, 9, 5);
 
             /* Update compile-time constant tracking. */
-            if ((op == 0x91000000u || op == 0xd1000000u) && rd < 31 && rn < 31 &&
-                ((st.konst >> rn) & 1)) {
+            if (dbt_is_addsub_imm64(op) && rd < 31 && rn < 31 && ((st.konst >> rn) & 1)) {
                 st.kval[rd] = st.kval[rn] + (uint64_t)dbt_affine_addsub_delta(insn);
                 st.konst |= 1u << rd;
             } else if ((insn & 0xffe0ffe0u) == 0xaa0003e0u && rd < 31) {
@@ -1238,7 +1245,54 @@ static uint32_t trace_collect_hoist_cands(const struct appine_dbt *d, const stru
                             .val = (int64_t)addr,
                         };
                     }
-                } else if (m.mode != M_REG) {
+                } else if (m.mode == M_REG) {
+                    if (m.rm == 31) {
+                        if ((st.valid >> m.rn) & 1) {
+                            bool sp_ok = m.rn != 31 || hoist_sp_aligned(&st);
+                            int64_t start = st.off[m.rn];
+                            if (sp_ok && start > -GROUP_OFF_LIMIT && start < GROUP_OFF_LIMIT) {
+                                cand[j] = (struct hoist_cand){
+                                    .kind = HOIST_CAND_REG,
+                                    .base_reg = st.root[m.rn],
+                                    .write = !m.load,
+                                    .bytes = bytes,
+                                    .val = start,
+                                };
+                            }
+                        } else if (m.rn < 31 && ((st.konst >> m.rn) & 1)) {
+                            uint64_t addr = st.kval[m.rn];
+                            if (hoist_const_addr_ok(addr, bytes)) {
+                                cand[j] = (struct hoist_cand){
+                                    .kind = HOIST_CAND_CONST,
+                                    .write = !m.load,
+                                    .bytes = bytes,
+                                    .val = (int64_t)addr,
+                                };
+                            }
+                        }
+                    } else if (((st.valid >> m.rn) & 1) && ((st.valid >> m.rm) & 1) &&
+                               st.root[m.rm] < 31) {
+                        bool sp_ok = m.rn != 31 || hoist_sp_aligned(&st);
+                        int64_t delta = st.off[m.rn];
+                        bool rm_ok = st.off[m.rm] == 0;
+                        if (!rm_ok && (m.option == 3 || m.option == 7)) {
+                            delta += (int64_t)((uint64_t)st.off[m.rm] << m.shift);
+                            rm_ok = true;
+                        }
+                        if (sp_ok && rm_ok && delta > -GROUP_OFF_LIMIT && delta < GROUP_OFF_LIMIT) {
+                            cand[j] = (struct hoist_cand){
+                                .kind = HOIST_CAND_MREG,
+                                .base_reg = st.root[m.rn],
+                                .idx_reg = st.root[m.rm],
+                                .option = (uint8_t)m.option,
+                                .shift = (uint8_t)m.shift,
+                                .write = !m.load,
+                                .bytes = bytes,
+                                .val = delta,
+                            };
+                        }
+                    }
+                } else {
                     if ((st.valid >> m.rn) & 1) {
                         bool sp_ok = m.rn != 31 || hoist_sp_aligned(&st);
                         int64_t start = dbt_member_start(&m, st.off[m.rn]);
@@ -1294,6 +1348,28 @@ static uint32_t trace_collect_hoist_cands(const struct appine_dbt *d, const stru
             continue;
         }
 
+        if (dbt_is_msr_tpidr_el0(insn)) { /* MSR TPIDR_EL0 */
+            tpidr_invariant = false;
+            for (unsigned r = 0; r < 31; r++) {
+                if (((st.valid >> r) & 1) && st.root[r] == HOIST_BASE_TPIDR)
+                    st.valid &= ~(1u << r);
+            }
+            continue;
+        }
+        if (dbt_is_mrs_tpidr_el0(insn)) { /* MRS TPIDR_EL0 */
+            unsigned rt = insn & 31;
+            if (rt < 31) {
+                st.konst &= ~(1u << rt);
+                if (tpidr_invariant) {
+                    st.root[rt] = HOIST_BASE_TPIDR;
+                    st.off[rt] = 0;
+                    st.valid |= 1u << rt;
+                } else {
+                    st.valid &= ~(1u << rt);
+                }
+            }
+            continue;
+        }
         if (dbt_is_nogpr_ctrl(insn) || (insn & 0xfff00000u) == 0xd5100000u ||
             insn == 0xd500401fu || insn == 0xd500403fu || insn == 0xd500405fu)
             continue;
@@ -1303,22 +1379,26 @@ static uint32_t trace_collect_hoist_cands(const struct appine_dbt *d, const stru
                 hoist_kill_reg(&st, rt);
             continue;
         }
+        tpidr_invariant = false;
         hoist_kill_all(&st);
     }
 
-    uint32_t inv_mask = 0;
+    uint64_t inv_mask = 0;
     for (unsigned r = 0; r < 32; r++) {
         if (((st.valid >> r) & 1) && st.root[r] == r && st.off[r] == 0 &&
             (r != 31 || st.sp_align_ok))
-            inv_mask |= 1u << r;
+            inv_mask |= UINT64_C(1) << r;
     }
+    if (tpidr_invariant)
+        inv_mask |= UINT64_C(1) << HOIST_BASE_TPIDR;
     return inv_mask;
 }
 
 /*
- * Analyze a closed-loop trace for loop-invariant base addresses (both live-in GPR/SP bases with
- * net-zero affine delta across the iteration, and compile-time constant ADR/ADRP/M_LITERAL
- * addresses) and select up to TRACE_HOIST_MAX hoisted Soft-TLB groups into `hoist`.
+ * Analyze a closed-loop trace for loop-invariant base addresses (live-in GPR/SP bases with
+ * net-zero affine delta across the iteration, TLS TPIDR_EL0, loop-invariant M_REG bases, and
+ * compile-time constant ADR/ADRP/M_LITERAL addresses), clustering multiple 2 KiB windows per base
+ * and selecting up to TRACE_HOIST_MAX hoisted Soft-TLB groups into `hoist`.
  *
  * Pre-header validation stores each hoisted host base in cpu->dbt_groups[slot] and exits with
  * R_UNGROUP at head_pc before executing any guest instruction on failure, preserving exact
@@ -1335,13 +1415,10 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
 
     struct hoist_cand cand[TRACE_MAX_INSNS];
     memset(cand, 0, tb->nsteps * sizeof(cand[0]));
-    uint32_t inv_mask = trace_collect_hoist_cands(d, tb, cand);
+    uint64_t inv_mask = trace_collect_hoist_cands(d, tb, cand);
 
-    /* Build candidate hoisted groups (up to 32 live-in reg groups + TRACE_HOIST_CONST_CANDS). */
-    struct hoist_plan_group plans[32 + TRACE_HOIST_CONST_CANDS];
+    struct hoist_plan_group plans[TRACE_HOIST_PLAN_MAX];
     unsigned nplans = 0;
-    int8_t reg_plan[32];
-    memset(reg_plan, -1, sizeof(reg_plan));
     int8_t cand_plan[TRACE_MAX_INSNS];
     int32_t cand_off[TRACE_MAX_INSNS];
     memset(cand_plan, -1, tb->nsteps);
@@ -1357,34 +1434,95 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
                 continue;
             int64_t start = cand[j].val;
             int64_t end = start + (int64_t)cand[j].bytes;
-            if (!dbt_member_fits(x, &m, start))
-                continue;
-            if (reg_plan[r] < 0) {
-                if (end - start > GROUP_SPAN)
+            int joined = -1;
+            int32_t joined_off = 0;
+            for (unsigned p = 0; p < nplans; p++) {
+                if (plans[p].kind != TRACE_HOIST_REG || plans[p].rn != r)
                     continue;
-                reg_plan[r] = (int8_t)nplans;
+                int64_t diff = start - plans[p].anchor;
+                int64_t nlo = start < plans[p].lo ? start : plans[p].lo;
+                int64_t nhi = end > plans[p].hi ? end : plans[p].hi;
+                if (nhi - nlo <= GROUP_SPAN && nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT &&
+                    diff > -GROUP_OFF_LIMIT && diff < GROUP_OFF_LIMIT &&
+                    dbt_member_fits(x, &m, diff)) {
+                    plans[p].lo = nlo;
+                    plans[p].hi = nhi;
+                    plans[p].write |= cand[j].write != 0;
+                    plans[p].count++;
+                    joined = (int)p;
+                    joined_off = (int32_t)diff;
+                    break;
+                }
+            }
+            if (joined >= 0) {
+                cand_plan[j] = (int8_t)joined;
+                cand_off[j] = joined_off;
+            } else if (nplans < TRACE_HOIST_PLAN_MAX && end - start <= GROUP_SPAN &&
+                       dbt_member_fits(x, &m, 0)) {
+                int idx = (int)nplans;
                 plans[nplans++] = (struct hoist_plan_group){
-                    .known = false,
+                    .kind = TRACE_HOIST_REG,
                     .rn = (uint8_t)r,
                     .write = cand[j].write != 0,
                     .count = 1,
                     .lo = start,
                     .hi = end,
+                    .anchor = start,
                 };
-                cand_plan[j] = reg_plan[r];
-                cand_off[j] = (int32_t)start;
-            } else {
-                struct hoist_plan_group *pg = &plans[reg_plan[r]];
-                int64_t nlo = start < pg->lo ? start : pg->lo;
-                int64_t nhi = end > pg->hi ? end : pg->hi;
-                if (nhi - nlo <= GROUP_SPAN && nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT) {
-                    pg->lo = nlo;
-                    pg->hi = nhi;
-                    pg->write |= cand[j].write != 0;
-                    pg->count++;
-                    cand_plan[j] = reg_plan[r];
-                    cand_off[j] = (int32_t)start;
+                cand_plan[j] = (int8_t)idx;
+                cand_off[j] = 0;
+            }
+        } else if (cand[j].kind == HOIST_CAND_MREG) {
+            unsigned r = cand[j].base_reg;
+            unsigned rm = cand[j].idx_reg;
+            if (!((inv_mask >> r) & 1) || !((inv_mask >> rm) & 1))
+                continue;
+            struct memop m;
+            if (!trace_decode_step_memop(&tb->steps[j], &m))
+                continue;
+            int64_t start = cand[j].val;
+            int64_t end = start + (int64_t)cand[j].bytes;
+            int joined = -1;
+            int32_t joined_off = 0;
+            for (unsigned p = 0; p < nplans; p++) {
+                if (plans[p].kind != TRACE_HOIST_MREG || plans[p].rn != r || plans[p].rm != rm ||
+                    plans[p].option != cand[j].option || plans[p].shift != cand[j].shift)
+                    continue;
+                int64_t diff = start - plans[p].anchor;
+                int64_t nlo = start < plans[p].lo ? start : plans[p].lo;
+                int64_t nhi = end > plans[p].hi ? end : plans[p].hi;
+                if (nhi - nlo <= GROUP_SPAN && nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT &&
+                    diff > -GROUP_OFF_LIMIT && diff < GROUP_OFF_LIMIT &&
+                    dbt_member_fits(x, &m, diff)) {
+                    plans[p].lo = nlo;
+                    plans[p].hi = nhi;
+                    plans[p].write |= cand[j].write != 0;
+                    plans[p].count++;
+                    joined = (int)p;
+                    joined_off = (int32_t)diff;
+                    break;
                 }
+            }
+            if (joined >= 0) {
+                cand_plan[j] = (int8_t)joined;
+                cand_off[j] = joined_off;
+            } else if (nplans < TRACE_HOIST_PLAN_MAX && end - start <= GROUP_SPAN &&
+                       dbt_member_fits(x, &m, 0)) {
+                int idx = (int)nplans;
+                plans[nplans++] = (struct hoist_plan_group){
+                    .kind = TRACE_HOIST_MREG,
+                    .rn = (uint8_t)r,
+                    .rm = (uint8_t)rm,
+                    .option = cand[j].option,
+                    .shift = cand[j].shift,
+                    .write = cand[j].write != 0,
+                    .count = 1,
+                    .lo = start,
+                    .hi = end,
+                    .anchor = start,
+                };
+                cand_plan[j] = (int8_t)idx;
+                cand_off[j] = 0;
             }
         } else if (cand[j].kind == HOIST_CAND_CONST) {
             struct memop m;
@@ -1394,7 +1532,7 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
             int joined = -1;
             int32_t joined_off = 0;
             for (unsigned p = 0; p < nplans; p++) {
-                if (!plans[p].known)
+                if (plans[p].kind != TRACE_HOIST_CONST)
                     continue;
                 uint64_t base = plans[p].kval;
                 if (addr >= base ? (addr - base) >= GROUP_SPAN : (base - addr) >= GROUP_SPAN)
@@ -1418,11 +1556,11 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
             if (joined >= 0) {
                 cand_plan[j] = (int8_t)joined;
                 cand_off[j] = joined_off;
-            } else if (nconst < TRACE_HOIST_CONST_CANDS && cand[j].bytes <= GROUP_SPAN &&
-                       dbt_member_fits(x, &m, 0)) {
+            } else if (nplans < TRACE_HOIST_PLAN_MAX && nconst < TRACE_HOIST_CONST_CANDS &&
+                       cand[j].bytes <= GROUP_SPAN && dbt_member_fits(x, &m, 0)) {
                 int idx = (int)nplans;
                 plans[nplans++] = (struct hoist_plan_group){
-                    .known = true,
+                    .kind = TRACE_HOIST_CONST,
                     .write = cand[j].write != 0,
                     .count = 1,
                     .lo = 0,
@@ -1440,7 +1578,7 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
         return;
 
     /* Select up to TRACE_HOIST_MAX groups ranked by hoisted access count descending. */
-    int8_t plan_to_slot[32 + TRACE_HOIST_CONST_CANDS];
+    int8_t plan_to_slot[TRACE_HOIST_PLAN_MAX];
     memset(plan_to_slot, -1, nplans);
     for (unsigned slot = 0; slot < TRACE_HOIST_MAX && slot < nplans; slot++) {
         int best = -1;
@@ -1448,18 +1586,23 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
             if (plan_to_slot[p] >= 0)
                 continue;
             if (best < 0 || plans[p].count > plans[best].count ||
-                (plans[p].count == plans[best].count && !plans[p].known && plans[best].known))
+                (plans[p].count == plans[best].count &&
+                 plans[p].kind != TRACE_HOIST_CONST && plans[best].kind == TRACE_HOIST_CONST))
                 best = (int)p;
         }
         if (best < 0)
             break;
         plan_to_slot[best] = (int8_t)slot;
         hoist->groups[slot] = (struct trace_hoist_group){
+            .kind = plans[best].kind,
             .rn = plans[best].rn,
+            .rm = plans[best].rm,
+            .option = plans[best].option,
+            .shift = plans[best].shift,
             .slot = (uint8_t)slot,
             .write = plans[best].write,
-            .known = plans[best].known,
             .lo = (int32_t)plans[best].lo,
+            .anchor = (int32_t)plans[best].anchor,
             .bytes = (uint32_t)(plans[best].hi - plans[best].lo),
             .kval = plans[best].kval,
         };
@@ -1483,7 +1626,7 @@ static void emit_trace_hoist_preheader(struct xlate *x, const struct trace_hoist
     bool sp_checked = false;
     for (unsigned h = 0; h < hoist->ngroups; h++) {
         const struct trace_hoist_group *g = &hoist->groups[h];
-        if (g->known) {
+        if (g->kind == TRACE_HOIST_CONST) {
             uint64_t addr = g->kval + (uint64_t)(int64_t)g->lo;
             emit_mov_const(x, T0, addr);
             if (((addr ^ (addr + g->bytes - 1)) >> APPINE_PAGE_SHIFT) == 0)
@@ -1493,33 +1636,48 @@ static void emit_trace_hoist_preheader(struct xlate *x, const struct trace_hoist
             emit(x, enc_add_lsl(T2, T2, T0, 0));
             emit_add_const(x, T2, T2, -(int64_t)g->lo);
         } else {
-            unsigned rn = g->rn == 31 ? REG_SP : g->rn;
-            if (rn == REG_SP && !sp_checked) {
+            if (g->rn == 31 && !sp_checked) {
                 emit(x, enc_and_low(T1, SP_HOST, 4));
                 emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
                 sp_checked = true;
                 x->sp_aligned = true;
             }
-            bool base_in_t0 = false;
-            unsigned base = rn == REG_SP ? SP_HOST : rn;
-            if (rn != REG_SP && is_stolen(rn)) {
-                emit_load_guest(x, T0, rn);
+            unsigned base;
+            if (g->rn == HOIST_BASE_TPIDR) {
+                emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, tpidr_el0)));
                 base = T0;
-                base_in_t0 = true;
-            }
-            bool in_granule = rn == REG_SP && (g->lo & 15) + g->bytes <= 16;
-            bool last_ready = dbt_emit_address_imm(x, base, g->lo, g->bytes, in_granule);
-            dbt_emit_tlb_check(x, head_pc, g->bytes, g->write, in_granule, last_ready, R_UNGROUP);
-            if (base_in_t0) {
-                emit(x, enc_add_lsl(T2, T2, T0, 0));
-                emit_add_const(x, T2, T2, -(int64_t)g->lo);
+            } else if (g->rn == 31) {
+                base = SP_HOST;
+            } else if (is_stolen(g->rn)) {
+                emit_load_guest(x, T0, g->rn);
+                base = T0;
             } else {
-                emit(x, enc_add_lsl(T2, T2, base, 0));
+                base = g->rn;
             }
+            bool in_granule = false;
+            if (g->kind == TRACE_HOIST_MREG) {
+                unsigned idx = g->rm;
+                if (idx != 31 && is_stolen(idx)) {
+                    emit_load_guest(x, T1, idx);
+                    idx = T1;
+                }
+                emit(x, enc_add_ext(T0, base, idx, g->option, g->shift));
+                base = T0;
+            } else {
+                in_granule = g->rn == 31 && (g->lo & 15) + g->bytes <= 16;
+            }
+            unsigned addr_reg = T0;
+            bool last_ready =
+                dbt_emit_address_imm_reg(x, base, g->lo, g->bytes, in_granule, &addr_reg);
+            dbt_emit_tlb_check_reg(x, head_pc, addr_reg, g->bytes, g->write, in_granule, last_ready,
+                                   R_UNGROUP);
+            emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
+            emit_add_const(x, T2, T2, (int64_t)g->anchor - (int64_t)g->lo);
         }
         emit(x, enc_str_x(T2, CTX, offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)g->slot));
     }
     x->t2_group = -1;
+    dbt_tmp_reset(x);
 }
 
 static void emit_trace_set_lr(struct xlate *x, uint64_t ret_pc)
@@ -1536,7 +1694,7 @@ static unsigned emit_trace_target_cmp(struct xlate *x, unsigned rn, uint64_t exp
 {
     unsigned reg = rn;
     if (is_stolen(reg)) {
-        emit_load_guest(x, T0, reg);
+        emit_load_guest_cached(x, T0, reg);
         reg = T0;
     }
     emit_mov_const(x, T1, expected);
@@ -1548,6 +1706,7 @@ static inline void emit_trace_kick_check(struct xlate *x, uint64_t head_pc)
 {
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, pending)));
     emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_KICK, head_pc);
+    dbt_tmp_reset(x);
 }
 
 static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
@@ -1586,6 +1745,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->active_groups = 0;
     memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
     x->t2_group = -1;
+    dbt_tmp_reset(x);
 
     trace_plan_hoist(d, x, tb, &tb->hoist);
     if (!worthwhile && tb->hoist.ngroups == 0) {
@@ -1613,6 +1773,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
         x->nstubs++;
         x->nfixups++;
         emit(x, enc_cbz_x(T0));
+        dbt_tmp_reset(x);
     }
 
     uint32_t *loop_entry = x->buf;
@@ -1811,7 +1972,13 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
     if (trace_idx == TRACE_MAX)
         return existing ? existing->code : orig_target;
 
+    uint16_t plain_nguest = 0;
+    uint64_t plain_hash = 0;
     if (existing) {
+        if (!existing->trace && !existing->fast_loop) {
+            plain_nguest = (uint16_t)existing->nguest;
+            plain_hash = dbt_words_hash(d->words + existing->words, existing->nguest);
+        }
         struct retire_batch rb = {.n = 0};
         if (!dbt_retire_add(d, &rb, existing, false))
             return existing->code;
@@ -1836,8 +2003,10 @@ static uint32_t *trace_publish_locked(struct appine_dbt_thread *t, const struct 
     struct trace_meta *m = &d->traces[trace_idx];
     m->block = b;
     m->head_pc = tb->head_pc;
+    m->plain_hash = plain_hash;
     m->tag = (uint16_t)tb->tag;
     m->loop_off = loop_off;
+    m->plain_nguest = plain_nguest;
     m->nsegs = (uint8_t)tb->nsegs;
     m->npages = (uint8_t)tb->npages;
     m->is_loop = tb->is_loop;
@@ -1863,7 +2032,7 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
 
     /* 1. Validate the self-contained trampoline and claim recording ownership under d->lock. */
     dbt_lock(d, &t->stats);
-    if (d->flushing || d->flush_wanted || d->poisoned || (head_pc & (3 | ~PC_MASK)) || head_pc == 0 ||
+    if (dbt_flush_pending_relaxed(d) || d->poisoned || (head_pc & (3 | ~PC_MASK)) || head_pc == 0 ||
         (site_addr & 3) || d->used_words < d->routine_words + TRACE_TRAMP_WORDS) {
         dbt_unlock(d);
         return APPINE_EXIT_NONE;
@@ -1964,7 +2133,7 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
 
     /* 3. Validate and publish under d->lock, then redirect callers via CMODX B -> B. */
     dbt_lock(d, &t->stats);
-    if (!d->flushing && !d->flush_wanted && !d->poisoned && d->generation == generation) {
+    if (!dbt_flush_pending_relaxed(d) && !d->poisoned && d->generation == generation) {
         uint32_t *final_target =
             trace_publish_locked(t, c->mmu, tb, p, loop_off, inval_seq, snap_shared, orig_target);
         disarm_tramp_locked(d, tramp, slot, final_target, true);

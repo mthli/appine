@@ -278,12 +278,13 @@ fn malformed_images_fail_before_any_publication() {
             (pos + 12, 4097),
             (pos + 24, ng + 1),
             (pos + 40, ng + 1),
-            (pos + 44, 2),
+            (pos + 44, 3),
+            (pos + 44, 4),
             (host, 0),
             (host + 4, 0),
             (host + 4, word(original, host + 4) & 0xff00001f),
         ]);
-        if ng > 1 && word(original, pos + 44) == 0 {
+        if ng > 1 && (word(original, pos + 44) & 1) == 0 {
             cases.push((pos, (CODE + PAGE_SIZE - 4) as u32));
         }
         if nr > 0 {
@@ -761,4 +762,349 @@ fn source_block_counts_and_large_has_source_blocks_match_single_queries() {
     assert_eq!(space.source_block_counts(&[page0, page1]), vec![2, 0]);
     assert!(space.has_source_blocks(&page1));
     assert!(space.has_source_blocks(&large_hit));
+}
+
+#[test]
+fn trace_head_hints_export_merge_and_prioritize_prewarm() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    // Isolated multi-page region for 521 small 2-block loops (32 B each = 16,672 B -> 5 pages).
+    const BASE: u64 = 0x60_0000;
+    const NPAGES: usize = 5;
+    const COLD_LOOPS: usize = 520; // > TRACE_PREWARM_SLOTS (512)
+    const UNHINTED_LOOPS: usize = 64;
+    const SRC: DbtSource = DbtSource {
+        start: BASE,
+        len: NPAGES as u64 * PAGE_SIZE,
+        id: [0x71, 0x72, 0x73, 0x74, 0x75],
+    };
+
+    // Each loop k at BASE + 32*k (head = +0, body = +12, done = +28):
+    //   head: cbz x0, done; b body; nop
+    //   body: add x1, x1, #1; subs x0, x0, #1; b head
+    //   done: svc #0
+    let build_loops = |nloops: usize| -> Guest {
+        let mut g = Guest::with_pages(NPAGES + 2);
+        for k in 0..nloops {
+            let head = BASE + (k as u64) * 32;
+            let body = head + 12;
+            let done = head + 24;
+            let insns = [
+                cbz_x0(head, done),
+                b(head + 4, body),
+                0xd503_201f, // nop (keeps body at +12)
+                ADD_X1_1,
+                0xf100_0400, // subs x0, x0, #1
+                b(body + 8, head),
+                SVC,
+                0xd503_201f,
+            ];
+            let page = (k * 32) / PAGE_SIZE as usize;
+            let off = (k * 32) % PAGE_SIZE as usize;
+            for (i, w) in insns.iter().enumerate() {
+                g.pages[page].0[off + 4 * i..off + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        for p in 0..NPAGES {
+            let host = NonNull::new(g.pages[p].0.as_mut_ptr()).unwrap();
+            unsafe {
+                g.mmu
+                    .map(
+                        BASE + p as u64 * PAGE_SIZE,
+                        host,
+                        PAGE_SIZE,
+                        prot::READ | prot::EXEC,
+                    )
+                    .unwrap();
+            }
+        }
+        g
+    };
+
+    let run_loop = |dbt: &mut Dbt, g: &mut Guest, k: usize, iters: u64| {
+        let s = g.cpu.state_mut();
+        s.pc = BASE + (k as u64) * 32;
+        s.x[0] = iters;
+        s.x[1] = 0;
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[1], iters);
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        // Part A: Unhinted image with 64 loops — sequential slot allocation must give every single
+        // loop its own collision-free prewarm slot (no birthday-paradox misses).
+        trim_dbt_pool();
+        let mut g = build_loops(UNHINTED_LOOPS);
+        let mut cold_seed = Dbt::with_regs(regs).unwrap();
+        for k in 0..UNHINTED_LOOPS {
+            run_loop(&mut cold_seed, &mut g, k, 3);
+        }
+        assert_eq!(cold_seed.stats().traces, 0);
+        let unhinted_count = cold_seed.space().source_block_count(&SRC);
+        let unhinted_img = cold_seed
+            .space()
+            .export_source(&SRC, None, unhinted_count, 0)
+            .expect("export unhinted image");
+        drop(cold_seed);
+
+        let mut unhinted_run = Dbt::with_regs(regs).unwrap();
+        assert_eq!(
+            unhinted_run
+                .space()
+                .prewarm_source(&g.mmu, &SRC, &unhinted_img),
+            Ok(unhinted_count)
+        );
+        for k in 0..UNHINTED_LOOPS {
+            run_loop(&mut unhinted_run, &mut g, k, 16_500);
+        }
+        assert_eq!(
+            unhinted_run.stats().traces,
+            UNHINTED_LOOPS as u64,
+            "all {UNHINTED_LOOPS} unhinted prewarmed loops must compile traces without slot collisions ({regs:?})"
+        );
+        assert_eq!(unhinted_run.stats().blocks, 0);
+        assert_eq!(unhinted_run.stats().exits_chain, 0);
+        drop(unhinted_run);
+
+        // Part B: 520 cold loops (> TRACE_PREWARM_SLOTS = 512) + 1 hot loop at index 520.
+        // Promote loop 520 to a live trace, export hinted image, and verify loop 520 is STILL
+        // exported (with RECORD_FLAG_TRACE_HEAD) and prioritized ahead of all 520 cold loops,
+        // while cold loops receive zero wasted trampolines.
+        trim_dbt_pool();
+        let mut g = build_loops(COLD_LOOPS + 1);
+        let hot_idx = COLD_LOOPS;
+        let mut hot_seed = Dbt::with_regs(regs).unwrap();
+        for k in 0..COLD_LOOPS {
+            run_loop(&mut hot_seed, &mut g, k, 3);
+        }
+        run_loop(&mut hot_seed, &mut g, hot_idx, 4_200);
+        assert_eq!(
+            hot_seed.stats().traces,
+            1,
+            "hot loop must promote to a live trace ({regs:?})"
+        );
+        let expected_blocks = (COLD_LOOPS + 1) * 3; // head + body + done per loop
+        assert_eq!(
+            hot_seed.space().source_block_count(&SRC),
+            expected_blocks,
+            "promoted trace head must stay counted as an exportable block ({regs:?})"
+        );
+        let hinted_img = hot_seed
+            .space()
+            .export_source(&SRC, None, expected_blocks, 0)
+            .expect("export hinted image including promoted trace head");
+        drop(hot_seed);
+
+        let mut hinted_run = Dbt::with_regs(regs).unwrap();
+        assert_eq!(
+            hinted_run.space().prewarm_source(&g.mmu, &SRC, &hinted_img),
+            Ok(expected_blocks)
+        );
+        // Hinted hot loop fires at TRACE_HOT_SHIFT (4096) without being starved by 520 cold loops.
+        run_loop(&mut hinted_run, &mut g, hot_idx, 4_200);
+        assert_eq!(
+            hinted_run.stats().traces,
+            1,
+            "hinted hot loop must compile a trace despite 520 preceding cold loops ({regs:?})"
+        );
+        assert_eq!(hinted_run.stats().blocks, 0);
+        assert_eq!(hinted_run.stats().exits_chain, 0);
+
+        // Cold unhinted loops must NOT have wasted prewarm trampolines in a hinted image.
+        run_loop(&mut hinted_run, &mut g, 0, 16_500);
+        assert_eq!(
+            hinted_run.stats().traces,
+            1,
+            "cold unhinted loop must not waste a prewarm trampoline when image is hinted ({regs:?})"
+        );
+        drop(hinted_run);
+
+        // Part C: Merging an unhinted image with a hinted image (with empty template arena) and
+        // upgrading an unhinted base via export_source(Some(&base)) both preserve trace-head hints.
+        trim_dbt_pool();
+        let mut base_seed = Dbt::with_regs(regs).unwrap();
+        for k in 0..=hot_idx {
+            run_loop(&mut base_seed, &mut g, k, 3);
+        }
+        assert_eq!(base_seed.stats().traces, 0);
+        let base_unhinted = base_seed
+            .space()
+            .export_source(&SRC, None, expected_blocks, 0)
+            .expect("export unhinted base");
+        drop(base_seed);
+
+        trim_dbt_pool();
+        let merged = base_unhinted
+            .merge(&hinted_img, &SRC, regs)
+            .expect("merge unhinted + hinted");
+        let mut merged_run = Dbt::with_regs(regs).unwrap();
+        assert_eq!(
+            merged_run.space().prewarm_source(&g.mmu, &SRC, &merged),
+            Ok(expected_blocks)
+        );
+        run_loop(&mut merged_run, &mut g, hot_idx, 4_200);
+        assert_eq!(
+            merged_run.stats().traces,
+            1,
+            "merged image must preserve trace-head hint ({regs:?})"
+        );
+        drop(merged_run);
+
+        // Upgrade base_unhinted -> hinted via export_source(Some(&base_unhinted)) with empty arena!
+        trim_dbt_pool();
+        let mut upgrade_dbt = Dbt::with_regs(regs).unwrap();
+        assert_eq!(
+            upgrade_dbt
+                .space()
+                .prewarm_source(&g.mmu, &SRC, &base_unhinted),
+            Ok(expected_blocks)
+        );
+        // Loop 0 is within the first 512 sequential slots of base_unhinted -> heats & promotes!
+        run_loop(&mut upgrade_dbt, &mut g, 0, 16_500);
+        assert_eq!(upgrade_dbt.stats().traces, 1);
+        let upgraded = upgrade_dbt
+            .space()
+            .export_source(&SRC, Some(&base_unhinted), expected_blocks, 0)
+            .expect("upgrade unhinted base with trace-head hint");
+        drop(upgrade_dbt);
+
+        let mut verify_upgrade = Dbt::with_regs(regs).unwrap();
+        assert_eq!(
+            verify_upgrade
+                .space()
+                .prewarm_source(&g.mmu, &SRC, &upgraded),
+            Ok(expected_blocks)
+        );
+        run_loop(&mut verify_upgrade, &mut g, 0, 4_200);
+        assert_eq!(
+            verify_upgrade.stats().traces,
+            1,
+            "upgraded base image must carry trace-head hint ({regs:?})"
+        );
+        run_loop(&mut verify_upgrade, &mut g, 1, 16_500);
+        assert_eq!(
+            verify_upgrade.stats().traces,
+            1,
+            "upgraded hinted image must skip cold loop 1 ({regs:?})"
+        );
+    }
+}
+
+#[test]
+fn xxh64_checksum_matches_contiguous_reference_for_all_lengths() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    unsafe extern "C" {
+        fn appine_dbt_disk_checksum_for_test(buf: *const u8, len: usize) -> u64;
+    }
+
+    let mut lengths: Vec<usize> = (128..=512).collect();
+    lengths.extend([1024, 4096, 4097, 4100, 4103, 4104, 65_536 + 13]);
+    let mut state = 0xd1b5_4a32_d192_ed03u64;
+    for len in lengths {
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+        // Put non-zero sentinel bytes in the checksum field itself to prove they are skipped.
+        buf[120..128].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+        let got = unsafe { appine_dbt_disk_checksum_for_test(buf.as_ptr(), buf.len()) };
+        sign(&mut buf);
+        let expected = u64::from_le_bytes(buf[120..128].try_into().unwrap());
+        assert_eq!(got, expected, "XXH64 checksum mismatch at len={len}");
+    }
+}
+
+#[test]
+fn validate_and_prewarm_validated_source_round_trip() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let other_regs = match regs {
+            DbtRegs::Default => DbtRegs::Go,
+            DbtRegs::Go => DbtRegs::Default,
+        };
+        trim_dbt_pool();
+        let mut dbt = Dbt::with_regs(regs).unwrap();
+        let expected = execute(&mut dbt, &mut guest());
+        let count = dbt.space().block_count();
+        let image = dbt.space().export_source(&SOURCE, None, count, 0).unwrap();
+        let raw_bytes = image.as_bytes().to_vec();
+        drop(dbt);
+        trim_dbt_pool();
+
+        // Wrong regs, wrong source, flipped byte, and zeroed buffer fail validate().
+        let image = image.validate(SOURCE, other_regs).err().unwrap();
+        let wrong_source = DbtSource {
+            len: SOURCE.len + PAGE_SIZE,
+            ..SOURCE
+        };
+        let image = image.validate(wrong_source, regs).err().unwrap();
+        let mut flipped = raw_bytes.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        // SAFETY: synthetic mutated engine image used only to test validation rejection.
+        let bad = unsafe { DbtCacheImage::from_trusted_storage(flipped) };
+        assert!(bad.validate(SOURCE, regs).is_err());
+        // SAFETY: zeroed buffer used only to test validation rejection.
+        let zeroed = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
+        assert!(zeroed.validate(SOURCE, regs).is_err());
+
+        // Valid image passes off-BKL validation and installs via prewarm_validated_source.
+        let validated = image.validate(SOURCE, regs).ok().unwrap();
+        assert_eq!(validated.source(), &SOURCE);
+        assert_eq!(validated.regs(), regs);
+
+        // Wrong DbtSpace regs is rejected cleanly.
+        let wrong_space = DbtSpace::new(0, other_regs).unwrap();
+        assert_eq!(
+            wrong_space.prewarm_validated_source(&guest().mmu, &validated),
+            Err(())
+        );
+
+        // Cold empty DbtSpace exercises hoisted empty-space fast paths in verify_guest/link_batch.
+        let mut dbt = Dbt::with_regs(regs).unwrap();
+        let mut g = guest();
+        assert_eq!(
+            dbt.space().prewarm_validated_source(&g.mmu, &validated),
+            Ok(count)
+        );
+        // Second prewarm on populated DbtSpace skips existing entries (has_table == true).
+        assert_eq!(
+            dbt.space().prewarm_validated_source(&g.mmu, &validated),
+            Ok(0)
+        );
+        assert_eq!(execute(&mut dbt, &mut g), expected);
+        assert_eq!(dbt.stats().blocks, 0);
+
+        // Registered memops are still skipped when has_memops == true.
+        let with_memops = DbtSpace::new(0, regs).unwrap();
+        with_memops.set_memops(&[DbtMemop {
+            pc: START,
+            kind: MEMOP_MEMSET,
+            reserved: 0,
+        }]);
+        assert_eq!(
+            with_memops.prewarm_validated_source(&guest().mmu, &validated),
+            Ok(count - 1)
+        );
+
+        // Guest word mismatch still rejects the whole validated image.
+        let mut stale = guest();
+        stale.code(START, &[movz_x0(99), SVC]);
+        let fresh = DbtSpace::new(0, regs).unwrap();
+        assert_eq!(
+            fresh.prewarm_validated_source(&stale.mmu, &validated),
+            Err(())
+        );
+        assert_eq!(fresh.block_count(), 0);
+    }
 }

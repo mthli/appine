@@ -1144,12 +1144,19 @@ fn same_page_fast_loop_tracks_latch_beyond_checked_body() {
         let pc = CODE + 0x1400;
         let latch = pc + 255 * 4;
         let done = latch + 4;
-        let literal = done + 4;
-        let mut code = vec![cbz(pc, done, 3, true)];
-        // One literal address needs only one fast-loop pin. Each checked load needs a refill stub.
-        for i in 1..253 {
-            code.push(ldr_lit_x(18, pc + 4 * i, literal));
-        }
+        let base_reg: u32 = match r.regs {
+            DbtRegs::Default => 16,
+            DbtRegs::Go => 21,
+        };
+        let mut code = vec![
+            cbz(pc, done, 3, true),
+            0x9240_1e52, // and x18, x18, #0xff (bounds u_bits[18] = 8 for fast-loop LUT)
+            0x3900_0005, // strb w5, [x0] (marks loop non-read-only so split-LUT body is skipped)
+        ];
+        // Self-overwriting stolen-base M_REG loads (`ldrb w18, [xS0, x18]`) pin both xS0 and x18
+        // in the fast loop while preventing checked-body grouping and T0 reuse across loads so the
+        // checked body hits MAX_BLOCK_WORDS before the latch.
+        code.extend(std::iter::repeat_n(0x3872_6812 | (base_reg << 5), 250));
         code.extend([0x3840_1405, 0xd100_0463, b_imm(latch, pc), SVC]); // ldrb post; sub; b; svc
         let mut g = Guest::with_code(&[(pc, &code)]);
         let before = r.dbt.stats();
@@ -1170,7 +1177,9 @@ fn same_page_fast_loop_tracks_latch_beyond_checked_body() {
         let mut fresh = Dbt::with_regs(r.regs).unwrap();
         for dbt in [&mut fresh, &mut *r.dbt] {
             g.cpu.state_mut().x[0] = DATA;
+            g.cpu.state_mut().x[base_reg as usize] = DATA;
             g.cpu.state_mut().x[3] = 3;
+            g.cpu.state_mut().x[18] = 0;
             let before = dbt.stats();
             assert_eq!(g.run_t1(dbt, pc), Exit::Svc { imm: 0 });
             assert_eq!(g.cpu.state().pc, done);
@@ -1902,5 +1911,52 @@ fn sentinel_memcmp_runway_and_precise_store_faults() {
                 assert_eq!(g.cpu.state().pc, pc + 4);
             }
         }
+    });
+}
+
+#[test]
+fn fast_loop_direct_nwatch_prologue() {
+    for_each_regs(|r| {
+        let pc = CODE + 0x9c0;
+        let code = [
+            0xf840_8423,                  // ldr x3, [x1], #8
+            0x8b03_0000,                  // add x0, x0, x3
+            0xf100_0442,                  // subs x2, x2, #1
+            b_cond(pc + 12, pc, COND_NE), // b.ne pc
+            SVC,
+        ];
+        // Without watchpoints, fast loop runs and matches Tier 0.
+        let (exit_ok, g_ok) = r.check_loop(pc, &code, Some(true), |g| {
+            warm_reads(g, &[DATA]);
+            let s = g.cpu.state_mut();
+            s.x[0] = 0;
+            s.x[1] = DATA;
+            s.x[2] = 32;
+            s.nzcv = 0xb000_0000;
+        });
+        assert_eq!(exit_ok, Exit::Svc { imm: 0 });
+        assert_eq!(g_ok.cpu.state().x[1], DATA + 32 * 8);
+
+        // With an active watchpoint, the direct ldr wT0, [CTX, #nwatch] prologue bails to the
+        // checked loop and hits the exact watchpoint on iteration 5.
+        let watch_addr = DATA + 5 * 8;
+        let (exit_wp, g_wp) = r.check_loop(pc, &code, None, |g| {
+            warm_reads(g, &[DATA]);
+            let s = g.cpu.state_mut();
+            s.x[0] = 0;
+            s.x[1] = DATA;
+            s.x[2] = 32;
+            s.set_hw_debug(&[], &[(watch_addr, watch_addr + 8, WATCH_LOAD)]);
+        });
+        assert_eq!(
+            exit_wp,
+            Exit::Fault {
+                addr: watch_addr,
+                access: Access::Read,
+                kind: FaultKind::Watchpoint,
+            }
+        );
+        assert_eq!(g_wp.cpu.state().x[1], watch_addr);
+        assert_eq!(g_wp.cpu.state().x[2], 32 - 5);
     });
 }

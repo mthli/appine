@@ -20,10 +20,14 @@ struct disk_header {
     uint64_t checksum;
 };
 
+#define RECORD_FLAG_FAST_LOOP (1u << 0)
+#define RECORD_FLAG_TRACE_HEAD (1u << 1)
+#define RECORD_FLAGS_MASK (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD)
+
 struct record {
     uint64_t pc;
     uint32_t nguest, nhost, nrelocs, nlinks;
-    uint32_t copied, remapped, memory, fallback, grouped, fast_loops;
+    uint32_t copied, remapped, memory, fallback, grouped, flags;
 };
 
 _Static_assert(sizeof(struct disk_header) == 128 && offsetof(struct disk_header, checksum) == 120,
@@ -60,39 +64,85 @@ static uint64_t round64(uint64_t acc, uint64_t x)
     return rotate(acc + x * PRIME2, 31) * PRIME1;
 }
 
-static const uint8_t *checksum_input(const uint8_t *buf, size_t off)
-{
-    if (off >= offsetof(struct disk_header, checksum))
-        off += sizeof(uint64_t);
-    return buf + off;
-}
-
-/* XXH64 with seed zero over header[0..120) followed by the payload. Only one stripe
- * straddles the checksum field. */
+/* XXH64 with seed zero over header[0..120) followed by the payload buf[128..len).
+ * Only the 4th 32-byte stripe straddles the 8-byte checksum field at offset 120; once past
+ * header[0..128), the payload runs as a branchless linear 4-lane loop over buf + 136..end. */
 static uint64_t checksum(const uint8_t *buf, size_t len)
 {
-    uint64_t lane[] = {PRIME1 + PRIME2, PRIME2, 0, 0 - PRIME1};
-    size_t bytes = len - sizeof(uint64_t), i = 0;
-    for (; i + 32 <= bytes; i += 32)
-        for (size_t k = 0; k < 4; k++) {
-            size_t off = i + 8 * k;
-            lane[k] = round64(lane[k], read64(checksum_input(buf, off)));
-        }
-    uint64_t h = rotate(lane[0], 1) + rotate(lane[1], 7) + rotate(lane[2], 12) + rotate(lane[3], 18);
-    for (unsigned k = 0; k < 4; k++)
-        h = (h ^ round64(0, lane[k])) * PRIME1 + PRIME4;
-    h += bytes;
-    for (; i + 8 <= bytes; i += 8)
-        h = rotate(h ^ round64(0, read64(checksum_input(buf, i))), 27) * PRIME1 + PRIME4;
-    if (i + 4 <= bytes) {
-        h = rotate(h ^ ((uint64_t)read32(checksum_input(buf, i)) * PRIME1), 23) * PRIME2 + PRIME3;
-        i += 4;
+    uint64_t v1 = PRIME1 + PRIME2;
+    uint64_t v2 = PRIME2;
+    uint64_t v3 = 0;
+    uint64_t v4 = 0 - PRIME1;
+    const size_t bytes = len - sizeof(uint64_t);
+    const uint8_t *const end = buf + len;
+
+    /* Stripes 0..2 lie wholly inside header[0..96). */
+    for (size_t off = 0; off < 96; off += 32) {
+        v1 = round64(v1, read64(buf + off));
+        v2 = round64(v2, read64(buf + off + 8));
+        v3 = round64(v3, read64(buf + off + 16));
+        v4 = round64(v4, read64(buf + off + 24));
     }
-    for (; i < bytes; i++)
-        h = rotate(h ^ (*checksum_input(buf, i) * PRIME5), 11) * PRIME1;
+
+    const uint8_t *p;
+    uint64_t h;
+    if (LIKELY(len >= sizeof(struct disk_header) + 8)) {
+        /* Stripe 3 straddles checksum[120..128): lanes 0..2 from header[96..120), lane 3 from
+         * payload[0..8) at buf + 128. */
+        v1 = round64(v1, read64(buf + 96));
+        v2 = round64(v2, read64(buf + 104));
+        v3 = round64(v3, read64(buf + 112));
+        v4 = round64(v4, read64(buf + 128));
+        p = buf + sizeof(struct disk_header) + 8;
+        while (p + 32 <= end) {
+            v1 = round64(v1, read64(p));
+            v2 = round64(v2, read64(p + 8));
+            v3 = round64(v3, read64(p + 16));
+            v4 = round64(v4, read64(p + 24));
+            p += 32;
+        }
+        h = rotate(v1, 1) + rotate(v2, 7) + rotate(v3, 12) + rotate(v4, 18);
+        h = (h ^ round64(0, v1)) * PRIME1 + PRIME4;
+        h = (h ^ round64(0, v2)) * PRIME1 + PRIME4;
+        h = (h ^ round64(0, v3)) * PRIME1 + PRIME4;
+        h = (h ^ round64(0, v4)) * PRIME1 + PRIME4;
+        h += bytes;
+    } else {
+        /* Payload is < 8 bytes (len in 128..135): header[96..120) is hashed in the 8-byte tail
+         * followed by buf[128..len). */
+        h = rotate(v1, 1) + rotate(v2, 7) + rotate(v3, 12) + rotate(v4, 18);
+        h = (h ^ round64(0, v1)) * PRIME1 + PRIME4;
+        h = (h ^ round64(0, v2)) * PRIME1 + PRIME4;
+        h = (h ^ round64(0, v3)) * PRIME1 + PRIME4;
+        h = (h ^ round64(0, v4)) * PRIME1 + PRIME4;
+        h += bytes;
+        h = rotate(h ^ round64(0, read64(buf + 96)), 27) * PRIME1 + PRIME4;
+        h = rotate(h ^ round64(0, read64(buf + 104)), 27) * PRIME1 + PRIME4;
+        h = rotate(h ^ round64(0, read64(buf + 112)), 27) * PRIME1 + PRIME4;
+        p = buf + sizeof(struct disk_header);
+    }
+
+    while (p + 8 <= end) {
+        h = rotate(h ^ round64(0, read64(p)), 27) * PRIME1 + PRIME4;
+        p += 8;
+    }
+    if (p + 4 <= end) {
+        h = rotate(h ^ ((uint64_t)read32(p) * PRIME1), 23) * PRIME2 + PRIME3;
+        p += 4;
+    }
+    while (p < end)
+        h = rotate(h ^ (*p++ * PRIME5), 11) * PRIME1;
     h = (h ^ (h >> 33)) * PRIME2;
     h = (h ^ (h >> 29)) * PRIME3;
     return h ^ (h >> 32);
+}
+
+/* Test hook for bit-for-bit XXH64 parity verification in engine unit tests. */
+uint64_t appine_dbt_disk_checksum_for_test(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < sizeof(struct disk_header))
+        return 0;
+    return checksum(buf, len);
 }
 
 static bool valid_regs(enum appine_dbt_regs regs)
@@ -178,10 +228,11 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
     if ((e->pc & 3) || !e->nguest || e->nguest > MAX_BLOCK_INSNS || !contains(s, e->pc, e->nguest) ||
         e->nhost < ENTRY_CHECK_WORDS + 1 || e->nhost > MAX_BLOCK_WORDS ||
         e->nrelocs > MAX_RELOCS || e->nlinks > MAX_LINKS || words_bytes(e) > available ||
-        e->fast_loops > 1 || e->grouped > e->memory ||
+        (e->flags & ~RECORD_FLAGS_MASK) || (e->flags & RECORD_FLAGS_MASK) == RECORD_FLAGS_MASK ||
+        e->grouped > e->memory ||
         (uint64_t)e->copied + e->remapped + e->memory + e->fallback > e->nguest)
         return false;
-    if (!e->fast_loops && (e->pc & PAGE_MASK) + 4u * e->nguest > APPINE_PAGE_SIZE)
+    if (!(e->flags & RECORD_FLAG_FAST_LOOP) && (e->pc & PAGE_MASK) + 4u * e->nguest > APPINE_PAGE_SIZE)
         return false;
     const uint8_t *host = host_words(e, words), *relocs = relocations(e, words);
     uint32_t kick = read32(host + 4);
@@ -294,7 +345,8 @@ int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct app
             .pc = e->pc, .r = &dbt_reg_sets[regs], .shared = true,
             .nguest = e->nguest, .nhost = e->nhost, .nrelocs = e->nrelocs, .nlinks = e->nlinks,
             .copied = e->copied, .remapped = e->remapped, .memory = e->memory,
-            .fallback = e->fallback, .grouped = e->grouped, .fast_loops = e->fast_loops,
+            .fallback = e->fallback, .grouped = e->grouped,
+            .fast_loops = (e->flags & RECORD_FLAG_FAST_LOOP) ? 1u : 0u,
         };
         memcpy(t->words, item.words, words_bytes(&item.e));
         dbt_publish_template(t);
@@ -374,8 +426,16 @@ static void select_image(struct batch *b, const uint8_t *records, unsigned entri
         struct item item = {0};
         records = next_item(records, &item);
         uint32_t *slot = batch_slot(b, item.e.pc);
-        if (!*slot && item_fits(b, *slot, &item.e, size))
+        if (*slot) {
+            struct item *existing = &b->items[*slot - 1];
+            if ((item.e.flags & RECORD_FLAG_TRACE_HEAD) &&
+                !(existing->e.flags & RECORD_FLAG_FAST_LOOP) &&
+                existing->e.nguest == item.e.nguest &&
+                !memcmp(existing->words, item.words, 4 * (size_t)item.e.nguest))
+                existing->e.flags |= RECORD_FLAG_TRACE_HEAD;
+        } else if (item_fits(b, *slot, &item.e, size)) {
             select_item(b, slot, &item, size);
+        }
     }
 }
 
@@ -413,14 +473,29 @@ static void finish_checksum(uint8_t *buf, size_t len)
     memcpy(buf + offsetof(struct disk_header, checksum), &sum, sizeof(sum));
 }
 
-static bool shared_in_source(const struct block *b, const struct appine_dbt_source *s)
+static uint32_t exportable_nguest(const struct appine_dbt *d, const struct block *b)
 {
-    return b->code && !b->tag && !b->trace && contains(s, b->pc, b->nguest);
+    if (!b->code || b->tag)
+        return 0;
+    if (!b->trace)
+        return b->nguest;
+    if (b->parked || !d->traces || b->first >= TRACE_MAX)
+        return 0;
+    const struct trace_meta *m = &d->traces[b->first];
+    return m->block == b ? m->plain_nguest : 0;
 }
 
-static bool live_in_source(const struct block *b, const struct appine_dbt_source *s)
+static bool shared_in_source(const struct appine_dbt *d, const struct block *b,
+                             const struct appine_dbt_source *s)
 {
-    return !b->parked && shared_in_source(b, s);
+    uint32_t ng = exportable_nguest(d, b);
+    return ng && contains(s, b->pc, ng);
+}
+
+static bool live_in_source(const struct appine_dbt *d, const struct block *b,
+                           const struct appine_dbt_source *s)
+{
+    return !b->parked && shared_in_source(d, b, s);
 }
 
 static size_t source_live(const struct appine_dbt *d, const struct appine_dbt_source *s)
@@ -428,7 +503,7 @@ static size_t source_live(const struct appine_dbt *d, const struct appine_dbt_so
     size_t n = 0;
     for (size_t i = 0; i < d->table_count; i++) {
         const struct block *b = &d->blocks[i];
-        if (live_in_source(b, s))
+        if (live_in_source(d, b, s))
             n++;
     }
     return n;
@@ -477,14 +552,17 @@ void appine_dbt_source_block_counts(struct appine_dbt *d, const struct appine_db
         size_t last = n;
         for (size_t i = 0; i < d->table_count; i++) {
             const struct block *b = &d->blocks[i];
-            if (!b->code || b->tag || b->parked || b->trace)
+            if (b->parked)
                 continue;
-            if (last < n && contains(&sources[last], b->pc, b->nguest)) {
+            uint32_t ng = exportable_nguest(d, b);
+            if (!ng)
+                continue;
+            if (last < n && contains(&sources[last], b->pc, ng)) {
                 counts[last]++;
                 continue;
             }
             size_t k = find_sorted_source(sources, n, b->pc);
-            if (k < n && contains(&sources[k], b->pc, b->nguest)) {
+            if (k < n && contains(&sources[k], b->pc, ng)) {
                 counts[k]++;
                 last = k;
             }
@@ -492,10 +570,13 @@ void appine_dbt_source_block_counts(struct appine_dbt *d, const struct appine_db
     } else {
         for (size_t i = 0; i < d->table_count; i++) {
             const struct block *b = &d->blocks[i];
-            if (!b->code || b->tag || b->parked || b->trace)
+            if (b->parked)
+                continue;
+            uint32_t ng = exportable_nguest(d, b);
+            if (!ng)
                 continue;
             for (size_t k = 0; k < n; k++) {
-                if (valid_source(&sources[k]) && contains(&sources[k], b->pc, b->nguest))
+                if (valid_source(&sources[k]) && contains(&sources[k], b->pc, ng))
                     counts[k]++;
             }
         }
@@ -516,7 +597,7 @@ bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_
         uint64_t first = s->start >> APPINE_PAGE_SHIFT;
         for (uint64_t p = first; p < first + pages && !found; p++) {
             for (uint32_t j = d->page_head[page_bucket(p)]; j; j = d->blocks[j - 1].next) {
-                if (shared_in_source(&d->blocks[j - 1], s)) {
+                if (shared_in_source(d, &d->blocks[j - 1], s)) {
                     found = true;
                     break;
                 }
@@ -524,7 +605,7 @@ bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_
         }
     } else {
         for (size_t i = 0; i < d->table_count; i++) {
-            if (shared_in_source(&d->blocks[i], s)) {
+            if (shared_in_source(d, &d->blocks[i], s)) {
                 found = true;
                 break;
             }
@@ -568,10 +649,46 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
     dbt_template_lock_all();
     for (size_t i = 0; i < d->table_count; i++) {
         const struct block *block = &d->blocks[i];
-        if (!live_in_source(block, s))
+        if (!live_in_source(d, block, s))
             continue;
-        const uint32_t *guest = d->words + block->words;
         uint32_t *slot = batch_slot(&b, block->pc);
+        if (block->trace) {
+            const struct trace_meta *m = &d->traces[block->first];
+            if (*slot) {
+                struct item *prior_item = &b.items[*slot - 1];
+                if (prior_item->words) {
+                    if (prior_item->e.nguest == m->plain_nguest &&
+                        dbt_words_hash(prior_item->words, m->plain_nguest) == m->plain_hash) {
+                        if (!(prior_item->e.flags & RECORD_FLAG_FAST_LOOP))
+                            prior_item->e.flags |= RECORD_FLAG_TRACE_HEAD;
+                        continue;
+                    }
+                    size.bytes -= record_size(&prior_item->e);
+                    size.host_bytes -= 4 * prior_item->e.nhost;
+                    prior_item->words = NULL;
+                    size.entries--;
+                }
+            }
+            const struct template *t =
+                dbt_disk_template_by_hash(block->pc, m->plain_nguest, m->plain_hash, d->r);
+            if (!t || !m->nsegs || !m->segs[0].nguest)
+                continue;
+            uint32_t cmp = t->nguest < m->segs[0].nguest ? t->nguest : m->segs[0].nguest;
+            if (memcmp(t->words, d->words + block->words + m->segs[0].word_off, 4 * (size_t)cmp))
+                continue;
+            struct item item = {
+                .e = {.pc = t->pc, .nguest = t->nguest, .nhost = t->nhost, .nrelocs = t->nrelocs,
+                      .nlinks = t->nlinks, .copied = t->copied, .remapped = t->remapped,
+                      .memory = t->memory, .fallback = t->fallback, .grouped = t->grouped,
+                      .flags = RECORD_FLAG_TRACE_HEAD},
+                .words = (const uint8_t *)t->words,
+            };
+            if (item_fits(&b, *slot, &item.e, &size) &&
+                valid_entry(&item.e, item.words, words_bytes(&item.e), s, d->r))
+                select_item(&b, slot, &item, &size);
+            continue;
+        }
+        const uint32_t *guest = d->words + block->words;
         if (*slot) {
             struct item *prior_item = &b.items[*slot - 1];
             if (prior_item->words) {
@@ -592,7 +709,8 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
         struct item item = {
             .e = {.pc = t->pc, .nguest = t->nguest, .nhost = t->nhost, .nrelocs = t->nrelocs,
                   .nlinks = t->nlinks, .copied = t->copied, .remapped = t->remapped, .memory = t->memory,
-                  .fallback = t->fallback, .grouped = t->grouped, .fast_loops = t->fast_loops},
+                  .fallback = t->fallback, .grouped = t->grouped,
+                  .flags = t->fast_loops ? RECORD_FLAG_FAST_LOOP : 0},
             .words = (const uint8_t *)t->words,
         };
         if (item_fits(&b, *slot, &item.e, &size) &&
@@ -702,16 +820,18 @@ static void stage(const struct appine_dbt *d, const struct item *item)
 }
 
 static void link_batch(struct appine_dbt *d, struct batch *batch, const struct item *item,
-                       uint32_t **code_cursor, uint64_t *prewarm_used)
+                       uint32_t **code_cursor, uint16_t *next_slot, bool has_trace_hints,
+                       bool has_table, bool has_memops, bool trace_on)
 {
     const struct record *e = &item->e;
     const uint8_t *link = record_links(e, item->words);
-    bool trace_on = dbt_trace_enabled();
     for (unsigned j = 0; j < e->nlinks; j++, link += 16) {
         uint64_t pc = read64(link + 8);
         unsigned found;
         uint32_t index = *batch_slot(batch, pc);
-        uint32_t *target = index ? batch->items[index - 1].code : dbt_table_find_for(d->table, pc, 0, &found);
+        uint32_t *target = index     ? batch->items[index - 1].code
+                           : has_table ? dbt_table_find_for(d->table, pc, 0, &found)
+                                       : NULL;
         if (!target)
             continue;
         uint32_t stub = read32(link), branch = read32(link + 4);
@@ -720,19 +840,22 @@ static void link_batch(struct appine_dbt *d, struct batch *batch, const struct i
         uint32_t *site = item->code + (stub & ~LINK_FLAGS);
         uint32_t *link_target = target;
         /* Route eligible prewarmed loop back-edges through deduplicated, collision-free
-         * batch-synced profiling trampolines so hot prewarmed loops compile traces without
-         * counter aliasing or cold R_CHAIN storms on large binaries. */
-        if (trace_on && !(stub & LINK_FLAGS) && find_memop(d, pc) == APPINE_MEMOP_NONE) {
+         * sequentially allocated profiling trampolines. When the image carries trace-head hints,
+         * emit trampolines only for hinted hot loop heads so cold loops in large binaries neither
+         * starve hot loops nor add wasted trampoline overhead. */
+        if (trace_on && !(stub & LINK_FLAGS) &&
+            (!has_memops || find_memop(d, pc) == APPINE_MEMOP_NONE)) {
             if (index) {
                 struct item *dst = &batch->items[index - 1];
-                if (!dst->e.fast_loops) {
+                bool hinted = (dst->e.flags & RECORD_FLAG_TRACE_HEAD) != 0;
+                if (!(dst->e.flags & RECORD_FLAG_FAST_LOOP) && (!has_trace_hints || hinted)) {
                     if (!dst->tramp)
                         dst->tramp = dbt_trace_emit_prewarm_trampoline(d, code_cursor, pc, target,
-                                                                       prewarm_used);
+                                                                       next_slot, hinted);
                     if (dst->tramp)
                         link_target = dst->tramp;
                 }
-            } else if (dbt_trace_block_eligible_locked(d, pc, 0, target)) {
+            } else if (!has_trace_hints && dbt_trace_block_eligible_locked(d, pc, 0, target)) {
                 continue;
             }
         }
@@ -767,6 +890,12 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
     }
     struct appine_dbt *d = v->d;
     appine_guard_hold(&d->lock, false);
+    /* d->lock is held across verification, so empty-space properties are loop-invariant. */
+    const bool has_table = d->table_count > 0;
+    const bool has_parked = d->nparked > 0;
+    const bool has_nogroup = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed) > 0;
+    const struct memop_table *memops = __atomic_load_n(&d->memops, __ATOMIC_ACQUIRE);
+    const bool has_memops = memops && memops->n > 0;
     struct page_view view = {.page = UINT64_MAX};
     const uint8_t *p = v->records;
     for (unsigned i = 0; i < v->entries; i++) {
@@ -779,8 +908,9 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
         }
         uint64_t pc = item.e.pc;
         unsigned found;
-        if (!matches || find_memop(d, pc) || dbt_table_find_for(d->table, pc, 0, &found) ||
-            parked(d, pc) || dbt_nogroup_key(d, pc))
+        if (!matches || (has_memops && find_memop(d, pc)) ||
+            (has_table && dbt_table_find_for(d->table, pc, 0, &found)) ||
+            (has_parked && parked(d, pc)) || (has_nogroup && dbt_nogroup_key(d, pc)))
             continue;
         uint32_t *slot = batch_slot(v->batch, pc);
         if (*slot)
@@ -799,14 +929,21 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
 static void install_verified(struct appine_dbt *d, struct batch *b)
 {
     uint32_t *start = d->cache + d->used_words, *code = start;
+    bool has_trace_hints = false;
     for (size_t i = 0; i < b->n; i++) {
         b->items[i].code = code;
         stage(d, &b->items[i]);
         code += b->items[i].e.nhost;
+        if (b->items[i].e.flags & RECORD_FLAG_TRACE_HEAD)
+            has_trace_hints = true;
     }
-    uint64_t prewarm_used[TRACE_PREWARM_SLOTS / 64] = {0};
+    const bool has_table = d->table_count > 0;
+    const struct memop_table *memops = __atomic_load_n(&d->memops, __ATOMIC_ACQUIRE);
+    const bool has_memops = memops && memops->n > 0;
+    const bool trace_on = dbt_trace_enabled();
     for (size_t i = 0; i < b->n; i++)
-        link_batch(d, b, &b->items[i], &code, prewarm_used);
+        link_batch(d, b, &b->items[i], &code, &d->prewarm_next_slot, has_trace_hints, has_table,
+                   has_memops, trace_on);
     dbt_sync_range(d, start, code);
     __atomic_store_n(&d->used_words, (size_t)(code - d->cache), __ATOMIC_RELAXED);
     /* An attached runner may already be preparing one of these PCs outside the lock. */
@@ -817,25 +954,25 @@ static void install_verified(struct appine_dbt *d, struct batch *b)
         const struct item *item = &b->items[i];
         dbt_perf_map(item->code, 4 * item->e.nhost, item->e.pc);
         struct block *blk = dbt_table_insert(d, item->e.pc, 0, item->code, item->words, item->e.nguest);
-        if (item->e.fast_loops)
+        if (item->e.flags & RECORD_FLAG_FAST_LOOP)
             blk->fast_loop = 1;
     }
 }
 
-int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu,
-                              const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
-                              size_t *out)
+int appine_dbt_validate_image(const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
+                              enum appine_dbt_regs regs)
 {
-    if (!out)
-        return APPINE_EINVAL;
-    *out = 0;
     struct disk_header h;
-    if (!d || !mmu || !validate(buf, len, s, regs_of(d), &h))
-        return APPINE_EINVAL;
-    if (!h.entries)
+    return validate(buf, len, s, regs, &h) ? APPINE_OK : APPINE_EINVAL;
+}
+
+static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, const uint8_t *buf,
+                           const struct disk_header *h, size_t *out)
+{
+    if (!h->entries)
         return APPINE_OK;
     struct batch b = {0};
-    if (!batch_new(&b, h.entries)) {
+    if (!batch_new(&b, h->entries)) {
         batch_free(&b);
         return APPINE_ENOMEM;
     }
@@ -843,10 +980,10 @@ int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu
     pthread_mutex_lock(&d->lock);
     /* A tagged space whose share() allocation failed has d->shared == NULL and treats every PC
      * as private; never publish tag-0 blocks into it. */
-    if (d->poisoned || d->flush_wanted || d->flushing || (d->next_tag > 1 && !d->shared))
+    if (d->poisoned || dbt_flush_pending_relaxed(d) || (d->next_tag > 1 && !d->shared))
         goto done;
     struct verification v = {
-        .d = d, .mmu = mmu, .records = buf + sizeof(h), .entries = h.entries, .batch = &b,
+        .d = d, .mmu = mmu, .records = buf + sizeof(*h), .entries = h->entries, .batch = &b,
     };
     if (appine_guard_run(verify_guest, &v, NULL) == APPINE_EXIT_HOST_FAULT) {
         /* The guard released d->lock. */
@@ -877,6 +1014,41 @@ done:
     pthread_mutex_unlock(&d->lock);
     batch_free(&b);
     return rc;
+}
+
+int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu,
+                              const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
+                              size_t *out)
+{
+    if (!out)
+        return APPINE_EINVAL;
+    *out = 0;
+    struct disk_header h;
+    if (!d || !mmu || !validate(buf, len, s, regs_of(d), &h))
+        return APPINE_EINVAL;
+    return prewarm_checked(d, mmu, buf, &h, out);
+}
+
+/* Prewarm an image that already passed appine_dbt_validate_image(buf, len, s, regs_of(d)) off the
+ * BKL. Skips XXH64 checksumming and per-record validation while still checking header/source/regs
+ * consistency in O(1). */
+int appine_dbt_prewarm_validated(struct appine_dbt *d, const struct appine_mmu *mmu,
+                                 const uint8_t *buf, size_t len,
+                                 const struct appine_dbt_source *s, size_t *out)
+{
+    if (!out)
+        return APPINE_EINVAL;
+    *out = 0;
+    if (!d || !mmu || !buf || len < sizeof(struct disk_header) || len > APPINE_DBT_DISK_MAX_BYTES ||
+        !valid_source(s))
+        return APPINE_EINVAL;
+    struct disk_header h;
+    memcpy(&h, buf, sizeof(h));
+    if (memcmp(h.magic, "APPDBTC1", 8) || h.version != 1 || h.header_size != sizeof(h) ||
+        h.regs != (unsigned)regs_of(d) || h.flags || memcmp(&h.source, s, sizeof(*s)) ||
+        h.entries > KEEP_MAX_BLOCKS || h.payload != len - sizeof(h))
+        return APPINE_EINVAL;
+    return prewarm_checked(d, mmu, buf, &h, out);
 }
 
 #else
@@ -940,6 +1112,13 @@ int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct app
     return APPINE_EINVAL;
 }
 
+int appine_dbt_validate_image(const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
+                              enum appine_dbt_regs regs)
+{
+    (void)buf; (void)len; (void)s; (void)regs;
+    return APPINE_EINVAL;
+}
+
 int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu,
                               const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
                               size_t *out)
@@ -947,5 +1126,20 @@ int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu
     (void)d; (void)mmu; (void)buf; (void)len; (void)s;
     if (out) *out = 0;
     return APPINE_EINVAL;
+}
+
+int appine_dbt_prewarm_validated(struct appine_dbt *d, const struct appine_mmu *mmu,
+                                 const uint8_t *buf, size_t len,
+                                 const struct appine_dbt_source *s, size_t *out)
+{
+    (void)d; (void)mmu; (void)buf; (void)len; (void)s;
+    if (out) *out = 0;
+    return APPINE_EINVAL;
+}
+
+uint64_t appine_dbt_disk_checksum_for_test(const uint8_t *buf, size_t len)
+{
+    (void)buf; (void)len;
+    return 0;
 }
 #endif

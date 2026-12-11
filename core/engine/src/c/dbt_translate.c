@@ -16,7 +16,8 @@ static unsigned chain_reason(const struct xlate *x, uint64_t pc, uint64_t target
 /* Branch to the refill stub on a TLB miss: one per memory-access instruction, not merged with
  * other stubs. After a successful refill, execution continues at the next instruction (the access
  * itself) */
-static void emit_to_refill(struct xlate *x, uint64_t pc, unsigned bytes, bool write, unsigned fail)
+static void emit_to_refill(struct xlate *x, uint64_t pc, unsigned addr_reg, unsigned bytes,
+                           bool write, unsigned fail)
 {
     if (x->nstubs < MAX_STUBS)
         x->stubs[x->nstubs] = (struct stub){.reason = STUB_REFILL,
@@ -24,7 +25,8 @@ static void emit_to_refill(struct xlate *x, uint64_t pc, unsigned bytes, bool wr
                                             .resume = here(x) + 1,
                                             .bytes = bytes,
                                             .write = write,
-                                            .fail = fail};
+                                            .fail = fail,
+                                            .base_reg = (uint8_t)addr_reg};
     if (x->nfixups < MAX_FIXUPS)
         x->fixups[x->nfixups] = (struct fixup){here(x), FIX_IMM19, x->nstubs};
     x->nstubs++;
@@ -121,14 +123,15 @@ bool dbt_dp_operands(uint32_t insn, struct operands *o)
     }
 }
 
-/* Replace stolen guest registers with temporaries: load read operands from the cpu struct first
- * (skipping a write-only Rd), and write Rd back after execution */
+/* Replace stolen guest registers with temporaries: reuse cached T0/T1 values on read, skip
+ * loading a write-only Rd, and always write Rd back through to the cpu struct after execution. */
 static bool emit_operands(struct xlate *x, uint32_t insn, const struct operands *o)
 {
     const unsigned pool[3] = {T0, T1, T2};
-    unsigned guest[3], nmap = 0, rd_host = 0, rd_guest = 0;
+    unsigned guest[3], nmap = 0;
     bool need_load[3] = {false, false, false};
-    bool rd_stolen = false;
+    bool is_rd[3] = {false, false, false};
+    unsigned op_map[4] = {3, 3, 3, 3};
     uint32_t out = insn;
     bool renamed = false;
     for (unsigned i = 0; i < o->n; i++) {
@@ -148,11 +151,9 @@ static bool emit_operands(struct xlate *x, uint32_t insn, const struct operands 
                 return false;
             guest[nmap++] = r;
         }
-        out = (out & ~(31u << o->pos[i])) | pool[k] << o->pos[i];
+        op_map[i] = k;
         if (o->pos[i] == 0 && o->writes_rd) {
-            rd_stolen = true;
-            rd_host = pool[k];
-            rd_guest = r;
+            is_rd[k] = true;
             if (o->reads_rd)
                 need_load[k] = true;
         } else {
@@ -164,15 +165,73 @@ static bool emit_operands(struct xlate *x, uint32_t insn, const struct operands 
         x->st->insns_copied++;
         return true;
     }
+    unsigned slot_of[3] = {3, 3, 3};
+    bool hit[3] = {false, false, false};
+    uint8_t used_slots = 0;
+    for (unsigned k = 0; k < nmap; k++) {
+        if (!need_load[k])
+            continue;
+        for (unsigned s = 0; s < 2; s++) {
+            if (!(used_slots & (1u << s)) && x->tmp_guest[s] == (int8_t)guest[k]) {
+                slot_of[k] = s;
+                used_slots |= (uint8_t)(1u << s);
+                hit[k] = true;
+                break;
+            }
+        }
+    }
+    for (unsigned k = 0; k < nmap; k++) {
+        if (slot_of[k] < 3)
+            continue;
+        unsigned pick = 3;
+        if (is_rd[k]) {
+            for (unsigned s = 0; s < 2; s++) {
+                if (!(used_slots & (1u << s)) && x->tmp_guest[s] == (int8_t)guest[k]) {
+                    pick = s;
+                    break;
+                }
+            }
+        }
+        if (pick == 3) {
+            for (unsigned s = 0; s < 2; s++) {
+                if (!(used_slots & (1u << s)) && x->tmp_guest[s] < 0) {
+                    pick = s;
+                    break;
+                }
+            }
+        }
+        if (pick == 3) {
+            for (unsigned s = 0; s < 3; s++) {
+                if (!(used_slots & (1u << s))) {
+                    pick = s;
+                    break;
+                }
+            }
+        }
+        slot_of[k] = pick;
+        used_slots |= (uint8_t)(1u << pick);
+    }
+    for (unsigned i = 0; i < o->n; i++) {
+        if (op_map[i] < 3)
+            out = (out & ~(31u << o->pos[i])) | pool[slot_of[op_map[i]]] << o->pos[i];
+    }
     if (nmap == 3)
         x->t2_group = -1; /* later members get the host base back from the slot (plan_group) */
     for (unsigned k = 0; k < nmap; k++) {
-        if (need_load[k])
-            emit_load_guest(x, pool[k], guest[k]);
+        if (need_load[k] && !hit[k])
+            emit_load_guest(x, pool[slot_of[k]], guest[k]);
     }
     emit(x, out);
-    if (rd_stolen)
-        emit_store_guest(x, rd_host, rd_guest);
+    for (unsigned k = 0; k < nmap; k++) {
+        if (is_rd[k]) {
+            emit_store_guest(x, pool[slot_of[k]], guest[k]);
+            break;
+        }
+    }
+    for (unsigned k = 0; k < nmap; k++) {
+        if (slot_of[k] < 2)
+            x->tmp_guest[slot_of[k]] = (int8_t)guest[k];
+    }
     x->st->insns_remapped++;
     return true;
 }
@@ -181,15 +240,14 @@ static bool emit_operands(struct xlate *x, uint32_t insn, const struct operands 
 static void emit_pcrel(struct xlate *x, uint32_t insn, uint64_t pc)
 {
     unsigned rd = insn & 31;
-    uint64_t imm = ((uint64_t)FIELD(insn, 23, 5) << 2) | FIELD(insn, 30, 29);
-    int64_t off = (int64_t)(imm << 43) >> 43;
-    uint64_t v = BIT(insn, 31) ? (pc & ~UINT64_C(0xfff)) + ((uint64_t)off << 12) : pc + (uint64_t)off;
+    uint64_t v = dbt_decode_adr(insn, pc);
     x->st->insns_remapped++;
     if (rd == 31)
         return;
     if (is_stolen(rd)) {
-        emit_mov_const(x, T0, v);
-        emit_store_guest(x, T0, rd);
+        unsigned dst = dbt_tmp_pick_write(x, rd);
+        emit_mov_const(x, dst, v);
+        emit_store_guest_cached(x, dst, rd);
     } else {
         emit_mov_const(x, rd, v);
     }
@@ -346,32 +404,41 @@ bool dbt_decode_simd_memop(uint32_t insn, uint64_t pc, struct memop *m)
  * `last_ready` means the caller has already computed the last byte's address into T1
  * ([`emit_address_imm`]).
  */
-void dbt_emit_tlb_check(struct xlate *x, uint64_t pc, unsigned bytes, bool write, bool in_granule,
-                           bool last_ready, unsigned fail)
+void dbt_emit_tlb_check_reg(struct xlate *x, uint64_t pc, unsigned addr_reg, unsigned bytes,
+                            bool write, bool in_granule, bool last_ready, unsigned fail)
 {
     x->t2_group = -1;
-    unsigned last = T0;
+    unsigned last = addr_reg;
     if (last_ready) {
         last = T1;
     } else if (bytes > 1 && !in_granule) {
-        emit(x, enc_add_imm(T1, T0, bytes - 1, 0));
+        emit(x, enc_add_imm(T1, addr_reg, bytes - 1, 0));
         last = T1;
     }
     emit(x, enc_ubfx(T1, last, APPINE_PAGE_SHIFT, TLB_BITS));
     emit(x, enc_add_lsl(T1, CTX, T1, 5));
     emit(x, enc_ldp_x(T1, T2, T1, (int)TLB_OFF + (write ? 16 : 0)));
-    emit(x, enc_eon_lsr(T1, T1, T0, APPINE_PAGE_SHIFT)); /* tag is the inverted page number */
-    emit_to_refill(x, pc, bytes, write, fail);
+    emit(x, enc_eon_lsr(T1, T1, addr_reg, APPINE_PAGE_SHIFT)); /* tag is the inverted page number */
+    emit_to_refill(x, pc, addr_reg, bytes, write, fail);
+    dbt_tmp_kill(x, T1);
+    if (addr_reg != T0)
+        dbt_tmp_kill(x, T0); /* refill stub moves addr_reg into T0 on miss */
+}
+
+void dbt_emit_tlb_check(struct xlate *x, uint64_t pc, unsigned bytes, bool write, bool in_granule,
+                        bool last_ready, unsigned fail)
+{
+    dbt_emit_tlb_check_reg(x, pc, T0, bytes, write, in_granule, last_ready, fail);
 }
 
 /*
- * The access's guest address is known at translation time (`addr`, also in T0, and the access
- * does not cross a page): the entry's position is a constant, so loading the entry need not wait
- * for T0 to be computed (global variables: for an access after ADRP, T0 waits for the few movks
- * ADRP was turned into).
+ * The access's guest address is known at translation time (`addr`, also in `addr_reg`, and the
+ * access does not cross a page): the entry's position is a constant, so loading the entry need
+ * not wait for the address to be computed (global variables: for an access after ADRP, the
+ * address waits for the few movks ADRP was turned into).
  */
-void dbt_emit_tlb_check_known(struct xlate *x, uint64_t pc, uint64_t addr, unsigned bytes, bool write,
-                                 unsigned fail)
+void dbt_emit_tlb_check_known_reg(struct xlate *x, uint64_t pc, unsigned addr_reg, uint64_t addr,
+                                  unsigned bytes, bool write, unsigned fail)
 {
     x->t2_group = -1;
     uint64_t off = TLB_OFF + ((addr >> APPINE_PAGE_SHIFT) & (APPINE_TLB_ENTRIES - 1)) * 32 + (write ? 16 : 0);
@@ -392,8 +459,17 @@ void dbt_emit_tlb_check_known(struct xlate *x, uint64_t pc, uint64_t addr, unsig
         lo = 0;
     }
     emit(x, enc_ldp_x(T1, T2, b, (int)lo));
-    emit(x, enc_eon_lsr(T1, T1, T0, APPINE_PAGE_SHIFT)); /* tag is the inverted page number */
-    emit_to_refill(x, pc, bytes, write, fail);
+    emit(x, enc_eon_lsr(T1, T1, addr_reg, APPINE_PAGE_SHIFT)); /* tag is the inverted page number */
+    emit_to_refill(x, pc, addr_reg, bytes, write, fail);
+    dbt_tmp_kill(x, T1);
+    if (addr_reg != T0)
+        dbt_tmp_kill(x, T0);
+}
+
+void dbt_emit_tlb_check_known(struct xlate *x, uint64_t pc, uint64_t addr, unsigned bytes, bool write,
+                              unsigned fail)
+{
+    dbt_emit_tlb_check_known_reg(x, pc, T0, addr, bytes, write, fail);
 }
 
 /* The guest address of a `bytes`-byte access at offset `imm` from register `rn`, whose value is
@@ -407,21 +483,29 @@ bool dbt_known_address(const struct xlate *x, unsigned rn, int64_t imm, unsigned
 }
 
 /*
- * T0 = base + imm. When the last byte's page is needed, T1 = base + imm + bytes - 1 is computed
- * straight from the base, not through T0: the TLB index need not wait for T0, which takes one
- * step off the access's dependency chain (pointer-chasing loads go through the whole chain every
- * time), with the same instruction count. Returns whether T1 has been computed.
+ * Compute guest address `*addr_reg = base + imm`, eliding `mov T0, base` when imm == 0 and base
+ * is a non-stolen register (the cold refill stub copies base into T0 on miss). When the last
+ * byte's page is needed, T1 = base + imm + bytes - 1 is computed straight from `base` in parallel.
+ * Returns whether T1 has been computed.
  */
-bool dbt_emit_address_imm(struct xlate *x, unsigned base, int64_t imm, unsigned bytes, bool in_granule)
+bool dbt_emit_address_imm_reg(struct xlate *x, unsigned base, int64_t imm, unsigned bytes,
+                              bool in_granule, unsigned *addr_reg)
 {
     int64_t last = imm + (int64_t)bytes - 1;
     bool fold = bytes > 1 && !in_granule && last > -4096 && last < 4096;
-    if (fold)
-        emit(x, last >= 0 ? enc_add_imm(T1, base, (uint32_t)last, 0) : enc_sub_imm(T1, base, (uint32_t)-last, 0));
+    if (fold) {
+        emit(x, last >= 0 ? enc_add_imm(T1, base, (uint32_t)last, 0)
+                          : enc_sub_imm(T1, base, (uint32_t)-last, 0));
+        dbt_tmp_kill(x, T1);
+    }
+    if (imm == 0 && base != T0) {
+        *addr_reg = base;
+        return fold;
+    }
     emit_add_const(x, T0, base, imm);
+    *addr_reg = T0;
     return fold;
 }
-
 
 /* Check SP's alignment before an SP-based access; not needed if it was already checked in this
  * block and SP has since changed only by multiples of 16 */
@@ -430,6 +514,7 @@ void dbt_emit_sp_check(struct xlate *x, uint64_t pc)
     if (x->sp_aligned)
         return;
     emit(x, enc_and_low(T1, SP_HOST, 4));
+    dbt_tmp_kill(x, T1);
     emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_INTERP, pc);
     x->sp_aligned = true;
 }
@@ -451,9 +536,10 @@ static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
         return;
     }
 
-    /* 1. guest address → T0 */
+    /* 1. guest address → addr_reg (base directly when imm == 0 && non-stolen, else T0) */
     bool in_granule = false, last_ready = false, known = false;
     uint64_t addr = 0;
+    unsigned addr_reg = T0;
     if (m->mode == M_LITERAL) {
         emit_mov_const(x, T0, (uint64_t)m->imm);
         addr = (uint64_t)m->imm;
@@ -465,68 +551,77 @@ static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
             int64_t off = m->mode == M_POST ? 0 : m->imm;
             in_granule = m->mode != M_REG && (off & 15) + memop_bytes(m) <= 16;
         } else if (is_stolen(rn)) {
-            emit_load_guest(x, T0, rn);
+            emit_load_guest_cached(x, T0, rn);
             base = T0;
         }
         switch (m->mode) {
         case M_REG: {
             unsigned idx = m->rm;
             if (is_stolen(idx)) {
-                emit_load_guest(x, T1, idx);
+                emit_load_guest_cached(x, T1, idx);
                 idx = T1;
             }
             emit(x, enc_add_ext(T0, base, idx, m->option, m->shift));
+            dbt_tmp_kill(x, T0);
             break;
         }
         case M_POST:
-            last_ready = dbt_emit_address_imm(x, base, 0, memop_bytes(m), in_granule);
+            last_ready = dbt_emit_address_imm_reg(x, base, 0, memop_bytes(m), in_granule, &addr_reg);
             break;
         default:
             known = m->mode == M_OFFSET && dbt_known_address(x, m->rn, m->imm, memop_bytes(m), &addr);
-            if (known)
-                emit_add_const(x, T0, base, m->imm);
-            else
-                last_ready = dbt_emit_address_imm(x, base, m->imm, memop_bytes(m), in_granule);
+            if (known) {
+                if (m->imm == 0 && base != T0)
+                    addr_reg = base;
+                else
+                    emit_add_const(x, T0, base, m->imm);
+            } else {
+                last_ready = dbt_emit_address_imm_reg(x, base, m->imm, memop_bytes(m), in_granule, &addr_reg);
+            }
             break;
         }
     }
 
     /* 2. TLB */
     if (known)
-        dbt_emit_tlb_check_known(x, pc, addr, memop_bytes(m), !m->load, R_INTERP);
+        dbt_emit_tlb_check_known_reg(x, pc, addr_reg, addr, memop_bytes(m), !m->load, R_INTERP);
     else
-        dbt_emit_tlb_check(x, pc, memop_bytes(m), !m->load, in_granule, last_ready, R_INTERP);
+        dbt_emit_tlb_check_reg(x, pc, addr_reg, memop_bytes(m), !m->load, in_granule, last_ready, R_INTERP);
 
     /* 3. Access host memory */
     if (m->structure) {
-        emit(x, enc_add_lsl(T2, T2, T0, 0));
+        emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
         emit(x, m->final | T2 << 5);
     } else if (!m->pair) {
         if (m->simd || !is_stolen(m->rt)) {
-            emit(x, m->final | T0 << 16 | T2 << 5 | m->rt);
+            emit(x, m->final | addr_reg << 16 | T2 << 5 | m->rt);
         } else if (m->load) {
-            emit(x, m->final | T0 << 16 | T2 << 5 | T1);
-            emit_store_guest(x, T1, m->rt);
+            emit(x, m->final | addr_reg << 16 | T2 << 5 | T1);
+            emit_store_guest_cached(x, T1, m->rt);
         } else {
-            emit_load_guest(x, T1, m->rt);
-            emit(x, m->final | T0 << 16 | T2 << 5 | T1);
+            unsigned src = T1;
+            if (x->tmp_guest[0] == (int8_t)m->rt)
+                src = T0;
+            else
+                emit_load_guest_cached(x, T1, m->rt);
+            emit(x, m->final | addr_reg << 16 | T2 << 5 | src);
         }
     } else {
-        emit(x, enc_add_lsl(T2, T2, T0, 0));
+        emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
         bool s1 = !m->simd && is_stolen(m->rt), s2 = !m->simd && is_stolen(m->rt2);
         unsigned h1 = s1 ? T0 : m->rt, h2 = s2 ? T1 : m->rt2;
         if (!m->load) {
             if (s1)
-                emit_load_guest(x, T0, m->rt);
+                emit_load_guest_cached(x, T0, m->rt);
             if (s2)
-                emit_load_guest(x, T1, m->rt2);
+                emit_load_guest_cached(x, T1, m->rt2);
         }
         emit(x, m->final | h2 << 10 | T2 << 5 | h1);
         if (m->load) {
             if (s1)
-                emit_store_guest(x, T0, m->rt);
+                emit_store_guest_cached(x, T0, m->rt);
             if (s2)
-                emit_store_guest(x, T1, m->rt2);
+                emit_store_guest_cached(x, T1, m->rt2);
         }
     }
 
@@ -534,17 +629,20 @@ static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
     if (m->mode == M_PRE || m->mode == M_POST) {
         unsigned inc = m->rm, dst = rn == REG_SP ? SP_HOST : is_stolen(rn) ? T0 : rn;
         if (m->wb_reg && is_stolen(inc)) {
-            emit_load_guest(x, T1, inc);
+            emit_load_guest_cached(x, T1, inc);
             inc = T1;
         }
         if (dst == T0)
-            emit_load_guest(x, T0, rn);
-        if (m->wb_reg)
+            emit_load_guest_cached(x, T0, rn);
+        if (m->wb_reg) {
             emit(x, enc_add_lsl(dst, dst, inc, 0));
-        else
+            if (dst == T0)
+                dbt_tmp_kill(x, T0);
+        } else {
             emit_add_const(x, dst, dst, m->imm);
+        }
         if (dst == T0)
-            emit_store_guest(x, T0, rn);
+            emit_store_guest_cached(x, T0, rn);
         if (rn == REG_SP)
             dbt_sp_moved(x, m->wb_reg ? 1 : m->imm);
     }
@@ -557,37 +655,47 @@ static void emit_memop(struct xlate *x, const struct memop *m, uint64_t pc)
 /*
  * Address of an atomic access, the same as Tier 0's atomic_target: natural alignment is required
  * (so it never crosses a page), and with SP as the base SP must be 16-byte aligned; otherwise
- * Tier 0 is left to report the alignment fault. Afterwards T0 = guest address and T2 = host
- * address.
+ * Tier 0 is left to report the alignment fault. When `untag` is true (exclusives), clears TBI bits
+ * into T0 so LDXR/STXR monitor addresses match across tags; non-exclusive atomics rely on
+ * emit_refill's native TBI handling. Afterwards T2 = host address (and T0 = untagged guest address
+ * when `untag` is true).
  */
 static void emit_atomic_address_off(struct xlate *x, unsigned rn, int64_t off, unsigned bytes,
-                                    bool write, uint64_t pc)
+                                    bool write, bool untag, uint64_t pc)
 {
     unsigned base = rn == 31 ? SP_HOST : rn;
     if (rn == 31)
         dbt_emit_sp_check(x, pc);
     else if (is_stolen(rn)) {
-        emit_load_guest(x, T0, rn);
+        emit_load_guest_cached(x, T0, rn);
         base = T0;
     }
     if (off) {
         emit_add_const(x, T0, base, off);
         base = T0;
     }
-    /* Match Tier 0's exclusive monitor even if LDXR and STXR use different tags. */
-    emit(x, enc_and_low(T0, base, DATA_TAG_SHIFT));
-    if (bytes > 1) {
-        emit(x, enc_and_low(T1, T0, (unsigned)__builtin_ctz(bytes)));
+    unsigned addr_reg = base;
+    if (untag) {
+        /* Match Tier 0's exclusive monitor even if LDXR and STXR use different tags. */
+        emit(x, enc_and_low(T0, base, DATA_TAG_SHIFT));
+        addr_reg = T0;
+    }
+    if (bytes == 2) {
+        emit_to_stub(x, enc_tbnz(addr_reg, 0), FIX_IMM14, R_INTERP, pc);
+    } else if (bytes > 2) {
+        emit(x, enc_and_low(T1, addr_reg, (unsigned)__builtin_ctz(bytes)));
         emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_INTERP, pc);
     }
-    dbt_emit_tlb_check(x, pc, bytes, write, true, false, R_INTERP);
-    emit(x, enc_add_lsl(T2, T2, T0, 0));
+    dbt_emit_tlb_check_reg(x, pc, addr_reg, bytes, write, true, false, R_INTERP);
+    emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
+    dbt_tmp_reset(x);
     x->st->insns_memory++;
 }
 
-static void emit_atomic_address(struct xlate *x, unsigned rn, unsigned bytes, bool write, uint64_t pc)
+static void emit_atomic_address(struct xlate *x, unsigned rn, unsigned bytes, bool write,
+                                bool untag, uint64_t pc)
 {
-    emit_atomic_address_off(x, rn, 0, bytes, write, pc);
+    emit_atomic_address_off(x, rn, 0, bytes, write, untag, pc);
 }
 
 struct atomic_operand {
@@ -636,7 +744,7 @@ static void emit_const_to_xreg(struct xlate *x, unsigned dst, uint64_t val)
     unsigned h = is_stolen(dst) ? T0 : dst;
     emit_mov_const(x, h, val);
     if (h == T0)
-        emit_store_guest(x, T0, dst);
+        emit_store_guest_cached(x, T0, dst);
 }
 
 /* Write STXR's status: 0 for success, 1 for failure */
@@ -696,7 +804,7 @@ static bool translate_exclusive(struct xlate *x, uint32_t insn, uint64_t pc)
 
     if (BIT(insn, 22)) { /* LDXR/LDAXR */
         unsigned h = (rt == 31 || is_stolen(rt)) ? T1 : rt;
-        emit_atomic_address(x, rn, bytes, false, pc);
+        emit_atomic_address(x, rn, bytes, false, true, pc);
         emit(x, BIT(insn, 15) ? enc_ldar(size, h, T2) : enc_ldr_size(size, h, T2));
         emit(x, enc_str_x(T0, CTX, addr));
         emit(x, enc_str_x(h, CTX, value));
@@ -707,16 +815,44 @@ static bool translate_exclusive(struct xlate *x, uint32_t insn, uint64_t pc)
         return true;
     }
 
-    emit_atomic_address(x, rn, bytes, true, pc);
+    emit_atomic_address(x, rn, bytes, true, true, pc);
+    if (appine_has(APPINE_HWCAP_ATOMICS)) {
+        uint32_t *mismatch[2], *differ, *done;
+        emit_excl_monitor_check(x, bytes, mismatch);
+        emit(x, enc_ldr_x(T0, CTX, value));
+        unsigned v = rt;
+        if (is_stolen(rt)) {
+            emit_load_guest(x, T1, rt);
+            v = T1;
+        } else {
+            emit(x, enc_mov(T1, T0));
+        }
+        emit(x, enc_casal(size, T0, v, T2));
+        if (v == T1)
+            emit(x, enc_ldr_x(T1, CTX, value));
+        emit(x, enc_eor_lsr(T0, T0, T1, 0));
+        differ = here(x);
+        emit(x, enc_cbnz_x(T0));
+        emit_status(x, rs, 0);
+        done = here(x);
+        emit(x, enc_b(0));
+        patch_local(x, differ, here(x));
+        patch_local(x, mismatch[0], here(x));
+        patch_local(x, mismatch[1], here(x));
+        emit_status(x, rs, 1);
+        patch_local(x, done, here(x));
+        emit(x, enc_str_w(31, CTX, len));
+        return true;
+    }
     /*
-     * The value to store is in a stolen register (libgcc's outline atomics all write it this way:
-     * on Alpine they do not recognize LSE and always take the LL/SC loop): T0, T1 and T2 are all
-     * in use in the CAS loop, so a guest register this instruction does not use is borrowed to
-     * hold it. The borrowed register is first saved into its own slot in the cpu struct (unused
-     * while translated code runs) and restored afterwards; nothing exits in between, and a host
-     * fault does not restore guest state from the ucontext either (guard.c), so nobody can see
-     * that it was borrowed. Previously the whole instruction went to Tier 0, exiting more than ten
-     * thousand times on every node startup.
+     * Non-LSE fallback: the value to store is in a stolen register (libgcc's outline atomics all
+     * write it this way: on Alpine they do not recognize LSE and always take the LL/SC loop): T0,
+     * T1 and T2 are all in use in the CAS loop, so a guest register this instruction does not use
+     * is borrowed to hold it. The borrowed register is first saved into its own slot in the cpu
+     * struct (unused while translated code runs) and restored afterwards; nothing exits in
+     * between, and a host fault does not restore guest state from the ucontext either (guard.c),
+     * so nobody can see that it was borrowed. Previously the whole instruction went to Tier 0,
+     * exiting more than ten thousand times on every node startup.
      */
     unsigned v = rt, borrow = 0;
     if (is_stolen(rt)) {
@@ -766,7 +902,7 @@ static bool translate_exclusive_pair(struct xlate *x, uint32_t insn, uint64_t pc
            len = offsetof(struct appine_cpu, excl_size);
 
     if (BIT(insn, 22)) { /* LDXP / LDAXP */
-        emit_atomic_address(x, rn, bytes, false, pc);
+        emit_atomic_address(x, rn, bytes, false, true, pc);
         if (size == 2) {
             emit(x, BIT(insn, 15) ? enc_ldar(3, T1, T2) : enc_ldr_size(3, T1, T2));
             emit(x, enc_str_x(T0, CTX, addr));
@@ -801,47 +937,71 @@ static bool translate_exclusive_pair(struct xlate *x, uint32_t insn, uint64_t pc
     }
 
     /* STXP / STLXP */
-    emit_atomic_address(x, rn, bytes, true, pc);
-    uint32_t *mismatch[2], *differ, *restore, *done;
+    emit_atomic_address(x, rn, bytes, true, true, pc);
+    uint32_t *mismatch[2], *differ, *restore, *done, *lse_differ = NULL;
     emit_excl_monitor_check(x, bytes, mismatch);
 
     uint32_t used = (rn < 31 ? 1u << rn : 0) | (rs < 31 ? 1u << rs : 0) |
                     (rt < 31 ? 1u << rt : 0) | (rt2 < 31 ? 1u << rt2 : 0);
     if (size == 2) {
-        unsigned b0 = pick_borrow(used);
-        emit_store_guest(x, b0, b0);
-        if (rt == 31) {
-            emit(x, enc_movz(b0, 0, 0));
+        if (appine_has(APPINE_HWCAP_ATOMICS)) {
+            if (rt == 31) {
+                emit(x, enc_movz(T1, 0, 0));
+            } else {
+                unsigned s1 = is_stolen(rt) ? T0 : rt;
+                if (s1 == T0)
+                    emit_load_guest(x, T0, rt);
+                emit(x, enc_ubfx(T1, s1, 0, 32));
+            }
+            if (rt2 != 31) {
+                unsigned s2 = is_stolen(rt2) ? T0 : rt2;
+                if (s2 == T0)
+                    emit_load_guest(x, T0, rt2);
+                emit(x, enc_orr_lsl(T1, T1, s2, 32));
+            }
+            emit(x, enc_ldr_x(T0, CTX, value));
+            emit(x, enc_casal(3, T0, T1, T2));
+            emit(x, enc_ldr_x(T1, CTX, value));
+            emit(x, enc_eor_lsr(T0, T0, T1, 0));
+            lse_differ = here(x);
+            emit(x, enc_cbnz_x(T0));
+            /* T0 is 0 here on success (from the EOR/CBNZ check above). */
         } else {
-            unsigned s1 = is_stolen(rt) ? T0 : rt;
-            if (s1 == T0)
-                emit_load_guest(x, T0, rt);
-            emit(x, enc_ubfx(b0, s1, 0, 32));
+            unsigned b0 = pick_borrow(used);
+            emit_store_guest(x, b0, b0);
+            if (rt == 31) {
+                emit(x, enc_movz(b0, 0, 0));
+            } else {
+                unsigned s1 = is_stolen(rt) ? T0 : rt;
+                if (s1 == T0)
+                    emit_load_guest(x, T0, rt);
+                emit(x, enc_ubfx(b0, s1, 0, 32));
+            }
+            if (rt2 != 31) {
+                unsigned s2 = is_stolen(rt2) ? T0 : rt2;
+                if (s2 == T0)
+                    emit_load_guest(x, T0, rt2);
+                emit(x, enc_orr_lsl(b0, b0, s2, 32));
+            }
+            uint32_t *loop = here(x);
+            emit(x, enc_ldr_x(T1, CTX, value));
+            emit(x, enc_ldaxr(3, T0, T2));
+            emit(x, enc_eor_lsr(T0, T0, T1, 0));
+            differ = here(x);
+            emit(x, enc_cbnz_x(T0));
+            emit(x, enc_stlxr(3, T1, b0, T2));
+            uint32_t *again = here(x);
+            emit(x, enc_cbnz_x(T1));
+            patch_local(x, again, loop);
+            /* T0 is 0 here on success (from the EOR/CBNZ check above). */
+            restore = here(x);
+            emit(x, enc_b(0));
+            patch_local(x, differ, here(x));
+            emit(x, enc_clrex());
+            emit(x, enc_movz(T0, 1, 0));
+            patch_local(x, restore, here(x));
+            emit_load_guest(x, b0, b0);
         }
-        if (rt2 != 31) {
-            unsigned s2 = is_stolen(rt2) ? T0 : rt2;
-            if (s2 == T0)
-                emit_load_guest(x, T0, rt2);
-            emit(x, enc_orr_lsl(b0, b0, s2, 32));
-        }
-        uint32_t *loop = here(x);
-        emit(x, enc_ldr_x(T1, CTX, value));
-        emit(x, enc_ldaxr(3, T0, T2));
-        emit(x, enc_eor_lsr(T0, T0, T1, 0));
-        differ = here(x);
-        emit(x, enc_cbnz_x(T0));
-        emit(x, enc_stlxr(3, T1, b0, T2));
-        uint32_t *again = here(x);
-        emit(x, enc_cbnz_x(T1));
-        patch_local(x, again, loop);
-        /* T0 is 0 here on success (from the EOR/CBNZ check above). */
-        restore = here(x);
-        emit(x, enc_b(0));
-        patch_local(x, differ, here(x));
-        emit(x, enc_clrex());
-        emit(x, enc_movz(T0, 1, 0));
-        patch_local(x, restore, here(x));
-        emit_load_guest(x, b0, b0);
     } else {
         unsigned b[4], nb = 0;
         unsigned exp0 = alloc_borrow(&used, b, &nb);
@@ -880,6 +1040,8 @@ static bool translate_exclusive_pair(struct xlate *x, uint32_t insn, uint64_t pc
     }
     done = here(x);
     emit(x, enc_b(0));
+    if (lse_differ)
+        patch_local(x, lse_differ, here(x));
     patch_local(x, mismatch[0], here(x));
     patch_local(x, mismatch[1], here(x));
     emit(x, enc_movz(T0, 1, 0));
@@ -900,7 +1062,7 @@ static bool translate_atomic(struct xlate *x, uint32_t insn, uint64_t pc)
         bool load = FIELD(insn, 23, 22) != 0;
         int64_t off = (int64_t)((uint64_t)FIELD(insn, 20, 12) << 55) >> 55;
         struct atomic_operand rt = {0, !load, load};
-        emit_atomic_address_off(x, rn, off, 1u << size, !load, pc);
+        emit_atomic_address_off(x, rn, off, 1u << size, !load, false, pc);
         emit_on_host_address(x, insn & ~(0x1ffu << 12), &rt, 1);
         return true;
     }
@@ -915,20 +1077,20 @@ static bool translate_atomic(struct xlate *x, uint32_t insn, uint64_t pc)
             unsigned rs = FIELD(insn, 20, 16), rt = insn & 31;
             if (is_stolen(rs) || is_stolen(rs + 1) || is_stolen(rt) || is_stolen(rt + 1))
                 return false;
-            emit_atomic_address(x, rn, 8u << size, true, pc);
+            emit_atomic_address(x, rn, 8u << size, true, false, pc);
             emit(x, (insn & ~(31u << 5)) | T2 << 5);
             return true;
         }
         if (!o1) { /* LDAR/STLR */
             bool load = BIT(insn, 22);
             struct atomic_operand rt = {0, !load, load};
-            emit_atomic_address(x, rn, 1u << size, !load, pc);
+            emit_atomic_address(x, rn, 1u << size, !load, false, pc);
             emit_on_host_address(x, insn, &rt, 1);
             return true;
         }
         /* CAS: Rs is the compare value and also receives the old value */
         struct atomic_operand ops[2] = {{16, true, true}, {0, true, false}};
-        emit_atomic_address(x, rn, 1u << size, true, pc);
+        emit_atomic_address(x, rn, 1u << size, true, false, pc);
         emit_on_host_address(x, insn, ops, 2);
         return true;
     }
@@ -936,13 +1098,13 @@ static bool translate_atomic(struct xlate *x, uint32_t insn, uint64_t pc)
      * like LDAR; Rs is not an operand */
     if (dbt_is_ldapr(insn)) {
         struct atomic_operand rt = {0, false, true};
-        emit_atomic_address(x, rn, 1u << size, false, pc);
+        emit_atomic_address(x, rn, 1u << size, false, false, pc);
         emit_on_host_address(x, insn, &rt, 1);
         return true;
     }
     /* LD<op>, SWP */
     struct atomic_operand ops[2] = {{16, true, false}, {0, false, true}};
-    emit_atomic_address(x, rn, 1u << size, true, pc);
+    emit_atomic_address(x, rn, 1u << size, true, false, pc);
     emit_on_host_address(x, insn, ops, 2);
     return true;
 }
@@ -1014,19 +1176,26 @@ uint32_t dbt_branch_operand(struct xlate *x, uint32_t insn)
     unsigned rt = insn & 31;
     if (!is_stolen(rt))
         return insn;
-    emit_load_guest(x, T0, rt);
-    return (insn & ~31u) | T0;
+    unsigned h = dbt_tmp_find(x, rt);
+    if (h != 31)
+        return (insn & ~31u) | h;
+    unsigned dst = x->tmp_guest[0] < 0 ? T0 : x->tmp_guest[1] < 0 ? T1 : T0;
+    emit_load_guest_cached(x, dst, rt);
+    return (insn & ~31u) | dst;
 }
 
 /* Copy an X register operand to T0. Register 31 denotes XZR here. */
 static void emit_xreg_to_t0(struct xlate *x, unsigned reg)
 {
-    if (reg == 31)
+    if (reg == 31) {
         emit(x, enc_movz(T0, 0, 0));
-    else if (is_stolen(reg))
-        emit_load_guest(x, T0, reg);
-    else
+        dbt_tmp_kill(x, T0);
+    } else if (is_stolen(reg)) {
+        emit_load_guest_cached(x, T0, reg);
+    } else {
         emit(x, enc_mov(T0, reg));
+        dbt_tmp_kill(x, T0);
+    }
 }
 
 /* A changed FPCR needs Tier 0 to set the guest mode for the next entry. */
@@ -1036,6 +1205,7 @@ static void emit_fpcr_write_check(struct xlate *x, unsigned src, uint64_t pc)
     emit(x, enc_and_reg(T1, src, T1));
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, fpcr)));
     emit(x, enc_eor_lsr(T1, T1, T0, 0));
+    dbt_tmp_reset(x);
     emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_INTERP, pc);
 }
 
@@ -1045,6 +1215,7 @@ static void emit_store_dit_w(struct xlate *x, unsigned reg)
     size_t dit = offsetof(struct appine_cpu, dit);
     emit_add_const(x, T1, CTX, (int64_t)(dit & ~(size_t)0xfff));
     emit(x, enc_str_w(reg, T1, dit & 0xfff));
+    dbt_tmp_kill(x, T1);
 }
 
 static inline uint32_t enc_msr_dit_imm(unsigned val)
@@ -1106,6 +1277,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         emit(x, insn);
         if (op2 == 4 || op2 == 6) {
             emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, ivau_page)));
+            dbt_tmp_kill(x, T0);
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_CODE, pc + 4);
         }
         x->st->insns_copied++;
@@ -1117,6 +1289,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         unsigned val = BIT(insn, 8);
         if (val) {
             emit(x, enc_movz(T0, 1, 0));
+            dbt_tmp_kill(x, T0);
             emit_store_dit_w(x, T0);
         } else {
             emit_store_dit_w(x, 31);
@@ -1139,12 +1312,13 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
                 } else {
                     unsigned src = is_stolen(rt) ? T0 : rt;
                     if (src == T0)
-                        emit_load_guest(x, T0, rt);
+                        emit_load_guest_cached(x, T0, rt);
                     emit_mov_const(x, T1, FPSR_MASK);
                     emit(x, enc_and_reg(T0, src, T1));
                 }
                 emit(x, enc_mrs_fpsr(T1));
                 emit_msr_if_changed(x, T1, T0, enc_msr_fpsr(T0));
+                dbt_tmp_reset(x);
                 x->st->insns_remapped++;
                 return true;
             }
@@ -1169,7 +1343,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
             } else {
                 unsigned h = is_stolen(rt) ? T0 : rt;
                 if (h == T0)
-                    emit_load_guest(x, T0, rt);
+                    emit_load_guest_cached(x, T0, rt);
                 emit(x, enc_ubfx(T2, h, 24, 1));
                 emit_store_dit_w(x, T2);
                 emit(x, (insn & ~31u) | h); /* msr dit, <h> */
@@ -1182,18 +1356,27 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         case SYSREG_TPIDR_EL0: {
             bool fpcr = sysreg == SYSREG_FPCR;
             size_t off = fpcr ? offsetof(struct appine_cpu, fpcr) : offsetof(struct appine_cpu, tpidr_el0);
-            unsigned h = is_stolen(rt) ? T0 : rt;
             if (!read) {
-                if (h == T0)
-                    emit_load_guest(x, T0, rt);
+                unsigned h = rt;
+                if (is_stolen(rt)) {
+                    h = dbt_tmp_find(x, rt);
+                    if (h == 31 || (fpcr && h == T1)) {
+                        emit_load_guest_cached(x, T0, rt);
+                        h = T0;
+                    }
+                }
                 if (fpcr)
                     emit_fpcr_write_check(x, h, pc);
                 else
                     emit(x, enc_str_x(h, CTX, off));
             } else if (rt != 31) {
-                emit(x, enc_ldr_x(h, CTX, off));
-                if (h == T0)
-                    emit_store_guest(x, T0, rt);
+                if (is_stolen(rt)) {
+                    unsigned h = dbt_tmp_pick_write(x, rt);
+                    emit(x, enc_ldr_x(h, CTX, off));
+                    emit_store_guest_cached(x, h, rt);
+                } else {
+                    emit(x, enc_ldr_x(rt, CTX, off));
+                }
             }
             x->st->insns_remapped++;
             return true;
@@ -1224,10 +1407,11 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         emit_xreg_to_t0(x, insn & 31);
         emit(x, enc_and_clear_low(T0, T0, 6));
         _Static_assert(DCZ_BLOCK == 64, "the block size of DC ZVA");
-        dbt_emit_tlb_check(x, pc, DCZ_BLOCK, true, false, false, R_INTERP);
+        dbt_emit_tlb_check(x, pc, DCZ_BLOCK, true, true, false, R_INTERP);
         emit(x, enc_add_lsl(T2, T2, T0, 0));
         for (int off = 0; off < DCZ_BLOCK; off += 16)
             emit(x, enc_stp_x(31, 31, T2, off));
+        dbt_tmp_reset(x);
         x->st->insns_memory++;
         return true;
     }
@@ -1256,6 +1440,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
             emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, ivau_page)));
             patch_local(x, same_page, here(x));
         }
+        dbt_tmp_reset(x);
         x->st->insns_memory++;
         return true;
     }
@@ -1266,6 +1451,17 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         if (reg_branch == 0xd65f0000 && rn == 30) {
             emit_predicted_return(x);
             return false;
+        }
+        if (reg_branch != 0xd65f0000 && rn < 31 && ((x->konst >> rn) & 1)) {
+            uint64_t target = untag_pc(x->kval[rn]);
+            if (target != 0 && (target & (3 | ~PC_MASK)) == 0) {
+                bool is_call = reg_branch == 0xd63f0000;
+                if (is_call)
+                    emit_call(x, pc);
+                bool no_prof = is_call || (target <= pc && pc - target > TRACE_MAX_BACK_DIST);
+                emit_exit_stub_flags(x, chain_reason(x, pc, target), target, no_prof);
+                return false;
+            }
         }
         bool capture = rn == 31 || is_stolen(rn) || (reg_branch == 0xd63f0000 && rn == 30);
         if (capture)
@@ -1320,41 +1516,90 @@ static bool translate_insn_body(struct xlate *x, uint32_t insn, uint64_t pc);
 static void konst_update(struct xlate *x, uint32_t insn, uint64_t pc)
 {
     unsigned rd = insn & 31, rn = FIELD(insn, 9, 5);
-    uint32_t kill = 1u << rd;
     if (is_flagm(insn)) /* writes only flags */
         return;
     if (FIELD(insn, 28, 24) == 0x10) { /* ADR/ADRP */
-        uint64_t imm = ((uint64_t)FIELD(insn, 23, 5) << 2) | FIELD(insn, 30, 29);
-        int64_t off = (int64_t)(imm << 43) >> 43;
         if (rd != 31) {
             x->konst |= 1u << rd;
-            x->kval[rd] = BIT(insn, 31) ? (pc & ~UINT64_C(0xfff)) + ((uint64_t)off << 12) : pc + (uint64_t)off;
+            x->kval[rd] = dbt_decode_adr(insn, pc);
         }
         return;
     }
-    if ((insn & 0xff800000) == 0x91000000 && rd != 31 && rn != 31 && (x->konst >> rn & 1)) {
-        /* ADD Xd, Xn, #imm{, lsl #12} (does not set flags) */
-        x->kval[rd] = x->kval[rn] + ((uint64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0));
-        x->konst |= 1u << rd;
+    if (!x->konst)
+        return;
+    uint32_t op = insn & 0xff800000u;
+    if (dbt_is_addsub_imm64(op)) {
+        /* 64-bit ADD/SUB/ADDS/SUBS Xd, Xn, #imm{, lsl #12}; rd == 31 is SP or XZR */
+        if (rd < 31) {
+            if (rn < 31 && ((x->konst >> rn) & 1)) {
+                x->kval[rd] = x->kval[rn] + (uint64_t)dbt_affine_addsub_delta(insn);
+                x->konst |= 1u << rd;
+            } else {
+                x->konst &= ~(1u << rd);
+            }
+        }
         return;
     }
+    if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) { /* MOV Xd, Xm (ORR Xd, XZR, Xm) */
+        unsigned rm = FIELD(insn, 20, 16);
+        if (rd < 31) {
+            if (rm < 31 && ((x->konst >> rm) & 1)) {
+                x->kval[rd] = x->kval[rm];
+                x->konst |= 1u << rd;
+            } else {
+                x->konst &= ~(1u << rd);
+            }
+        }
+        return;
+    }
+    uint32_t kill = 0;
     switch (FIELD(insn, 28, 25)) {
     case 0x8:
     case 0x9:
     case 0x5:
-    case 0xd:
-    case 0x7:
-    case 0xf: /* data processing (SIMD ones may also write general registers, e.g. UMOV) */
+    case 0xd: {
+        struct operands o;
+        if (!dbt_dp_operands(insn, &o))
+            kill = ~0u;
+        else if (o.writes_rd && rd < 31)
+            kill = 1u << rd;
         break;
+    }
+    case 0x7:
+    case 0xf: { /* SIMD&FP data processing (may write general registers, e.g. UMOV) */
+        struct native_desc nd;
+        if (!appine_simd_dp_decode(insn, &nd)) {
+            kill = ~0u;
+        } else {
+            for (unsigned i = 0; i < nd.n; i++) {
+                if (nd.gpr[i].store) {
+                    unsigned r = (insn >> nd.gpr[i].pos) & 31;
+                    if (r < 31)
+                        kill |= 1u << r;
+                }
+            }
+        }
+        break;
+    }
     case 0x4:
     case 0x6:
     case 0xc:
     case 0xe: {
         struct memop m;
-        if (dbt_is_atomic(insn)) { /* Rt, Rt2, Rs, plus one more for CASP pairs */
+        if (dbt_is_atomic(insn)) {
+            if (dbt_is_ldar_stlr(insn)) {
+                if (BIT(insn, 22) && rd < 31)
+                    kill = 1u << rd;
+                break;
+            }
+            if (dbt_is_ldapr(insn)) {
+                if (rd < 31)
+                    kill = 1u << rd;
+                break;
+            }
             unsigned rs = FIELD(insn, 20, 16);
             unsigned rt2 = FIELD(insn, 14, 10);
-            kill |= 3u << rd | 3u << rs;
+            kill = 3u << rd | 3u << rs;
             if (rt2 < 31)
                 kill |= 1u << rt2;
             break;
@@ -1363,14 +1608,20 @@ static void konst_update(struct xlate *x, uint32_t insn, uint64_t pc)
             kill = ~0u;
             break;
         }
-        kill = 0;
-        if (m.load && !m.simd && !m.prefetch) {
-            kill |= 1u << m.rt;
-            if (m.pair)
+        if (m.prefetch)
+            break;
+        if (m.mode == M_PRE || m.mode == M_POST) {
+            if (m.wb_reg)
+                kill |= 1u << m.rn;
+            else if (m.rn < 31 && ((x->konst >> m.rn) & 1))
+                x->kval[m.rn] += (uint64_t)m.imm;
+        }
+        if (m.load && !m.simd) {
+            if (m.rt < 31)
+                kill |= 1u << m.rt;
+            if (m.pair && m.rt2 < 31)
                 kill |= 1u << m.rt2;
         }
-        if (m.mode == M_PRE || m.mode == M_POST)
-            kill |= 1u << m.rn;
         break;
     }
     default:
@@ -1428,11 +1679,9 @@ static void affine_set(struct xlate *x, unsigned rd, unsigned rn, int64_t imm)
 static void affine_update(struct xlate *x, uint32_t insn, uint64_t pc)
 {
     unsigned rd = insn & 31, rn = FIELD(insn, 9, 5);
-    uint32_t op = insn & 0xff800000;
-    if (op == 0x91000000 || op == 0xd1000000) { /* ADD/SUB Xd, Xn, #imm{, lsl #12} (31 = SP) */
-        int64_t imm = (int64_t)FIELD(insn, 21, 10) << (BIT(insn, 22) ? 12 : 0);
-        if (op == 0xd1000000)
-            imm = -imm;
+    uint32_t op = insn & 0xff800000u;
+    if (dbt_affine_addsub_imm(op, rd)) { /* ADD/SUB/ADDS/SUBS (rd<31) Xd, Xn, #imm{, lsl #12} */
+        int64_t imm = dbt_affine_addsub_delta(insn);
         if (rd == rn) {
             if (x->affine_valid)
                 affine_add_inplace(x, rd, imm);

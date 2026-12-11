@@ -45,17 +45,20 @@ const struct regs dbt_reg_sets[] = {
 
 
 /*
- * Refill stub: T1 points to the info word and the refill routine is entered; the info word is
- * followed by this instruction's guest pc. On success the routine sets T2 = addend and jumps back
- * to the access itself; on failure it exits with the pc and the reason in the info word, and
- * Tier 0 executes this instruction.
+ * Refill stub: moves the guest address into T0 when the inline check used a non-stolen base
+ * directly, sets T1 to the info word and enters the refill routine; the info word is followed by
+ * this instruction's guest pc. On success the routine sets T2 = addend and jumps back to the
+ * access itself; on failure it exits with the pc and the reason in the info word, and Tier 0
+ * executes this instruction.
  *
- *     adr T1, 8   b <refill routine>   .word info   .quad pc
+ *     [mov T0, base_reg]   adr T1, 8   b <refill routine>   .word info   .quad pc
  */
 static void emit_refill_stub(struct xlate *x, const struct stub *s)
 {
     if (s->bytes > 1u << REFILL_REASON_SHIFT || s->fail >> (REFILL_RESUME_SHIFT - REFILL_REASON_SHIFT))
         appine_guard_fail(); /* the info word cannot hold it: an engine bug */
+    if (s->base_reg != T0)
+        emit(x, enc_mov(T0, s->base_reg));
     emit(x, enc_adr(T1, 8));
     emit_to_routine(x, s->write ? TO_REFILL_WRITE : TO_REFILL_READ);
     intptr_t resume = s->resume - here(x);
@@ -112,6 +115,7 @@ void dbt_emit_stubs(struct xlate *x)
         else
             *f->site |= ((uint32_t)(off >> 2) & 0x3fff) << 5;
     }
+    dbt_tmp_reset(x);
 }
 
 /* Return values of install_batch: the code cache or the translation table is full and a full flush
@@ -225,6 +229,7 @@ retry_prepare:
     x->active_groups = 0;
     memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
     x->t2_group = -1;
+    dbt_tmp_reset(x);
 
     /* Check for a kick at the block entry, so that linked loops can be kicked too */
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, pending)));
@@ -313,6 +318,7 @@ retry_prepare:
     }
 
     uint32_t nguest = 0;
+    dbt_tmp_reset(x);
     if (memop_uncond) {
         /* Unconditional memop gate never falls through to guest code here; snapshot the entry word
          * so publication and content-based invalidation still track code changes at pc. */
@@ -628,8 +634,8 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
     /* Keep the translations when there are not many blocks: checking them once before the next
      * user running the same program runs (recheck) is much cheaper than copying templates block by
      * block, relinking and syncing the instruction cache */
-    bool keep =
-        key && d->table_count <= POOL_KEEP_MAX_BLOCKS && words <= POOL_KEEP_WORDS && !d->flush_wanted;
+    bool keep = key && d->table_count <= POOL_KEEP_MAX_BLOCKS && words <= POOL_KEEP_WORDS &&
+                !(dbt_flush_flags_relaxed(d) & DBT_FLUSH_WANTED);
     /* A large instance using more than half of the pool (one JVM run takes 40–50 MB) is kept only
      * if it does not push others out: otherwise one java run would push out all the translations
      * left by frequently used programs such as node and python */
@@ -934,7 +940,7 @@ void appine_dbt_detach(struct appine_dbt_thread *t)
 
 void appine_dbt_flush(struct appine_dbt_thread *t)
 {
-    __atomic_store_n(&t->d->flush_wanted, true, __ATOMIC_SEQ_CST);
+    dbt_request_flush(t->d);
 }
 
 void appine_dbt_invalidate(struct appine_dbt_thread *t, const struct appine_cpu *cpu, uint64_t start,
@@ -1024,7 +1030,7 @@ void appine_dbt_set_memops(struct appine_dbt *d, const struct appine_dbt_memop *
         ok = dbt_retire_pc(d, &r, pc);
     }
     if (!ok)
-        __atomic_store_n(&d->flush_wanted, true, __ATOMIC_SEQ_CST);
+        dbt_request_flush(d);
     dbt_retire_flush(d, &r);
     pthread_mutex_unlock(&d->lock);
 }
@@ -1347,7 +1353,7 @@ void appine_dbt_retire_outside(struct appine_dbt *d, const struct appine_dbt_sou
     if (ok && !dbt_trace_retire_outside(d, s, n, &r))
         ok = false;
     if (!ok)
-        __atomic_store_n(&d->flush_wanted, true, __ATOMIC_SEQ_CST);
+        dbt_request_flush(d);
     dbt_retire_flush(d, &r);
     pthread_mutex_unlock(&d->lock);
 }
@@ -1356,7 +1362,7 @@ void appine_dbt_retire_outside(struct appine_dbt *d, const struct appine_dbt_sou
 static void park(struct appine_dbt *d, struct appine_dbt_thread *self)
 {
     self->parked = true;
-    while (__atomic_load_n(&d->flushing, __ATOMIC_ACQUIRE) && !d->poisoned)
+    while (dbt_is_flushing_acquire(d) && !d->poisoned)
         pthread_cond_wait(&d->flushed, &d->lock);
     self->parked = false;
 }
@@ -1389,11 +1395,11 @@ static bool others_running(const struct appine_dbt *d, const struct appine_dbt_t
  */
 static void flush_world(struct appine_dbt *d, struct appine_dbt_thread *self)
 {
-    if (__atomic_load_n(&d->flushing, __ATOMIC_RELAXED)) {
+    if (dbt_flush_flags_relaxed(d) & DBT_FLUSHING) {
         park(d, self);
         return;
     }
-    __atomic_store_n(&d->flushing, true, __ATOMIC_SEQ_CST);
+    dbt_set_flushing(d);
     for (struct appine_dbt_thread *t = d->threads; t; t = t->next) {
         struct appine_cpu *c = __atomic_load_n(&t->cpu, __ATOMIC_SEQ_CST);
         if (t != self && c)
@@ -1405,7 +1411,7 @@ static void flush_world(struct appine_dbt *d, struct appine_dbt_thread *self)
         lock_dbt(d, &self->stats);
     }
     dbt_flush_locked(d);
-    __atomic_store_n(&d->flushing, false, __ATOMIC_SEQ_CST);
+    dbt_clear_flushing(d);
     pthread_cond_broadcast(&d->flushed);
 }
 
@@ -1563,12 +1569,6 @@ static inline bool can_publish_peer(const struct appine_dbt *d, const struct app
     return !dbt_table_find_for(d->table, p->pc, p->tag, &tag) && valid_prep(d, mmu, p, false);
 }
 
-static inline bool flush_pending_locked(const struct appine_dbt *d)
-{
-    return __atomic_load_n(&d->flushing, __ATOMIC_RELAXED) ||
-           __atomic_load_n(&d->flush_wanted, __ATOMIC_RELAXED);
-}
-
 /* Enter and return holding d->lock. Speculative blocks link only to the live table and
  * themselves. The main block may additionally link to any of these unpublished peers. */
 static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_mmu *mmu,
@@ -1609,7 +1609,7 @@ static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_
             drain_relinks(t, sync);
             dbt_sync_all(d, sync);
         }
-        if (flush_pending_locked(d) || d->generation != generation)
+        if (dbt_flush_pending_relaxed(d) || d->generation != generation)
             return STALE;
 
         uint32_t *winner = dbt_table_find_for(d->table, main->pc, t->tag, found);
@@ -1657,19 +1657,14 @@ static void bind_jump_cache(struct appine_dbt_thread *t, struct appine_cpu *c)
     c->dbt_jump_cache = DBT_JC_DIRTY(c);
 }
 
-static bool flush_pending(struct appine_dbt *d)
-{
-    return __atomic_load_n(&d->flushing, __ATOMIC_SEQ_CST) ||
-           __atomic_load_n(&d->flush_wanted, __ATOMIC_SEQ_CST);
-}
-
 static void service_flush(struct appine_dbt_thread *t)
 {
     struct appine_dbt *d = t->d;
     lock_dbt(d, &t->stats);
-    if (__atomic_load_n(&d->flushing, __ATOMIC_RELAXED))
+    uint32_t flags = dbt_flush_flags_relaxed(d);
+    if (flags & DBT_FLUSHING)
         park(d, t);
-    else if (__atomic_load_n(&d->flush_wanted, __ATOMIC_RELAXED))
+    else if (flags & DBT_FLUSH_WANTED)
         flush_world(d, t);
     unlock_dbt(d);
 }
@@ -1690,7 +1685,7 @@ static bool catch_up_generation(struct appine_dbt_thread *t)
 static enum appine_exit dbt_run_abi_fallback(struct appine_dbt_thread *t, struct appine_cpu *c)
 {
     for (;;) {
-        if (UNLIKELY(flush_pending(t->d)))
+        if (UNLIKELY(dbt_flush_pending(t->d)))
             service_flush(t);
         catch_up_generation(t);
         enum appine_exit r = appine_cpu_run_unguarded(c);
@@ -1698,7 +1693,7 @@ static enum appine_exit dbt_run_abi_fallback(struct appine_dbt_thread *t, struct
             code_changed(t, c, c->fault_addr);
             continue;
         }
-        if (r == APPINE_EXIT_KICK && flush_pending(t->d))
+        if (r == APPINE_EXIT_KICK && dbt_flush_pending(t->d))
             continue;
         return r;
     }
@@ -1734,7 +1729,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         c->dbt_rs = t->rs;
     for (;;) {
         /* Someone wants a full flush: stop along with the others, or do it ourselves */
-        if (UNLIKELY(flush_pending(d))) {
+        if (UNLIKELY(dbt_flush_pending(d))) {
             service_flush(t);
             patch_site = NULL;
         }
@@ -1769,7 +1764,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         if (!code && __atomic_load_n(&d->page_parked[page_bucket(c->pc >> APPINE_PAGE_SHIFT)],
                                      __ATOMIC_RELAXED)) {
             lock_dbt(d, &t->stats);
-            if (!flush_pending_locked(d)) {
+            if (!dbt_flush_pending_relaxed(d)) {
                 code = dbt_table_find_for(d->table, c->pc, t->tag, &found);
                 if (!code) {
                     dbt_revive(d, c, c->pc);
@@ -1785,7 +1780,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             if (fetched && t->prep->nlinks && !can_relink_branch(d, t, !t->prep->tag))
                 nspec = pretranslate_cond_targets(t, c);
             lock_dbt(d, &t->stats);
-            if (flush_pending_locked(d)) {
+            if (dbt_flush_pending_relaxed(d)) {
                 unlock_dbt(d);
                 continue;
             }
@@ -2009,7 +2004,7 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
          * must not wait forever */
         pthread_mutex_lock(&d->lock);
         d->poisoned = true;
-        __atomic_store_n(&d->flushing, false, __ATOMIC_SEQ_CST);
+        dbt_clear_flushing(d);
         pthread_cond_broadcast(&d->flushed);
         pthread_mutex_unlock(&d->lock);
         dbt_template_clear(false);
@@ -2021,6 +2016,11 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
 void appine_dbt_get_stats(const struct appine_dbt_thread *t, struct appine_dbt_stats *out)
 {
     *out = t->stats;
+}
+
+bool appine_dbt_tier0_base_defined(uint32_t insn)
+{
+    return dbt_tier0_base_defined(insn);
 }
 
 
@@ -2129,6 +2129,12 @@ void appine_dbt_get_stats(const struct appine_dbt_thread *t, struct appine_dbt_s
 {
     (void)t;
     memset(out, 0, sizeof(*out));
+}
+
+bool appine_dbt_tier0_base_defined(uint32_t insn)
+{
+    (void)insn;
+    return false;
 }
 
 #endif

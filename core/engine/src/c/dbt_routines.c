@@ -974,9 +974,9 @@ static uint32_t *emit_memop_memchr(struct xlate *x, struct appine_dbt *d)
 
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_stp_x(7, T0, CTX, (int)x0 + 56)); /* x7 + fallback PC */
-    emit(x, enc_add_lsl(7, T2, 0, 0));            /* x7 = host_s */
-    emit(x, enc_mov(T0, 7));                      /* T0 = cur */
+    emit(x, enc_str_x(T0, CTX, x0 + 56)); /* fallback PC */
+    emit(x, enc_add_lsl(5, T2, 0, 0));    /* x5 = host_s */
+    emit(x, enc_mov(T0, 5));              /* T0 = cur */
 
     /* T1 = min(X2, 4096 - (X0 & 4095)), always in [1, 4096] */
     emit_page_rem(x, T1, 0);
@@ -988,10 +988,9 @@ static uint32_t *emit_memop_memchr(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_orr_lsl(3, 3, 3, 16));
     emit(x, enc_orr_lsl(3, 3, 3, 32));
     emit_mov_const(x, 4, UINT64_C(0x0101010101010101));
-    emit(x, enc_orr_lsl(5, 31, 4, 7)); /* 0x8080808080808080 */
 
     uint32_t *scan_chunk = here(x);
-    emit(x, enc_str_x(T1, CTX, x0 + 72)); /* save current chunk_len */
+    emit(x, enc_str_x(T1, CTX, x0 + 64)); /* save current chunk_len */
     emit(x, enc_ubfx(T2, T1, 3, 61));     /* count8 = chunk_len / 8 */
     uint32_t *no8 = here(x);
     emit(x, enc_cbz_x(T2));
@@ -1000,7 +999,7 @@ static uint32_t *emit_memop_memchr(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_eor_lsr(6, 6, 3, 0));
     emit(x, enc_sub_reg(T1, 6, 4));
     emit(x, enc_bic_reg(T1, T1, 6));
-    emit(x, enc_and_reg(T1, T1, 5));
+    emit(x, enc_and_80s(T1, T1));
     uint32_t *hit_word = here(x);
     emit(x, enc_cbnz_x(T1));
     emit(x, enc_sub_imm(T2, T2, 1, 0));
@@ -1009,7 +1008,7 @@ static uint32_t *emit_memop_memchr(struct xlate *x, struct appine_dbt *d)
     patch_branch(x->wdelta, back8, loop8);
 
     patch_branch(x->wdelta, no8, here(x));
-    emit(x, enc_ldr_x(T2, CTX, x0 + 72));
+    emit(x, enc_ldr_x(T2, CTX, x0 + 64));
     emit(x, enc_and_low(T2, T2, 3)); /* chunk_len & 7 */
     uint32_t *no1 = here(x);
     emit(x, enc_cbz_x(T2));
@@ -1026,133 +1025,20 @@ static uint32_t *emit_memop_memchr(struct xlate *x, struct appine_dbt *d)
 
     /* Not found in chunk: return NULL if total_scanned == n, else try 2 MiB STLB continuation */
     patch_branch(x->wdelta, no1, here(x));
-    emit(x, enc_sub_reg(T1, T0, 7)); /* total_scanned = cur - host_s */
+    emit(x, enc_sub_reg(T1, T0, 5)); /* total_scanned = cur - host_s */
     emit(x, enc_sub_reg(T2, 2, T1)); /* n - total_scanned */
     uint32_t *more = here(x);
     emit(x, enc_cbnz_x(T2));
     emit(x, enc_movz(0, 0, 0));
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_ldr_x(7, CTX, x0 + 56));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
 
     patch_branch(x->wdelta, more, here(x));
     uint32_t *cont_miss = emit_memop_stlb_point(x, 0, false);
     emit_super_cap(x, 0);
     emit_clamp_to_x2(x, T1);
-    emit(x, enc_sub_reg(T2, T0, 7));  /* total_scanned */
-    emit(x, enc_sub_reg(T1, T1, T2)); /* extra = super_cap - total_scanned */
-    uint32_t *cont_done0 = here(x);
-    emit(x, enc_cbz_x(T1));
-    uint32_t *cont_done1 = here(x);
-    emit(x, enc_tbnz(T1, 63));
-    emit(x, enc_b((intptr_t)scan_chunk - (intptr_t)here(x)));
-
-    uint32_t *cross = here(x);
-    patch_branch(x->wdelta, cont_miss, cross);
-    patch_branch(x->wdelta, cont_done0, cross);
-    patch_branch(x->wdelta, cont_done1, cross);
-    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_ldp_x(7, T0, CTX, (int)x0 + 56));
-    uint32_t *fail = here(x);
-    emit(x, enc_br(T0));
-
-    patch_branch(x->wdelta, tlb_miss, here(x));
-    uint32_t *entry_stlb_miss = emit_memop_stlb_point(x, 0, true);
-    patch_branch(x->wdelta, entry_stlb_miss, fail);
-    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_stp_x(7, T0, CTX, (int)x0 + 56));
-    emit(x, enc_add_lsl(7, T2, 0, 0)); /* x7 = host_s */
-    emit(x, enc_mov(T0, 7));           /* T0 = cur */
-    emit_super_cap(x, 0);
-    emit_clamp_to_x2(x, T1);
-    emit(x, enc_b((intptr_t)have_chunk - (intptr_t)here(x)));
-
-    patch_branch(x->wdelta, hit_word, here(x));
-    emit(x, enc_rbit_x(T1, T1));
-    emit(x, enc_clz_x(T1, T1));
-    emit(x, enc_ubfx(T1, T1, 3, 61)); /* byte index 0..7 */
-    emit(x, enc_sub_imm(T0, T0, 8, 0));
-    emit(x, enc_sub_reg(T0, T0, 7));
-    emit(x, enc_add_lsl(T0, T0, T1, 0));
-    emit(x, enc_add_lsl(0, 0, T0, 0));
-    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_ldr_x(7, CTX, x0 + 56));
-    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
-
-    patch_branch(x->wdelta, hit_byte, here(x));
-    emit(x, enc_sub_imm(T0, T0, 1, 0));
-    emit(x, enc_sub_reg(T0, T0, 7));
-    emit(x, enc_add_lsl(0, 0, T0, 0));
-    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_ldr_x(7, CTX, x0 + 56));
-    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
-    return entry;
-}
-
-/*
- * In-cache strlen: X0 = s, T0 = fallback PC. Probes 4 KiB TLB read half first and continues
- * through 2 MiB STLB (up to MEMOP_SUPER_MAX bytes) on 4 KiB miss or boundary crossing; scans
- * 8-byte SWAR + byte tail for NUL, returning length in X0 via d->memop_ret, or falls back with
- * all guest registers and NZCV untouched.
- */
-static uint32_t *emit_memop_strlen(struct xlate *x, struct appine_dbt *d)
-{
-    size_t x0 = offsetof(struct appine_cpu, x);
-    uint32_t *entry = here(x);
-    uint32_t *tlb_miss = emit_memop_tlb_point(x, 0);
-
-    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_str_x(T0, CTX, x0 + 56));
-    emit(x, enc_add_lsl(3, T2, 0, 0)); /* x3 = host_s */
-    emit(x, enc_mov(T0, 3));           /* T0 = cur */
-    emit_page_rem(x, T1, 0);           /* 4096 - (X0 & 4095) */
-
-    uint32_t *have_chunk = here(x);
-    emit_mov_const(x, 4, UINT64_C(0x0101010101010101));
-    emit(x, enc_orr_lsl(5, 31, 4, 7)); /* 0x8080808080808080 */
-
-    uint32_t *scan_chunk = here(x);
-    emit(x, enc_str_x(T1, CTX, x0 + 64)); /* save current chunk_len */
-    emit(x, enc_ubfx(T2, T1, 3, 61));     /* count8 = chunk_len / 8 */
-    uint32_t *no8 = here(x);
-    emit(x, enc_cbz_x(T2));
-    uint32_t *loop8 = here(x);
-    emit(x, enc_ldr_post(3, 6, T0, 8));
-    emit(x, enc_sub_reg(T1, 6, 4));
-    emit(x, enc_bic_reg(T1, T1, 6));
-    emit(x, enc_and_reg(T1, T1, 5));
-    uint32_t *hit_word = here(x);
-    emit(x, enc_cbnz_x(T1));
-    emit(x, enc_sub_imm(T2, T2, 1, 0));
-    uint32_t *back8 = here(x);
-    emit(x, enc_cbnz_x(T2));
-    patch_branch(x->wdelta, back8, loop8);
-
-    patch_branch(x->wdelta, no8, here(x));
-    emit(x, enc_ldr_x(T2, CTX, x0 + 64));
-    emit(x, enc_and_low(T2, T2, 3)); /* chunk_len & 7 */
-    uint32_t *no1 = here(x);
-    emit(x, enc_cbz_x(T2));
-    uint32_t *loop1 = here(x);
-    emit(x, enc_ldr_post(0, 6, T0, 1));
-    uint32_t *hit_byte = here(x);
-    emit(x, enc_cbz_x(6));
-    emit(x, enc_sub_imm(T2, T2, 1, 0));
-    uint32_t *back1 = here(x);
-    emit(x, enc_cbnz_x(T2));
-    patch_branch(x->wdelta, back1, loop1);
-
-    /* Boundary reached without NUL: try 2 MiB STLB continuation before falling back */
-    patch_branch(x->wdelta, no1, here(x));
-    uint32_t *cont_miss = emit_memop_stlb_point(x, 0, false);
-    emit_super_cap(x, 0);
-    emit(x, enc_sub_reg(T2, T0, 3));  /* total_scanned = cur - host_s */
+    emit(x, enc_sub_reg(T2, T0, 5));  /* total_scanned */
     emit(x, enc_sub_reg(T1, T1, T2)); /* extra = super_cap - total_scanned */
     uint32_t *cont_done0 = here(x);
     emit(x, enc_cbz_x(T1));
@@ -1176,6 +1062,112 @@ static uint32_t *emit_memop_strlen(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_str_x(T0, CTX, x0 + 56));
+    emit(x, enc_add_lsl(5, T2, 0, 0)); /* x5 = host_s */
+    emit(x, enc_mov(T0, 5));           /* T0 = cur */
+    emit_super_cap(x, 0);
+    emit_clamp_to_x2(x, T1);
+    emit(x, enc_b((intptr_t)have_chunk - (intptr_t)here(x)));
+
+    patch_branch(x->wdelta, hit_word, here(x));
+    emit(x, enc_rbit_x(T1, T1));
+    emit(x, enc_clz_x(T1, T1));
+    emit(x, enc_ubfx(T1, T1, 3, 61)); /* byte index 0..7 */
+    emit(x, enc_sub_imm(T0, T0, 8, 0));
+    emit(x, enc_sub_reg(T0, T0, 5));
+    emit(x, enc_add_lsl(T0, T0, T1, 0));
+    emit(x, enc_add_lsl(0, 0, T0, 0));
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+
+    patch_branch(x->wdelta, hit_byte, here(x));
+    emit(x, enc_sub_imm(T0, T0, 1, 0));
+    emit(x, enc_sub_reg(T0, T0, 5));
+    emit(x, enc_add_lsl(0, 0, T0, 0));
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+    return entry;
+}
+
+/*
+ * In-cache strlen: X0 = s, T0 = fallback PC. Probes 4 KiB TLB read half first and continues
+ * through 2 MiB STLB (up to MEMOP_SUPER_MAX bytes) on 4 KiB miss or boundary crossing; scans
+ * 8-byte SWAR + byte tail for NUL, returning length in X0 via d->memop_ret, or falls back with
+ * all guest registers and NZCV untouched.
+ */
+static uint32_t *emit_memop_strlen(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    uint32_t *tlb_miss = emit_memop_tlb_point(x, 0);
+
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_stp_x(5, T0, CTX, (int)x0 + 40)); /* x5 + fallback PC */
+    emit(x, enc_add_lsl(3, T2, 0, 0));            /* x3 = host_s */
+    emit(x, enc_mov(T0, 3));                      /* T0 = cur */
+    emit_page_rem(x, T1, 0);                      /* 4096 - (X0 & 4095) */
+
+    uint32_t *have_chunk = here(x);
+    emit_mov_const(x, 4, UINT64_C(0x0101010101010101));
+
+    uint32_t *scan_chunk = here(x);
+    emit(x, enc_str_x(T1, CTX, x0 + 56)); /* save current chunk_len */
+    emit(x, enc_ubfx(T2, T1, 3, 61));     /* count8 = chunk_len / 8 */
+    uint32_t *no8 = here(x);
+    emit(x, enc_cbz_x(T2));
+    uint32_t *loop8 = here(x);
+    emit(x, enc_ldr_post(3, 5, T0, 8));
+    emit(x, enc_sub_reg(T1, 5, 4));
+    emit(x, enc_bic_reg(T1, T1, 5));
+    emit(x, enc_and_80s(T1, T1));
+    uint32_t *hit_word = here(x);
+    emit(x, enc_cbnz_x(T1));
+    emit(x, enc_sub_imm(T2, T2, 1, 0));
+    uint32_t *back8 = here(x);
+    emit(x, enc_cbnz_x(T2));
+    patch_branch(x->wdelta, back8, loop8);
+
+    patch_branch(x->wdelta, no8, here(x));
+    emit(x, enc_ldr_x(T2, CTX, x0 + 56));
+    emit(x, enc_and_low(T2, T2, 3)); /* chunk_len & 7 */
+    uint32_t *no1 = here(x);
+    emit(x, enc_cbz_x(T2));
+    uint32_t *loop1 = here(x);
+    emit(x, enc_ldr_post(0, 5, T0, 1));
+    uint32_t *hit_byte = here(x);
+    emit(x, enc_cbz_x(5));
+    emit(x, enc_sub_imm(T2, T2, 1, 0));
+    uint32_t *back1 = here(x);
+    emit(x, enc_cbnz_x(T2));
+    patch_branch(x->wdelta, back1, loop1);
+
+    /* Boundary reached without NUL: try 2 MiB STLB continuation before falling back */
+    patch_branch(x->wdelta, no1, here(x));
+    uint32_t *cont_miss = emit_memop_stlb_point(x, 0, false);
+    emit_super_cap(x, 0);
+    emit(x, enc_sub_reg(T2, T0, 3));  /* total_scanned = cur - host_s */
+    emit(x, enc_sub_reg(T1, T1, T2)); /* extra = super_cap - total_scanned */
+    uint32_t *cont_done0 = here(x);
+    emit(x, enc_cbz_x(T1));
+    uint32_t *cont_done1 = here(x);
+    emit(x, enc_tbnz(T1, 63));
+    emit(x, enc_b((intptr_t)scan_chunk - (intptr_t)here(x)));
+
+    uint32_t *cross = here(x);
+    patch_branch(x->wdelta, cont_miss, cross);
+    patch_branch(x->wdelta, cont_done0, cross);
+    patch_branch(x->wdelta, cont_done1, cross);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, T0, CTX, (int)x0 + 40));
+    uint32_t *fail = here(x);
+    emit(x, enc_br(T0));
+
+    patch_branch(x->wdelta, tlb_miss, here(x));
+    uint32_t *entry_stlb_miss = emit_memop_stlb_point(x, 0, true);
+    patch_branch(x->wdelta, entry_stlb_miss, fail);
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_stp_x(5, T0, CTX, (int)x0 + 40));
     emit(x, enc_add_lsl(3, T2, 0, 0)); /* x3 = host_s */
     emit(x, enc_mov(T0, 3));           /* T0 = cur */
     emit_super_cap(x, 0);
@@ -1189,14 +1181,14 @@ static uint32_t *emit_memop_strlen(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_sub_reg(0, T0, 3));
     emit(x, enc_add_lsl(0, 0, T1, 0));
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(5, CTX, x0 + 40));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
 
     patch_branch(x->wdelta, hit_byte, here(x));
     emit(x, enc_sub_imm(T0, T0, 1, 0));
     emit(x, enc_sub_reg(0, T0, 3));
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(5, CTX, x0 + 40));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
     return entry;
 }

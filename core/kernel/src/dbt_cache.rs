@@ -1,5 +1,5 @@
 //! Persistent Tier 1 templates in the host store, outside the guest namespace.
-use appine_engine::{DbtCacheImage, DbtRegs, DbtSource, DbtSpace, Mmu};
+use appine_engine::{DbtCacheImage, DbtRegs, DbtSource, DbtSpace, Mmu, ValidatedDbtCacheImage};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
@@ -210,9 +210,20 @@ impl PendingQueue {
 
 pub(crate) struct LoadedImage {
     pub src: DiskSource,
-    image: DbtCacheImage,
+    /// Validated off-BKL in `read_for_load`; `Err(raw)` keeps the rejected bytes so
+    /// `install_loaded` still records `attempt.rejected` under `tracked`.
+    image: Result<ValidatedDbtCacheImage, DbtCacheImage>,
     touch: Option<File>,
     installed: bool,
+}
+
+impl LoadedImage {
+    fn as_image(&self) -> &DbtCacheImage {
+        match &self.image {
+            Ok(valid) => valid.as_image(),
+            Err(raw) => raw,
+        }
+    }
 }
 
 pub(crate) struct DbtDiskCache {
@@ -344,7 +355,7 @@ impl DbtDiskCache {
                     .ok()
                     .map(|(image, touch)| LoadedImage {
                         src,
-                        image,
+                        image: image.validate(src.dbt_source, regs),
                         touch,
                         installed: false,
                     })
@@ -361,7 +372,10 @@ impl DbtDiskCache {
     ) {
         let src = loaded.src;
         let key = Arc::as_ptr(space) as usize;
-        let result = space.prewarm_source(mmu, &src.dbt_source, &loaded.image);
+        let result = match &loaded.image {
+            Ok(valid) => space.prewarm_validated_source(mmu, valid),
+            Err(_) => Err(()),
+        };
         if let Some(attempt) = self
             .tracked
             .lock()
@@ -380,7 +394,7 @@ impl DbtDiskCache {
                     }
                 }
                 Err(()) => {
-                    attempt.rejected = Some(generation(&loaded.image));
+                    attempt.rejected = Some(generation(loaded.as_image()));
                     self.pending.lock().unwrap().clear_persisted((src, regs));
                 }
             }
@@ -1002,8 +1016,12 @@ mod tests {
         cache.flush_pending();
         let loaded = cache.read_for_load(&[src], DbtRegs::Default).pop().unwrap();
         assert!(
-            appine_engine::import_dbt_templates(&loaded.image, &src.dbt_source, DbtRegs::Default)
-                .unwrap()
+            appine_engine::import_dbt_templates(
+                loaded.as_image(),
+                &src.dbt_source,
+                DbtRegs::Default
+            )
+            .unwrap()
                 >= BLOCKS as usize
         );
     }
@@ -1410,7 +1428,7 @@ mod tests {
         let bad = unsafe { DbtCacheImage::from_trusted_storage(vec![0u8; 128]) };
         let mut loaded = LoadedImage {
             src,
-            image: bad,
+            image: bad.validate(src.dbt_source, regs),
             touch: None,
             installed: false,
         };
@@ -1915,5 +1933,60 @@ mod tests {
             .unwrap()
             .record_persisted((src, regs), 1_600);
         assert!(cache.enqueue_persist(&space, regs, [src].into_iter()));
+    }
+
+    #[test]
+    fn off_bkl_validation_marks_invalid_image_and_preserves_rejection_semantics() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (space, src) = translated_program(&dir, BLOCKS);
+        assert!(cache.enqueue_persist(&space, regs, [src].into_iter()));
+        cache.flush_pending();
+
+        // Valid image is validated off-BKL during read_for_load.
+        let valid = cache.read_for_load(&[src], regs).pop().unwrap();
+        assert!(valid.image.is_ok());
+
+        // Overwrite with a corrupted 128-byte file; read_for_load validates off-BKL -> Err(raw),
+        // and install_loaded records attempt.rejected and clears pending.persisted.
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        fs::write(&path, [0x5au8; 128]).unwrap();
+        let mut corrupt = cache.read_for_load(&[src], regs).pop().unwrap();
+        assert!(corrupt.image.is_err());
+
+        let file = dir.0.join("program-check");
+        fs::write(&file, executable(BLOCKS, 0)).unwrap();
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+        cache
+            .pending
+            .lock()
+            .unwrap()
+            .record_persisted((src, regs), BLOCKS as usize);
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut corrupt);
+        assert!(!corrupt.installed);
+        let key = Arc::as_ptr(&cs.space) as usize;
+        assert!(
+            cache.tracked.lock().unwrap()[&key].attempts[&src]
+                .rejected
+                .is_some()
+        );
+        assert!(
+            !cache
+                .pending
+                .lock()
+                .unwrap()
+                .persisted
+                .contains_key(&(src, regs))
+        );
     }
 }

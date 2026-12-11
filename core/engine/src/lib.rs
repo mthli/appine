@@ -258,7 +258,21 @@ unsafe extern "C" {
         regs: DbtRegs,
         out: *mut usize,
     ) -> c_int;
+    fn appine_dbt_validate_image(
+        buf: *const u8,
+        len: usize,
+        source: *const DbtSource,
+        regs: DbtRegs,
+    ) -> c_int;
     fn appine_dbt_prewarm_source(
+        dbt: *mut RawDbt,
+        mmu: *const RawMmu,
+        buf: *const u8,
+        len: usize,
+        source: *const DbtSource,
+        out: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_prewarm_validated(
         dbt: *mut RawDbt,
         mmu: *const RawMmu,
         buf: *const u8,
@@ -888,6 +902,37 @@ pub struct DbtSource {
 /// An engine-produced cache image. Import validates format, compatibility and integrity.
 pub struct DbtCacheImage(Vec<u8>);
 
+/// A [`DbtCacheImage`] whose format, build/runtime fingerprint, source header, XXH64 checksum,
+/// and records have been validated for `(source, regs)`. Because the image bytes are immutable,
+/// [`DbtSpace::prewarm_validated_source`] can install it without re-running byte validation.
+pub struct ValidatedDbtCacheImage {
+    image: DbtCacheImage,
+    source: DbtSource,
+    regs: DbtRegs,
+}
+
+impl ValidatedDbtCacheImage {
+    pub fn as_image(&self) -> &DbtCacheImage {
+        &self.image
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.image.as_bytes()
+    }
+
+    pub fn source(&self) -> &DbtSource {
+        &self.source
+    }
+
+    pub fn regs(&self) -> DbtRegs {
+        self.regs
+    }
+
+    pub fn into_inner(self) -> DbtCacheImage {
+        self.image
+    }
+}
+
 impl DbtCacheImage {
     /// Wraps bytes read from the host's private executable cache.
     ///
@@ -900,6 +945,26 @@ impl DbtCacheImage {
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// Validates format, fingerprint, source header, XXH64 checksum, and all records for
+    /// `(source, regs)`. Pure-byte validation; safe to call off the kernel BKL.
+    pub fn validate(
+        self,
+        source: DbtSource,
+        regs: DbtRegs,
+    ) -> Result<ValidatedDbtCacheImage, Self> {
+        let buf = self.as_bytes();
+        let rc = unsafe { appine_dbt_validate_image(buf.as_ptr(), buf.len(), &source, regs) };
+        if rc == 0 {
+            Ok(ValidatedDbtCacheImage {
+                image: self,
+                source,
+                regs,
+            })
+        } else {
+            Err(self)
+        }
     }
 
     /// Validates and merges two images for the same source and register set.
@@ -964,6 +1029,7 @@ pub fn import_dbt_templates(
 pub struct DbtSpace {
     raw: NonNull<RawDbt>,
     key: u64,
+    regs: DbtRegs,
 }
 
 // SAFETY: the C side protects the shared parts with its own lock (dbt.c's struct appine_dbt)
@@ -1050,6 +1116,33 @@ impl DbtSpace {
         (rc == 0).then_some(installed).ok_or(())
     }
 
+    /// Verifies the saved guest words and installs matching blocks in one batch for an image that
+    /// already passed [`DbtCacheImage::validate`], skipping redundant XXH64 checksumming and
+    /// per-record format validation.
+    #[allow(clippy::result_unit_err)]
+    pub fn prewarm_validated_source(
+        &self,
+        mmu: &Mmu,
+        image: &ValidatedDbtCacheImage,
+    ) -> Result<usize, ()> {
+        if self.regs != image.regs {
+            return Err(());
+        }
+        let mut installed = 0;
+        let buf = image.as_bytes();
+        let rc = unsafe {
+            appine_dbt_prewarm_validated(
+                self.raw.as_ptr(),
+                mmu.raw.as_ptr(),
+                buf.as_ptr(),
+                buf.len(),
+                &image.source,
+                &mut installed,
+            )
+        };
+        (rc == 0).then_some(installed).ok_or(())
+    }
+
     /// The most ranges [`DbtSpace::set_sources`] records.
     pub const SOURCES: usize = 64;
 
@@ -1059,7 +1152,7 @@ impl DbtSpace {
     /// the instance is also recorded under it when it goes back to the pool.
     pub fn new(key: u64, regs: DbtRegs) -> Option<Arc<Self>> {
         NonNull::new(unsafe { appine_dbt_new(key, regs) })
-            .map(|raw| Arc::new(DbtSpace { raw, key }))
+            .map(|raw| Arc::new(DbtSpace { raw, key, regs }))
     }
 
     /// Before translations taken from the pool first run in a new address space: blocks in

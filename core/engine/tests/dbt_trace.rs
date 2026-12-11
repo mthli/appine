@@ -1499,9 +1499,9 @@ fn hoist_speculative_faults_sp_alignment_watchpoints_and_invalidation() {
 #[test]
 fn prewarmed_disk_loop_compiles_trace_and_invalidates_cleanly() {
     install_fault_guard();
-    let head = CODE;
-    let body = CODE + 0x40;
-    let done = CODE + 0x80;
+    let head = CODE + 0x500;
+    let body = CODE + 0x540;
+    let done = CODE + 0x580;
     let head_code = [cbz_x(head, done, 0), b_imm(head + 4, body)];
     let body_v1 = [
         ldr_x(3, 19, 0),
@@ -1583,10 +1583,10 @@ fn prewarmed_disk_loop_compiles_trace_and_invalidates_cleanly() {
 #[test]
 fn backward_bl_and_far_b_skip_trace_profiling() {
     install_fault_guard();
-    // Place callee at lower PC (CODE + 0x00) and caller at higher PC (CODE + 0x40), plus a far
-    // tail-call B jumping backward > 8 KiB (CODE + 0x3000 -> CODE + 0x00).
-    let callee = CODE;
-    let caller = CODE + 0x40;
+    // Place callee at lower PC (CODE + 0x600) and caller at higher PC (CODE + 0x640), plus a far
+    // tail-call B jumping backward > 8 KiB (CODE + 0x3000 -> CODE + 0x600).
+    let callee = CODE + 0x600;
+    let caller = CODE + 0x640;
     let far_entry = CODE + 3 * PAGE_SIZE;
     let callee_code = [add_imm(1, 1, 1), RET];
     let caller_code = [bl_imm(caller, callee), SVC];
@@ -1892,6 +1892,240 @@ fn unstable_branch_and_inner_fast_loop_reject_trace() {
         assert_eq!(
             traces, 0,
             "outer loop must not compile a trace through an inner fast loop ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn trace_hoist_multiple_windows_per_register() {
+    // Large frame/struct in loop-invariant X19 accessed across THREE distant >2 KiB windows:
+    //   window 0: [x19, #0], [x19, #8]
+    //   window 1: [x19, #3072], [x19, #3080]   (> GROUP_SPAN from window 0)
+    //   window 2: add x20, x19, #8192; ldr x5, [x20, #0]; str x1, [x20, #8] (in page 2!)
+    // Multi-window clustering must hoist ALL three windows of X19 into separate dbt_groups slots.
+    let head = CODE + 0x700;
+    let body = CODE + 0x740;
+    let done = CODE + 0x7a0;
+    let head_code = [cbz_x(head, done, 0), b_imm(head + 4, body)];
+    let body_code = [
+        ldr_x(2, 19, 0), // window 0: offset 0
+        ldr_x(3, 19, 8), // window 0: offset 8
+        add_reg(1, 1, 2),
+        add_reg(1, 1, 3),
+        ldr_x(4, 19, 3072), // window 1: offset 3072
+        ldr_x(5, 19, 3080), // window 1: offset 3080
+        add_reg(1, 1, 4),
+        add_reg(1, 1, 5),
+        0x9140_0a74,     // add x20, x19, #0x2000 (8192 = 2 << 12)
+        ldr_x(6, 20, 0), // window 2: offset 8192
+        str_x(1, 20, 8), // window 2: offset 8200 (write!)
+        add_reg(1, 1, 6),
+        subs_imm(0, 0, 1),
+        b_cond(body + 52, head, COND_NE),
+        b_imm(body + 56, done),
+    ];
+    let done_code = [SVC];
+    let code_at: &[(u64, &[u32])] = &[(head, &head_code), (body, &body_code), (done, &done_code)];
+
+    for_each_regs(|regs, dbt| {
+        let grouped_before = dbt.stats().insns_grouped;
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[19] = DATA;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(
+            traces >= 1,
+            "expected multi-window hoisted trace ({regs:?})"
+        );
+        // All 6 memory accesses across the 3 windows of X19 should be hoisted in the trace
+        // (plus in-block grouped during warmup).
+        assert!(
+            dbt.stats().insns_grouped - grouped_before >= 6,
+            "expected all 3 windows of X19 to hoist ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn trace_hoist_tpidr_el0_and_msr_invalidation() {
+    // Part A: Hot loop reading TPIDR_EL0 via MRS (both non-stolen and stolen target registers)
+    // and accessing TLS offsets directly and via ADD-derived aliases; no MSR TPIDR_EL0 appears,
+    // so cpu->tpidr_el0 is hoisted into a dbt_groups slot in the pre-header.
+    let head = CODE + 0x800;
+    let body = CODE + 0x840;
+    let done = CODE + 0x8a0;
+    let mrs_tpidr = |rt: u32| 0xd53b_d040 | rt;
+    let msr_tpidr = |rt: u32| 0xd51b_d040 | rt;
+
+    for_each_regs(|regs, dbt| {
+        let stolen = match regs {
+            DbtRegs::Default => 16u32,
+            DbtRegs::Go => 21u32,
+        };
+        let head_code = [
+            cbz_x(head, done, 0),
+            cbz_x(head + 4, done, 2), // skip TLS accesses when x2 == 0
+            b_imm(head + 8, body),
+        ];
+        let body_code = [
+            mrs_tpidr(5),         // mrs x5, tpidr_el0
+            ldr_x(6, 5, 0),       // ldr x6, [x5, #0] (hoisted TPIDR)
+            add_imm(7, 5, 32),    // add x7, x5, #32
+            str_x(6, 7, 8),       // str x6, [x7, #8] (hoisted TPIDR @ +40, write!)
+            mrs_tpidr(stolen),    // mrs xStolen, tpidr_el0
+            ldr_x(8, stolen, 16), // ldr x8, [xStolen, #16] (hoisted TPIDR @ +16)
+            add_reg(1, 1, 6),
+            add_reg(1, 1, 8),
+            subs_imm(0, 0, 1),
+            b_cond(body + 36, head, COND_NE),
+            b_imm(body + 40, done),
+        ];
+        let done_code = [SVC];
+        let code_at: &[(u64, &[u32])] =
+            &[(head, &head_code), (body, &body_code), (done, &done_code)];
+
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[2] = 1;
+            s.tpidr_el0 = DATA;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected TPIDR_EL0 hoisted trace ({regs:?})");
+
+        // Re-enter with x2 == 0 (skips body) and unmapped tpidr_el0: speculative pre-header check
+        // must exit R_UNGROUP cleanly with NO fault and match Tier 0.
+        let unmapped = DATA + 16 * PAGE_SIZE;
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.x[0] = 5;
+            s.x[1] = 0;
+            s.x[2] = 0;
+            s.tpidr_el0 = unmapped;
+        });
+        assert!(
+            matches!(exit, Exit::Svc { imm: 0 }),
+            "speculative TPIDR_EL0 pre-header must not fault when branch skips body ({regs:?})"
+        );
+    });
+
+    // Part B: Loop that mutates TPIDR_EL0 via MSR TPIDR_EL0 every iteration (alternating between
+    // two data pages) must NOT hoist TPIDR_EL0 and must match Tier 0 bit-for-bit.
+    let head_b = CODE + 0x900;
+    let body_b = CODE + 0x940;
+    let done_b = CODE + 0x9a0;
+    let head_b_code = [cbz_x(head_b, done_b, 0), b_imm(head_b + 4, body_b)];
+    let body_b_code = [
+        mrs_tpidr(5),     // mrs x5, tpidr_el0
+        ldr_x(6, 5, 0),   // ldr x6, [x5, #0]
+        add_reg(1, 1, 6), // x1 += *tpidr_el0
+        0xca04_00a5,      // eor x5, x5, x4 (toggle between DATA and DATA + PAGE_SIZE)
+        msr_tpidr(5),     // msr tpidr_el0, x5 (invalidates TPIDR invariance!)
+        subs_imm(0, 0, 1),
+        b_cond(body_b + 24, head_b, COND_NE),
+        b_imm(body_b + 28, done_b),
+    ];
+    let done_b_code = [SVC];
+    let code_b: &[(u64, &[u32])] = &[
+        (head_b, &head_b_code),
+        (body_b, &body_b_code),
+        (done_b, &done_b_code),
+    ];
+    for_each_regs(|regs, dbt| {
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_b, head_b, |s| {
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[4] = PAGE_SIZE; // DATA ^ PAGE_SIZE toggles page 0 <-> page 1
+            s.tpidr_el0 = DATA;
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(
+            traces >= 1,
+            "multi-block loop with MSR TPIDR_EL0 should still compile safely ({regs:?})"
+        );
+    });
+}
+
+#[test]
+fn trace_hoist_loop_invariant_mreg() {
+    // Hot loop exercising loop-invariant M_REG hoisting:
+    //   1. [x19, x20, lsl #3] plus balanced `add x20, x20, #1; str [x19, x20, lsl #3]; sub x20, x20, #1`
+    //      coalescing into one hoisted M_REG group
+    //   2. [x19, w8, sxtw #2] (32-bit sign-extended index)
+    //   3. [sp, x20, lsl #3] (SP-based M_REG with SP alignment check)
+    //   4. [xS1, xS2, lsl #3] (both base and index stolen in Default / Go)
+    let head = CODE + 0xa00;
+    let body = CODE + 0xa40;
+    let done = CODE + 0xac0;
+    let ldr_x_lsl3 = |rt: u32, rn: u32, rm: u32| 0xf860_7800 | (rm << 16) | (rn << 5) | rt;
+    let str_x_lsl3 = |rt: u32, rn: u32, rm: u32| 0xf820_7800 | (rm << 16) | (rn << 5) | rt;
+    let ldr_w_sxtw2 = |rt: u32, rn: u32, rm: u32| 0xb860_d800 | (rm << 16) | (rn << 5) | rt;
+
+    for_each_regs(|regs, dbt| {
+        let (s1, s2) = match regs {
+            DbtRegs::Default => (16u32, 17u32),
+            DbtRegs::Go => (21u32, 22u32),
+        };
+        let head_code = [cbz_x(head, done, 0), b_imm(head + 4, body)];
+        let body_code = [
+            ldr_x_lsl3(2, 19, 20), // [x19, x20, lsl #3]
+            add_imm(20, 20, 1),    // x20 += 1
+            str_x_lsl3(2, 19, 20), // [x19, (x20+1), lsl #3] (coalesced @ +8, write!)
+            0xd100_0694,           // sub x20, x20, #1 (returns x20 to entry + 0)
+            ldr_w_sxtw2(3, 19, 8), // [x19, w8, sxtw #2] (negative signed index!)
+            ldr_x_lsl3(4, 31, 20), // [sp, x20, lsl #3]
+            ldr_x_lsl3(5, s1, s2), // [xS1, xS2, lsl #3] (both stolen!)
+            add_reg(1, 1, 2),
+            add_reg(1, 1, 3),
+            add_reg(1, 1, 4),
+            add_reg(1, 1, 5),
+            subs_imm(0, 0, 1),
+            b_cond(body + 48, head, COND_NE),
+            b_imm(body + 52, done),
+        ];
+        let done_code = [SVC];
+        let code_at: &[(u64, &[u32])] =
+            &[(head, &head_code), (body, &body_code), (done, &done_code)];
+
+        let grouped_before = dbt.stats().insns_grouped;
+        let (exit, traces) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp -= 64;
+            s.x[0] = HOT_ITERS;
+            s.x[1] = 0;
+            s.x[8] = 0xffff_ffff_ffff_fffe; // -2 in sxtw -> offset -8 from x19
+            s.x[19] = DATA + 64;
+            s.x[20] = 2; // offset +16
+            s.x[s1 as usize] = DATA + 128;
+            s.x[s2 as usize] = 3; // offset +24
+        });
+        assert!(matches!(exit, Exit::Svc { imm: 0 }));
+        assert!(traces >= 1, "expected M_REG hoisted trace ({regs:?})");
+        assert!(
+            dbt.stats().insns_grouped - grouped_before >= 5,
+            "all 5 loop-invariant M_REG accesses must hoist ({regs:?})"
+        );
+
+        // Verify misaligned SP still raises exact StackAlignment fault when SP M_REG executes.
+        let (exit, _) = compare_t0_t1(regs, dbt, code_at, head, |s| {
+            s.sp = (s.sp - 64) + 4;
+            s.x[0] = 5;
+            s.x[1] = 0;
+            s.x[8] = 0xffff_ffff_ffff_fffe;
+            s.x[19] = DATA + 64;
+            s.x[20] = 2;
+            s.x[s1 as usize] = DATA + 128;
+            s.x[s2 as usize] = 3;
+        });
+        assert!(
+            matches!(
+                exit,
+                Exit::Fault {
+                    kind: FaultKind::StackAlignment,
+                    ..
+                }
+            ),
+            "misaligned SP with hoisted SP M_REG must fault precisely ({regs:?})"
         );
     });
 }

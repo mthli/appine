@@ -409,7 +409,7 @@ void dbt_flush_locked(struct appine_dbt *d)
     d->cross_page_blocks = 0;
     d->stale = false;
     d->nsources = d->ntrusted = d->nparkable = 0;
-    d->flush_wanted = false;
+    dbt_clear_flush_wanted(d);
     d->used_words = d->routine_words;
     dbt_trace_flush_locked(d);
     __atomic_store_n(&d->retire_gen, d->retire_gen + 1, __ATOMIC_RELEASE);
@@ -627,7 +627,7 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
     return;
 full:
     dbt_retire_flush(d, &r);
-    __atomic_store_n(&d->flush_wanted, true, __ATOMIC_SEQ_CST);
+    dbt_request_flush(d);
 }
 
 /*
@@ -682,7 +682,7 @@ ungroup:
     if (ok && !dbt_trace_ungroup(d, pc, &r))
         ok = false;
     if (!ok)
-        __atomic_store_n(&d->flush_wanted, true, __ATOMIC_SEQ_CST);
+        dbt_request_flush(d);
     dbt_retire_flush(d, &r);
 }
 
@@ -784,7 +784,7 @@ void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c)
     }
     if (bad * 2 > live) {
         d->ntrusted = d->nparkable = 0;
-        d->flush_wanted = true;
+        dbt_request_flush(d);
         return;
     }
     /* Blocks whose page is not mapped yet (shared libraries wait for the dynamic linker to load
@@ -800,7 +800,7 @@ void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c)
             bool park =
                 !b->trace && !host && !block_cross_page(b->pc, b->nguest) && block_parkable(d, b);
             if (!dbt_retire_add(d, &r, b, park)) {
-                d->flush_wanted = true;
+                dbt_request_flush(d);
                 break;
             }
             if (park)
@@ -1212,6 +1212,17 @@ const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uin
                                          const struct regs *r)
 {
     return template_find(pc, guest, nguest, 0, r, true);
+}
+
+const struct template *dbt_disk_template_by_hash(uint64_t pc, uint32_t nguest,
+                                                 uint64_t words_hash, const struct regs *r)
+{
+    for (const struct template *t = *template_bucket(pc); t; t = t->next) {
+        if (t->pc == pc && t->nguest == nguest && t->key == 0 && t->r == r && t->shared &&
+            !t->fast_loops && dbt_words_hash(t->words, t->nguest) == words_hash)
+            return t;
+    }
+    return NULL;
 }
 
 void *dbt_disk_reserve_templates(size_t bytes)

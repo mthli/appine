@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/dbt-cache.md` for the paired decision history (not yet created; decisions from before the split are D16–D21 in `.agents/decisions/kernel/mmu.md`).
 >
 > Verified: 2026-12-04 (full mapping after split from kernel/mmu: 15 adversarial claims checked — 13 confirmed, 2 partial patched, 0 refuted, 0 confirmed bugs)
+>
+> Maintained: 2026-12-11 (targeted verification only since the full mapping; latest change: off-BKL DbtCacheImage::validate in read_for_load and prewarm_validated_source dispatch in install_loaded)
 
 ## Responsibilities
 
@@ -19,7 +21,7 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 
 - `DbtDiskCache` — per-store `Arc`-shared coordinator (`Kernel::dbt_cache`, `Mm::disk_cache`, `DiskLoads::cache`, `Unmapped::disk_cache`) holding `dir: PathBuf`, `read_only: AtomicBool` (latched on `EROFS`/`EACCES`), `tracked: Mutex<HashMap<usize, SpaceState>>` (keyed by `Arc::as_ptr(space) as usize`), `pending: Mutex<PendingQueue>`, and `writer: Mutex<()>`.
 - `DiskSource` — source identity wrapping `pub dbt_source: DbtSource` (`start`, `len`, `id: [dev, ino, offset, ctime_ns ^ mtime_ns.rotate_left(32), size]`) plus `ctime_ns` and `mtime_ns`. Exposes `group_source` (restoring plain `ctime_ns` in `id[3]` for `CodeGroup::covers`), `same_file`, `strictly_covers`, and internal `name(regs)` (128-bit FNV-1a over `[dev, ino, offset, start, len, ctime_ns, mtime_ns, size, regs as u64]` formatted as `<32 lowercase hex>.dbt`).
-- `LoadedImage` — off-BKL read result `{ pub src: DiskSource, image: DbtCacheImage, touch: Option<File>, installed: bool }` flowing from `read_for_load` through BKL `install_loaded` to off-BKL `finish_load`.
+- `LoadedImage` — off-BKL read result `{ pub src: DiskSource, image: Result<ValidatedDbtCacheImage, DbtCacheImage>, touch: Option<File>, installed: bool }` flowing from `read_for_load` through BKL `install_loaded` to off-BKL `finish_load` (`Err(raw)` retains rejected image bytes so `install_loaded` still hashes `attempt.rejected`).
 
 ### Internal tracking and queue state
 
@@ -61,11 +63,11 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
      - Opens `<fnv1a-128>.dbt` with `appine_hal::open_at(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0)` (HAL adds `O_CLOEXEC`).
      - Rejects non-regular files, untrusted owner/mode, sizes outside `128..=MAX_IMAGE_BYTES (32 MiB)`, or short/changed reads (`take(len + 1)` must yield `meta.len()` bytes).
      - Retains `touch = Some(file)` iff `touch_before` is `Some(cutoff)` and `meta.modified() <= cutoff`.
-     - Wraps bytes via `unsafe { DbtCacheImage::from_trusted_storage(bytes) }`. Per-file errors are skipped silently.
+     - Wraps bytes via `unsafe { DbtCacheImage::from_trusted_storage(bytes) }` and validates off-BKL via `image.validate(src.dbt_source, regs)` into `Result<ValidatedDbtCacheImage, DbtCacheImage>`. Per-file I/O errors are skipped silently.
   2. If any images loaded, `load_disk` takes the BKL and for each `loaded` checks `mm.accepts_disk_load(&pending.space, loaded.src)` (matching `CodeSpace` pointer and live `DiskSource` VMA) before calling `install_loaded`.
-  3. `install_loaded(space, mmu, regs, loaded)` calls `space.prewarm_source(mmu, &src.dbt_source, &loaded.image)`, then under `tracked` (and nested `pending`) updates `attempts[src]`:
+  3. `install_loaded(space, mmu, regs, loaded)` dispatches `Ok(valid)` to `space.prewarm_validated_source(mmu, valid)` and `Err(_)` directly to `Err(())`, then under `tracked` (and nested `pending`) updates `attempts[src]`:
      - `Ok(n)`: sets `attempt.installed = n`; when `n > 0`, calls `pending.record_persisted((src, regs), n)`.
-     - `Err(())`: sets `attempt.rejected = Some(generation(&loaded.image))` and removes `(src, regs)` from `pending.persisted`.
+     - `Err(())`: sets `attempt.rejected = Some(generation(loaded.as_image()))` and removes `(src, regs)` from `pending.persisted`.
      - Sets `loaded.installed = matches!(result, Ok(n) if n > 0)`. `Ok(0)` neither updates `persisted`, sets `installed`, nor marks rejection.
   4. Off-BKL, `finish_load(images)` (`debug_assert!(!bkl_held())`) returns early if `read_only`; otherwise for each `loaded` with `installed && touch.is_some()` calls `appine_hal::set_times_fd(fd, None, Some(TIME_NOW))` (`[UTIME_OMIT, UTIME_NOW]`), latching `read_only = true` and breaking on `EROFS | EACCES`. Dropping `images` releases buffers and fds off-BKL.
 
@@ -108,8 +110,8 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 
 ### Outbound
 
-- `engine/dbt`: `DbtSpace` (`block_count`, `source_block_counts`, `has_source_blocks`, `export_source`, `prewarm_source`), `DbtCacheImage` (`from_trusted_storage`, `as_bytes`, `merge`), `DbtSource`, `DbtRegs` (plus `source_block_count`, `import_dbt_templates`, `trim_dbt_pool` in tests).
-- `kernel/mmu`: `&Mmu` forwarded by `install_loaded` to `DbtSpace::prewarm_source` (and `Mm`/`CodeGroups` in tests).
+- `engine/dbt`: `DbtSpace` (`block_count`, `source_block_counts`, `has_source_blocks`, `export_source`, `prewarm_source`, `prewarm_validated_source`), `DbtCacheImage` (`from_trusted_storage`, `as_bytes`, `validate`, `merge`), `ValidatedDbtCacheImage`, `DbtSource`, `DbtRegs` (plus `source_block_count`, `import_dbt_templates`, `trim_dbt_pool` in tests).
+- `kernel/mmu`: `&Mmu` forwarded by `install_loaded` to `DbtSpace::prewarm_validated_source` (and `Mm`/`CodeGroups` in tests).
 - `kernel/process`: `crate::kernel::bkl_held()` debug assertions in `read_for_load` and `finish_load`.
 - `hal`: `appine_hal::open_at`, `unlink_at`, `set_times_fd`, `TIME_NOW`.
 - Host OS (`libc`): `flock`, `renameat`, `fdopendir`/`rewinddir`/`readdir`/`closedir`, `fstatat`, `geteuid`, `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_CREAT | O_EXCL`.

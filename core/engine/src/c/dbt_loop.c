@@ -2475,9 +2475,7 @@ static void emit_fast_loop(struct xlate *x, const struct fast_loop *fl)
     size_t last_addend = grp_off + 8 * (fl->nptrs + fl->nlits);
 
     /* 1. Never bypass active hardware watchpoints; if SP is accessed, require 16-byte alignment */
-    size_t nwatch = offsetof(struct appine_cpu, nwatch);
-    emit_add_const(x, T0, CTX, (int64_t)(nwatch & ~(size_t)0xfff));
-    emit(x, enc_ldr_w(T0, T0, nwatch & 0xfff));
+    emit(x, enc_ldr_w(T0, CTX, offsetof(struct appine_cpu, nwatch)));
     emit_bail(x, &bails, enc_cbnz_x(T0));
     if (fl->uses_sp) {
         emit(x, enc_and_low(T0, SP_HOST, 4));

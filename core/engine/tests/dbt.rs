@@ -9161,5 +9161,1087 @@ fn conditional_translation_contention() {
     }
 }
 
+#[test]
+fn zero_offset_base_elision_and_cold_refill_stub() {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let mut g = Guest::with_data();
+        let rw = DATA;
+        let ro = DATA + 5 * PAGE_SIZE;
+        let unmapped = DATA + 6 * PAGE_SIZE;
+
+        // 1. Single imm == 0 loads/stores (including base == x0 and base == sp), M_POST, pair
+        //    M_POST, structure M_POST, and grouped g->lo == 0 on cold TLB, warm TLB, and cross-page.
+        let pc_single = CODE + 0x200;
+        g.code(
+            pc_single,
+            &[
+                0xf940_0001, // ldr x1, [x0]         (imm == 0, base_reg = x0)
+                0xf900_0041, // str x1, [x2]         (imm == 0, base_reg = x2)
+                0x3940_0043, // ldrb w3, [x2]        (1-byte imm == 0, base_reg = x2)
+                0xf940_03e4, // ldr x4, [sp]         (imm == 0, base_reg = SP_HOST, in_granule)
+                0xf840_8405, // ldr x5, [x0], #8     (M_POST, base_reg = x0)
+                0xa8c1_1c06, // ldp x6, x7, [x0], #16 (pair M_POST, base_reg = x0)
+                0x4cdf_7000, // ld1 {v0.16b}, [x0], #16 (structure M_POST)
+                0xf940_0000, // ldr x0, [x0]         (Rt == Rn == x0!)
+                SVC,
+            ],
+        );
+        for cold in [true, false] {
+            if cold {
+                g.cpu.tlb_flush();
+            }
+            let s = g.cpu.state_mut();
+            s.x[0] = rw;
+            s.x[2] = rw + 0x800;
+            s.sp = rw + 0x400;
+            s.nzcv = 0xb000_0000;
+            let ret = g.run_at(&mut dbt, pc_single);
+            let s = g.cpu.state();
+            assert_eq!(s.x[1], g.data(0, 0), "{regs:?} cold={cold}");
+            assert_eq!(g.data(0, 0x800), g.data(0, 0), "{regs:?} cold={cold}");
+            assert_eq!(s.x[3], g.data(0, 0) & 0xff, "{regs:?} cold={cold}");
+            assert_eq!(s.x[4], g.data(0, 0x400), "{regs:?} cold={cold}");
+            assert_eq!(s.x[5], g.data(0, 0), "{regs:?} cold={cold}");
+            assert_eq!(s.x[6], g.data(0, 8), "{regs:?} cold={cold}");
+            assert_eq!(s.x[7], g.data(0, 16), "{regs:?} cold={cold}");
+            assert_eq!(
+                s.v[0],
+                [g.data(0, 24), g.data(0, 32)],
+                "{regs:?} cold={cold}"
+            );
+            assert_eq!(ret, g.data(0, 40), "{regs:?} cold={cold}");
+            assert_eq!(s.nzcv, 0xb000_0000, "NZCV preserved ({regs:?} cold={cold})");
+        }
+
+        // 2. Cross-page imm == 0 access via cold refill stub (data page 0 -> page 1).
+        let pc_cross = CODE + 0x260;
+        g.code(
+            pc_cross,
+            &[
+                0xf940_0001, // ldr x1, [x0]
+                0xf900_0041, // str x1, [x2]
+                SVC,
+            ],
+        );
+        g.cpu.tlb_flush();
+        {
+            let s = g.cpu.state_mut();
+            s.x[0] = rw + PAGE_SIZE - 4;
+            s.x[2] = rw + 2 * PAGE_SIZE - 4;
+            s.nzcv = 0x5000_0000;
+        }
+        g.run_at(&mut dbt, pc_cross);
+        let lo = u32::from_le_bytes(
+            g.pages[DATA_HOST_PAGES[0]].0[4092..4096]
+                .try_into()
+                .unwrap(),
+        );
+        let hi = u32::from_le_bytes(g.pages[DATA_HOST_PAGES[1]].0[0..4].try_into().unwrap());
+        let expected_cross = (u64::from(hi) << 32) | u64::from(lo);
+        assert_eq!(g.cpu.state().x[1], expected_cross, "{regs:?}");
+        assert_eq!(g.cpu.state().nzcv, 0x5000_0000, "{regs:?}");
+
+        // 3. Exact fault via cold 6-word refill stub (imm == 0 on unmapped/RO page).
+        g.cpu.tlb_flush();
+        {
+            let s = g.cpu.state_mut();
+            s.x[0] = unmapped;
+            s.x[2] = rw;
+            s.nzcv = 0xa000_0000;
+            s.pc = pc_cross;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: unmapped,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?}"
+        );
+        assert_eq!(g.cpu.state().pc, pc_cross, "{regs:?}");
+        assert_eq!(g.cpu.state().nzcv, 0xa000_0000, "{regs:?}");
+
+        // 4. Grouped g->lo == 0 && !base_in_t0 (cold refill + warm hit + R_UNGROUP on RO write).
+        let pc_grp = CODE + 0x2a0;
+        g.code(
+            pc_grp,
+            &[
+                0xf940_0001, // ldr x1, [x0]
+                0xf940_0402, // ldr x2, [x0, #8]
+                0xf900_0801, // str x1, [x0, #16]
+                SVC,
+            ],
+        );
+        g.cpu.tlb_flush();
+        let grp_before = dbt.stats().insns_grouped;
+        {
+            let s = g.cpu.state_mut();
+            s.x[0] = rw + 0x100;
+            s.nzcv = 0x3000_0000;
+        }
+        g.run_at(&mut dbt, pc_grp);
+        assert!(dbt.stats().insns_grouped > grp_before, "{regs:?}");
+        assert_eq!(g.data(0, 0x110), g.data(0, 0x100), "{regs:?}");
+        assert_eq!(g.cpu.state().nzcv, 0x3000_0000, "{regs:?}");
+
+        // Fault on RO page inside g->lo == 0 group: first two loads succeed, third store faults.
+        g.cpu.tlb_flush();
+        {
+            let s = g.cpu.state_mut();
+            s.x[0] = ro;
+            s.pc = pc_grp;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: ro + 16,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?}"
+        );
+        assert_eq!(g.cpu.state().pc, pc_grp + 8, "{regs:?}");
+    }
+}
+
+#[test]
+fn stolen_reg_write_through_cache_and_aliasing() {
+    fn run_tier0(
+        g: &Guest,
+        pc: u64,
+        init: impl FnOnce(&mut Cpu),
+    ) -> (Exit, [u64; 31], u64, u64, u64) {
+        let mut cpu = unsafe { Cpu::new(&g.mmu) };
+        init(&mut cpu);
+        cpu.state_mut().pc = pc;
+        let exit = cpu.run();
+        let s = cpu.state();
+        (exit, s.x, s.sp, s.nzcv, s.pc)
+    }
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let (s0, s1, s2): (u32, u32, u32) = match regs {
+            DbtRegs::Default => (16, 17, 26),
+            DbtRegs::Go => (21, 22, 23),
+        };
+        let mut g = Guest::with_data();
+        let rw = DATA;
+        let unmapped = DATA + 6 * PAGE_SIZE;
+
+        // 1. Stolen-register ALU chains (1, 2, and 3 stolen regs, 32-bit zero-ext, MOVK, BFM,
+        //    swapped order, ADR into stolen reg, CBZ/CBNZ on cached stolen reg, and cold refill
+        //    with base_reg != T0 clobbering T0 between reads of a cached stolen reg).
+        let pc1 = CODE + 0x300;
+        let code1 = [
+            0x9100_4000 | s0,                          // add xS0, x0, #16
+            0xd100_2000 | (s0 << 5) | s1,              // sub xS1, xS0, #8
+            0x8b00_0001 | (s1 << 16) | (s0 << 5),      // add x1, xS0, xS1
+            0xcb00_0002 | (s0 << 16) | (s1 << 5),      // sub x2, xS1, xS0 (swapped!)
+            0x1100_0c00 | (s0 << 5) | s0,              // add wS0, wS0, #3 (32-bit zero-ext!)
+            0xf2a0_0240 | s0,                          // movk xS0, #0x12, lsl #16 (reads_rd)
+            0x8b00_0000 | (s1 << 16) | (s0 << 5) | s2, // add xS2, xS0, xS1 (3 stolen -> T2)
+            0xf940_0063,                               // ldr x3, [x3] (cold refill clobbers T0!)
+            0x8b00_0004 | (s2 << 16) | (s0 << 5),      // add x4, xS0, xS2 (must reload cleanly)
+            0x1000_0040 | s1,                          // adr xS1, .+8
+            0x8b00_0005 | (s1 << 16) | (s1 << 5),      // add x5, xS1, xS1
+            0xb400_0040 | s0,                          // cbz xS0, .+8 (not taken)
+            0x9100_04a5,                               // add x5, x5, #1
+            SVC,
+        ];
+        g.code(pc1, &code1);
+        let init1 = |cpu: &mut Cpu| {
+            let s = cpu.state_mut();
+            s.x[0] = 0xffff_ffff_0000_0100;
+            s.x[3] = rw + 0x100;
+            s.nzcv = 0x9000_0000;
+        };
+        let exp1 = run_tier0(&g, pc1, init1);
+        g.cpu.tlb_flush();
+        init1(&mut g.cpu);
+        g.cpu.state_mut().pc = pc1;
+        let got1 = dbt.run(&mut g.cpu);
+        assert_eq!(got1, exp1.0, "{regs:?}");
+        assert_eq!(g.cpu.state().x, exp1.1, "{regs:?}");
+        assert_eq!(g.cpu.state().nzcv, exp1.3, "{regs:?}");
+
+        // 2. Memory aliasing on stolen registers: STR s0,[s0], LDR s0,[s0], M_POST writeback,
+        //    LDP/STP aliasing with stolen base, and write-through fault precision.
+        let pc2 = CODE + 0x380;
+        let code2 = [
+            0xf900_0000 | (s0 << 5) | s0,              // str xS0, [xS0]
+            0xf940_0006 | (s0 << 5),                   // ldr x6, [xS0]
+            0xf840_8407 | (s0 << 5),                   // ldr x7, [xS0], #8
+            0xa900_0000 | (s1 << 10) | (s0 << 5) | s0, // stp xS0, xS1, [xS0]
+            0xa940_0000 | (s0 << 10) | (s0 << 5) | 8,  // ldp x8, xS0, [xS0] (rt2 overwrites base!)
+            0x8b00_0009 | (s0 << 16) | (8 << 5),       // add x9, x8, xS0
+            0xf940_0000 | (s1 << 5) | s1,              // ldr xS1, [xS1] (overwrites stolen base)
+            0x8b00_000a | (s1 << 16) | (s1 << 5),      // add x10, xS1, xS1
+            SVC,
+        ];
+        g.code(pc2, &code2);
+        let init2 = |cpu: &mut Cpu| {
+            let s = cpu.state_mut();
+            s.x[s0 as usize] = rw + 0x200;
+            s.x[s1 as usize] = rw + 0x240;
+            s.nzcv = 0x6000_0000;
+        };
+        // Save backing page before Tier 0 mutates it, then restore for Tier 1.
+        let saved_page = g.pages[DATA_HOST_PAGES[0]].0;
+        let exp2 = run_tier0(&g, pc2, init2);
+        let expected_page = g.pages[DATA_HOST_PAGES[0]].0;
+        g.pages[DATA_HOST_PAGES[0]].0 = saved_page;
+        g.cpu.tlb_flush();
+        g.cpu.state_mut().x.fill(0);
+        init2(&mut g.cpu);
+        g.cpu.state_mut().pc = pc2;
+        let got2 = dbt.run(&mut g.cpu);
+        assert_eq!(got2, exp2.0, "{regs:?}");
+        assert_eq!(g.cpu.state().x, exp2.1, "{regs:?}");
+        assert_eq!(g.cpu.state().nzcv, exp2.3, "{regs:?}");
+        assert_eq!(g.pages[DATA_HOST_PAGES[0]].0, expected_page, "{regs:?}");
+
+        // 3. Write-through guarantee on fault: mutate stolen s0, then immediately fault on [x1].
+        let pc3 = CODE + 0x3e0;
+        g.code(
+            pc3,
+            &[
+                0x9101_0c00 | (s0 << 5) | s0, // add xS0, xS0, #67
+                0xf940_0020,                  // ldr x0, [x1] -> faults!
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.x[s0 as usize] = 1000;
+            s.x[1] = unmapped;
+            s.pc = pc3;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: unmapped,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?}"
+        );
+        assert_eq!(
+            g.cpu.state().x[s0 as usize],
+            1067,
+            "write-through before fault ({regs:?})"
+        );
+        assert_eq!(g.cpu.state().pc, pc3 + 4, "{regs:?}");
+    }
+}
+
+#[test]
+fn const_br_blr_direct_chaining_and_konst_affine() {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let stolen: u32 = match regs {
+            DbtRegs::Default => 16,
+            DbtRegs::Go => 21,
+        };
+        let mut g = Guest::with_data();
+
+        // Target functions at CODE + 0x500 (returns 0x55) and CODE + 0x540 (adds 7 and RETs).
+        let t_br = CODE + 0x500;
+        let t_blr = CODE + 0x540;
+        g.code(t_br, &[movz_x0(0x55), SVC]);
+        g.code(t_blr, &[0x9100_1c00, RET]); // add x0, x0, #7; ret
+
+        // 1. ADR -> SUB imm -> MOV to stolen reg -> BR stolen (constant-target direct chain, 0 lookups).
+        //    PC = CODE + 0x480; ADR x1, +0x90 -> CODE + 0x510; SUB x1, x1, #16 -> CODE + 0x500;
+        //    MOV xS, x1; BR xS.
+        let pc_br = CODE + 0x480;
+        let adr_off = ((t_br + 16) - pc_br) as u32;
+        let adr_x1 = 0x1000_0001 | ((adr_off & 3) << 29) | (((adr_off >> 2) & 0x7ffff) << 5);
+        g.code(
+            pc_br,
+            &[
+                adr_x1,                      // adr x1, t_br + 16
+                0xd100_4021,                 // sub x1, x1, #16 (konst tracks SUB imm!)
+                0xaa01_03e0 | stolen,        // mov xS, x1      (konst tracks MOV Xd, Xm!)
+                0xd61f_0000 | (stolen << 5), // br xS           (direct R_CHAIN_FWD!)
+            ],
+        );
+        let lookups_before = dbt.stats().exits_lookup;
+        assert_eq!(g.run_at(&mut dbt, pc_br), 0x55, "{regs:?}");
+        assert_eq!(
+            dbt.stats().exits_lookup,
+            lookups_before,
+            "constant BR must chain directly without R_LOOKUP ({regs:?})"
+        );
+
+        // 2. ADR x30, t_blr; BLR x30 (tests BLR X30 with konst + emit_call + predicted RET X30).
+        let pc_blr = CODE + 0x4a0;
+        let blr_off = (t_blr - pc_blr) as u32;
+        let adr_x30 = 0x1000_001e | ((blr_off & 3) << 29) | (((blr_off >> 2) & 0x7ffff) << 5);
+        g.code(
+            pc_blr,
+            &[
+                adr_x30,     // adr x30, t_blr
+                0xd63f_03c0, // blr x30 (constant direct call, overwrites x30 with pc_blr + 8)
+                SVC,
+            ],
+        );
+        let lookups_before = dbt.stats().exits_lookup;
+        g.cpu.state_mut().x[0] = 35;
+        assert_eq!(g.run_at(&mut dbt, pc_blr), 42, "{regs:?}");
+        assert_eq!(g.cpu.state().x[30], pc_blr + 8, "{regs:?}");
+        assert_eq!(
+            dbt.stats().exits_lookup,
+            lookups_before,
+            "constant BLR must chain directly without R_LOOKUP ({regs:?})"
+        );
+
+        // 3. Misaligned constant BR must fall back cleanly to fault (not emit invalid link).
+        let pc_mis = CODE + 0x4c0;
+        let mis_off = ((t_br + 2) - pc_mis) as u32;
+        let adr_mis = 0x1000_0001 | ((mis_off & 3) << 29) | (((mis_off >> 2) & 0x7ffff) << 5);
+        g.code(pc_mis, &[adr_mis, 0xd61f_0020]); // adr x1, t_br + 2; br x1
+        g.cpu.state_mut().pc = pc_mis;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: t_br + 2,
+                access: Access::Exec,
+                kind: FaultKind::Alignment,
+            },
+            "{regs:?}"
+        );
+
+        // 4. Pre-leader ADDS/SUBS (rd < 31) preserves affine alias into following group.
+        let pc_aff = CODE + 0x580;
+        g.code(
+            pc_aff,
+            &[
+                0xb100_4022, // adds x2, x1, #16 (pre-leader affine alias + sets NZCV)
+                0xf100_2023, // subs x3, x1, #8  (pre-leader affine alias + sets NZCV)
+                0xf940_0024, // ldr x4, [x1]     (leader)
+                0xf940_0045, // ldr x5, [x2]     (grouped via x2 = x1 + 16)
+                0xf940_0066, // ldr x6, [x3]     (grouped via x3 = x1 - 8)
+                SVC,
+            ],
+        );
+        let grp_before = dbt.stats().insns_grouped;
+        g.cpu.state_mut().x[1] = DATA + 0x100;
+        g.run_at(&mut dbt, pc_aff);
+        assert_eq!(
+            dbt.stats().insns_grouped - grp_before,
+            2,
+            "pre-leader ADDS/SUBS aliases must group ({regs:?})"
+        );
+        let s = g.cpu.state();
+        assert_eq!(s.x[4], g.data(0, 0x100), "{regs:?}");
+        assert_eq!(s.x[5], g.data(0, 0x110), "{regs:?}");
+        assert_eq!(s.x[6], g.data(0, 0x0f8), "{regs:?}");
+        assert_eq!(
+            s.nzcv, 0x2000_0000,
+            "SUBS non-zero no-borrow sets C=1 ({regs:?})"
+        );
+    }
+}
+
+#[test]
+fn lse_exclusives_non_excl_tbi_halfword_align_dczva_and_swar_memops() {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let (s0, s1): (u32, u32) = match regs {
+            DbtRegs::Default => (16, 17),
+            DbtRegs::Go => (21, 22),
+        };
+        let mut g = Guest::with_data();
+        let rw = DATA;
+
+        // 1. Exclusives (1/2/4/8 B STXR + 8 B STXP with stolen & non-stolen regs and cross-tag TBI):
+        //    success, contended failure, and monitor mismatch, all preserving NZCV.
+        for size in 0u32..4 {
+            let pc = CODE + 0x600 + u64::from(size) * 0x40;
+            let ldxr = (size << 30) | 0x085f_fc01 | (2 << 5); // ldaxr{b,h,w,x} x1, [x2]
+            let stxr_stolen = (size << 30) | 0x0800_fc00 | (s0 << 16) | (3 << 5) | s1; // stlxr wS0, xS1, [x3]
+            g.code(pc, &[ldxr, stxr_stolen, SVC]);
+
+            let val_off = 0x40 + (size as usize) * 8;
+            let mask = if size == 3 {
+                !0u64
+            } else {
+                (1u64 << (8 << size)) - 1
+            };
+            let new_val = 0xdead_beef_cafe_babe_u64;
+            // Cross-tag TBI success: LDXR with tag 0xaa, STXR with tag 0x55.
+            g.cpu.tlb_flush();
+            {
+                let s = g.cpu.state_mut();
+                s.x[2] = (0xaa_u64 << 56) | (rw + val_off as u64);
+                s.x[3] = (0x55_u64 << 56) | (rw + val_off as u64);
+                s.x[s1 as usize] = new_val;
+                s.x[s0 as usize] = 99;
+                s.nzcv = 0xb000_0000;
+            }
+            g.run_at(&mut dbt, pc);
+            assert_eq!(
+                g.cpu.state().x[s0 as usize],
+                0,
+                "STXR size={size} ({regs:?})"
+            );
+            assert_eq!(
+                g.data(0, val_off) & mask,
+                new_val & mask,
+                "size={size} ({regs:?})"
+            );
+            assert_eq!(g.cpu.state().nzcv, 0xb000_0000, "size={size} ({regs:?})");
+
+            // Monitor mismatch (different address): status = 1, memory unchanged.
+            {
+                let s = g.cpu.state_mut();
+                s.x[2] = rw + val_off as u64;
+                s.x[3] = rw + val_off as u64 + 64;
+                s.x[s1 as usize] = 0x1111_2222_3333_4444;
+                s.nzcv = 0x5000_0000;
+            }
+            let before_other = g.data(0, val_off + 64);
+            g.run_at(&mut dbt, pc);
+            assert_eq!(
+                g.cpu.state().x[s0 as usize],
+                1,
+                "mismatch size={size} ({regs:?})"
+            );
+            assert_eq!(g.data(0, val_off + 64), before_other, "{regs:?}");
+            assert_eq!(g.cpu.state().nzcv, 0x5000_0000, "{regs:?}");
+        }
+
+        // Contended STXR (memory modified between LDXR and STXR) -> returns status 1.
+        let pc_contend = CODE + 0x700;
+        g.code(
+            pc_contend,
+            &[
+                0xc85f_fc41, // ldaxr x1, [x2]
+                0xf900_0044, // str x4, [x2] (external/concurrent write changes value)
+                0xc800_fc45, // stlxr w0, x5, [x2]
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = rw + 0x200;
+            s.x[4] = 0x1234_5678_9abc_def0;
+            s.x[5] = 0xfeed_face_dead_beef;
+            s.nzcv = 0xa000_0000;
+        }
+        assert_eq!(
+            g.run_at(&mut dbt, pc_contend),
+            1,
+            "contended STXR fails ({regs:?})"
+        );
+        assert_eq!(g.data(0, 0x200), 0x1234_5678_9abc_def0, "{regs:?}");
+        assert_eq!(g.cpu.state().nzcv, 0xa000_0000, "{regs:?}");
+
+        // 8-byte pair exclusive (LDAXP/STLXP W, stolen rt/rt2/rs) success + contended failure.
+        let pc_pair = CODE + 0x740;
+        let ldaxp_w = 0x887f_8000 | (4 << 10) | (2 << 5) | 3; // ldaxp w3, w4, [x2]
+        let stlxp_w = 0x8820_8000 | (s0 << 16) | (s1 << 10) | (2 << 5) | s0; // stlxp wS0, wS0, wS1, [x2]
+        g.code(pc_pair, &[ldaxp_w, stlxp_w, SVC]);
+        g.cpu.tlb_flush();
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = (0x77_u64 << 56) | (rw + 0x280);
+            s.x[s0 as usize] = 0x1111_2222_aaaa_bbbb;
+            s.x[s1 as usize] = 0x3333_4444_cccc_dddd;
+            s.nzcv = 0x9000_0000;
+        }
+        g.run_at(&mut dbt, pc_pair);
+        assert_eq!(
+            g.cpu.state().x[s0 as usize],
+            0,
+            "8B STLXP success ({regs:?})"
+        );
+        assert_eq!(g.data(0, 0x280), 0xcccc_dddd_aaaa_bbbb, "{regs:?}");
+        assert_eq!(g.cpu.state().nzcv, 0x9000_0000, "{regs:?}");
+
+        let pc_pair_fail = CODE + 0x760;
+        g.code(
+            pc_pair_fail,
+            &[
+                ldaxp_w,
+                0xf900_0045, // str x5, [x2]
+                stlxp_w,
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = rw + 0x280;
+            s.x[5] = 0x5555_6666_7777_8888;
+            s.x[s0 as usize] = 0x1234;
+            s.x[s1 as usize] = 0x5678;
+            s.nzcv = 0x3000_0000;
+        }
+        g.run_at(&mut dbt, pc_pair_fail);
+        assert_eq!(
+            g.cpu.state().x[s0 as usize],
+            1,
+            "contended 8B STLXP fails ({regs:?})"
+        );
+        assert_eq!(g.data(0, 0x280), 0x5555_6666_7777_8888, "{regs:?}");
+        assert_eq!(g.cpu.state().nzcv, 0x3000_0000, "{regs:?}");
+
+        // 2. Non-exclusive LDAR/STLR with TBI tag and halfword (bytes == 2) tbnz alignment fault.
+        let pc_ldar = CODE + 0x7a0;
+        g.code(
+            pc_ldar,
+            &[
+                0x489f_fc41, // stlrh w1, [x2]
+                0x48df_fc40, // ldarh w0, [x2]
+                SVC,
+            ],
+        );
+        g.cpu.tlb_flush();
+        {
+            let s = g.cpu.state_mut();
+            s.x[1] = 0xbeef;
+            s.x[2] = (0xc3_u64 << 56) | (rw + 0x302);
+            s.nzcv = 0x7000_0000;
+        }
+        assert_eq!(
+            g.run_at(&mut dbt, pc_ldar),
+            0xbeef,
+            "TBI STLRH/LDARH ({regs:?})"
+        );
+        assert_eq!(g.cpu.state().nzcv, 0x7000_0000, "{regs:?}");
+
+        // Odd address must trigger halfword alignment fault via 1-insn tbnz #0.
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = rw + 0x303;
+            s.pc = pc_ldar;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: rw + 0x303,
+                access: Access::Write,
+                kind: FaultKind::Alignment,
+            },
+            "{regs:?}"
+        );
+        assert_eq!(g.cpu.state().pc, pc_ldar, "{regs:?}");
+
+        // 3. DC ZVA with in_granule = true: unaligned pointer inside 64 B block zeroes exact 64 B.
+        let pc_zva = CODE + 0x7e0;
+        g.code(pc_zva, &[0xd50b_7420, SVC]); // dc zva, x0
+        g.pages[DATA_HOST_PAGES[0]].0[0x500..0x580].fill(0x5a);
+        g.cpu.tlb_flush();
+        {
+            let s = g.cpu.state_mut();
+            s.x[0] = rw + 0x51d; // unaligned offset within [0x500, 0x540)
+            s.nzcv = 0xc000_0000;
+        }
+        g.run_at(&mut dbt, pc_zva);
+        assert!(
+            g.pages[DATA_HOST_PAGES[0]].0[0x500..0x540]
+                .iter()
+                .all(|&b| b == 0),
+            "{regs:?}"
+        );
+        assert!(
+            g.pages[DATA_HOST_PAGES[0]].0[0x540..0x580]
+                .iter()
+                .all(|&b| b == 0x5a),
+            "{regs:?}"
+        );
+        assert_eq!(g.cpu.state().nzcv, 0xc000_0000, "{regs:?}");
+
+        // 4. emit_mov_const fast paths (MOVZ, MOVN, 64-bit logical bitmask ORR, and multi-word
+        //    fallback) via ADR/ADRP into both non-stolen and stolen registers, preserving NZCV.
+        let pc_const = CODE + 0x800; // CODE = 0x1_0000 -> pc_const = 0x1_0800
+        let enc_adr = |rd: u32, off: i64| -> u32 {
+            let u = off as u64;
+            0x1000_0000 | (((u & 3) as u32) << 29) | ((((u >> 2) & 0x7ffff) as u32) << 5) | rd
+        };
+        let enc_adrp = |rd: u32, pages: i64| -> u32 {
+            let u = pages as u64;
+            0x9000_0000 | (((u & 3) as u32) << 29) | ((((u >> 2) & 0x7ffff) as u32) << 5) | rd
+        };
+        let const_code = [
+            enc_adr(0, -(pc_const as i64)),                // 0 (MOVZ 0)
+            enc_adr(1, -(pc_const as i64 + 4) - 1),        // ~0 (MOVN #0)
+            enc_adr(2, -(pc_const as i64 + 8) - 0x1235),   // ~0x1234 (MOVN #0x1234, hw=0)
+            enc_adrp(3, -0x10010),                         // 0xffff_ffff_0000_0000 (ORR bitmask!)
+            enc_adrp(4, 0x0ffef),                          // 0x0000_0000_ffff_f000 (ORR bitmask!)
+            enc_adrp(s0, -0x10010),                        // stolen rd: 0xffff_ffff_0000_0000
+            enc_adrp(s1, -0x00020), // stolen rd: 0xffff_ffff_ffff_0000 (MOVN)
+            enc_adr(5, -(pc_const as i64 + 28) - 0x12345), // multi-word fallback
+            SVC,
+        ];
+        g.code(pc_const, &const_code);
+        let mut t0_cpu = unsafe { Cpu::new(&g.mmu) };
+        t0_cpu.state_mut().pc = pc_const;
+        t0_cpu.state_mut().nzcv = 0xe000_0000;
+        assert!(matches!(t0_cpu.run(), Exit::Svc { imm: 0 }));
+        g.cpu.state_mut().nzcv = 0xe000_0000;
+        g.run_at(&mut dbt, pc_const);
+        for r in [0usize, 1, 2, 3, 4, 5, s0 as usize, s1 as usize] {
+            assert_eq!(
+                g.cpu.state().x[r],
+                t0_cpu.state().x[r],
+                "emit_mov_const reg x{r} ({regs:?})"
+            );
+        }
+        assert_eq!(g.cpu.state().nzcv, 0xe000_0000, "{regs:?}");
+
+        // 5. SWAR memchr (no x7 spill) & strlen (no x6 spill) preserve x3..x7 and NZCV across
+        //    8-byte word hit, byte-tail hit, not-found, and 1-insn 0x0101... / enc_and_80s paths.
+        let pc_memchr = CODE + 0x840;
+        let pc_strlen = CODE + 0x880;
+        let pc_call = CODE + 0x8c0;
+        g.code(pc_memchr, &[movz_x0(0x7777), RET]);
+        g.code(pc_strlen, &[movz_x0(0x7777), RET]);
+        dbt.space().set_memops(&[
+            DbtMemop {
+                pc: pc_memchr,
+                kind: MEMOP_MEMCHR,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: pc_strlen,
+                kind: MEMOP_STRLEN,
+                reserved: 0,
+            },
+        ]);
+        // Warm TLB for DATA page 0 first, then call memchr and strlen via BL.
+        let bl_memchr =
+            0x9400_0000 | ((((pc_memchr as i64 - (pc_call + 4) as i64) >> 2) as u32) & 0x3ff_ffff);
+        let bl_strlen =
+            0x9400_0000 | ((((pc_strlen as i64 - (pc_call + 16) as i64) >> 2) as u32) & 0x3ff_ffff);
+        g.code(
+            pc_call,
+            &[
+                0xf940_0009, // ldr x9, [x0] (warms 4 KiB read TLB)
+                bl_memchr,   // x0 = memchr(x0, x1, x2)
+                0xaa00_03ea, // mov x10, x0
+                0xaa08_03e0, // mov x0, x8
+                bl_strlen,   // x0 = strlen(x8)
+                SVC,
+            ],
+        );
+        // Place "abcdefghijklmnopq\0" (len 17: 2 SWAR words + 1 tail byte) at DATA + 0x600.
+        let buf = rw + 0x600;
+        g.pages[DATA_HOST_PAGES[0]].0[0x600..0x612].copy_from_slice(b"abcdefghijklmnopq\0");
+        let sentinels = [
+            0x1111_0003u64,
+            0x2222_0004,
+            0x3333_0005,
+            0x4444_0006,
+            0x5555_0007,
+        ];
+        for (needle, limit, exp_chr) in [
+            (b'k' as u64, 32u64, buf + 10), // word hit
+            (b'q' as u64, 17u64, buf + 16), // byte-tail hit
+            (b'z' as u64, 18u64, 0u64),     // not found within n
+        ] {
+            let s = g.cpu.state_mut();
+            s.x[0] = buf;
+            s.x[1] = needle;
+            s.x[2] = limit;
+            s.x[3..8].copy_from_slice(&sentinels);
+            s.x[8] = buf;
+            s.nzcv = 0xd000_0000;
+            let len = g.run_at(&mut dbt, pc_call);
+            let s = g.cpu.state();
+            assert_eq!(s.x[10], exp_chr, "memchr needle={needle} ({regs:?})");
+            assert_eq!(len, 17, "strlen ({regs:?})");
+            assert_eq!(&s.x[3..8], &sentinels, "x3..x7 preserved ({regs:?})");
+            assert_eq!(s.nzcv, 0xd000_0000, "NZCV preserved ({regs:?})");
+        }
+    }
+}
+
+#[test]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn same_page_constant_address_grouping_coalesces_and_respects_boundaries() {
+    fn enc_adrp(rd: u32, pc: u64, target: u64) -> u32 {
+        let delta = (((target & !0xfff) as i64) - ((pc & !0xfff) as i64)) >> 12;
+        let d = delta as u32;
+        0x9000_0000 | ((d & 3) << 29) | (((d >> 2) & 0x7ffff) << 5) | rd
+    }
+    fn enc_adr(rd: u32, pc: u64, target: u64) -> u32 {
+        let d = ((target as i64) - (pc as i64)) as u32;
+        0x1000_0000 | ((d & 3) << 29) | (((d >> 2) & 0x7ffff) << 5) | rd
+    }
+    fn enc_ldr_lit_x(rt: u32, pc: u64, target: u64) -> u32 {
+        let disp = (((target as i64) - (pc as i64)) >> 2) as u32;
+        0x5800_0000 | ((disp & 0x7ffff) << 5) | rt
+    }
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let (s1, s2) = match regs {
+            DbtRegs::Default => (16u32, 17u32),
+            DbtRegs::Go => (21u32, 22u32),
+        };
+
+        // Subtest A: Same-page constant accesses across distinct ADRP/ADD/SUB/MOV bases,
+        // negative offset relative to leader, write permission propagation (write |= !m.load),
+        // stolen Rt/Rt2 pair, and T2 reload across an intervening non-constant load.
+        let pc_a = CODE + 0xb00;
+        let mut g_t1 = Guest::with_data();
+        let mut g_t0 = Guest::with_data();
+        let mut dbt = Dbt::with_regs(regs).expect("tier 1");
+        let prog_a = [
+            enc_adrp(0, pc_a, DATA),       // x0 = DATA
+            0x9101_0000,                   // add x0, x0, #64 (DATA+64)
+            0xf940_0003,                   // ldr x3, [x0, #0]  (leader @ DATA+64)
+            0xd100_8001,                   // sub x1, x0, #32   (DATA+32)
+            0xf900_0023,                   // str x3, [x1, #0]  (grouped @ -32, write!)
+            enc_adrp(2, pc_a + 20, DATA),  // x2 = DATA (fresh unrelated reg!)
+            0xaa02_03e4,                   // mov x4, x2        (DATA)
+            0xa940_0080 | (s2 << 10) | s1, // ldp xS1, xS2, [x4, #0] (grouped @ -64!)
+            0xf940_0125,                   // ldr x5, [x9, #0]  (non-const, clobbers T2)
+            0x9104_0086,                   // add x6, x4, #256  (DATA+256)
+            0xf940_04c7,                   // ldr x7, [x6, #8]  (grouped @ +200, reload!)
+            0xf940_0000,                   // ldr x0, [x0, #0]  (grouped @ 0, kills x0)
+            0xf940_0048,                   // ldr x8, [x2, #16] (grouped @ -48, x2 alive!)
+            SVC,
+        ];
+        for g in [&mut g_t1, &mut g_t0] {
+            g.code(pc_a, &prog_a);
+            let s = g.cpu.state_mut();
+            s.x[9] = DATA + PAGE_SIZE;
+            s.nzcv = 0x5000_0000;
+            s.pc = pc_a;
+        }
+        assert_eq!(g_t0.cpu.run(), Exit::Svc { imm: 0 });
+        assert_eq!(dbt.run(&mut g_t1.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            g_t1.cpu.state().x,
+            g_t0.cpu.state().x,
+            "Subtest A x ({regs:?})"
+        );
+        assert_eq!(g_t1.cpu.state().nzcv, 0x5000_0000);
+        assert_eq!(
+            g_t1.data(0, 32),
+            g_t0.data(0, 32),
+            "Subtest A store ({regs:?})"
+        );
+        assert_eq!(
+            dbt.stats().insns_grouped,
+            5,
+            "all 5 same-page constant members must coalesce ({regs:?})"
+        );
+        assert_eq!(dbt.stats().ungrouped, 0);
+
+        // Subtest B: M_LITERAL + ADR/ADRP on the SAME read-only code page coalesce under one check,
+        // while cross-page constant accesses (page 0 offset 4088 and page 1 offset 0) do NOT
+        // coalesce across the 4 KiB boundary.
+        let pc_b = CODE + 0xc00;
+        let lit0 = CODE + 0xd00;
+        let lit1 = CODE + 0xd08;
+        let lit2 = CODE + 0xd10;
+        let prog_b = [
+            enc_ldr_lit_x(3, pc_b, lit0),       // ldr x3, lit0 (M_LITERAL leader)
+            enc_ldr_lit_x(4, pc_b + 4, lit1),   // ldr x4, lit1 (M_LITERAL grouped #1)
+            enc_adr(5, pc_b + 8, lit2),         // adr x5, lit2
+            0xf940_00a6,                        // ldr x6, [x5] (konst grouped #2)
+            enc_ldr_lit_x(s1, pc_b + 16, lit1), // ldr xS1, lit1 (stolen Rt grouped #3)
+            SVC,
+        ];
+        let mut g_t1 = Guest::with_data();
+        let mut g_t0 = Guest::with_data();
+        let mut dbt = Dbt::with_regs(regs).expect("tier 1");
+        for g in [&mut g_t1, &mut g_t0] {
+            g.code(pc_b, &prog_b);
+            g.code(
+                lit0,
+                &[
+                    0x1122_3344,
+                    0x5566_7788,
+                    0x99aa_bbcc,
+                    0xddee_ff00,
+                    0x1357_9bdf,
+                    0x2468_ace0,
+                ],
+            );
+            g.cpu.state_mut().pc = pc_b;
+        }
+        assert_eq!(g_t0.cpu.run(), Exit::Svc { imm: 0 });
+        assert_eq!(dbt.run(&mut g_t1.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            g_t1.cpu.state().x,
+            g_t0.cpu.state().x,
+            "Subtest B ({regs:?})"
+        );
+        assert_eq!(
+            dbt.stats().insns_grouped,
+            3,
+            "M_LITERAL + ADR constant loads on same page must coalesce ({regs:?})"
+        );
+
+        // Cross-page check: DATA + 4088 (page 0) and DATA + 4096 (page 1) via separate ADRP regs
+        // must NOT coalesce across the 4 KiB page boundary!
+        let pc_cross = CODE + 0xc80;
+        let prog_cross = [
+            enc_adrp(0, pc_cross, DATA),            // x0 = DATA (page 0)
+            enc_adrp(1, pc_cross + 4, DATA + 4096), // x1 = DATA + 4096 (page 1)
+            0xf947_fc03,                            // ldr x3, [x0, #4088]
+            0xf940_0024,                            // ldr x4, [x1, #0]
+            SVC,
+        ];
+        let mut g_t1 = Guest::with_data();
+        let mut g_t0 = Guest::with_data();
+        let mut dbt = Dbt::with_regs(regs).expect("tier 1");
+        for g in [&mut g_t1, &mut g_t0] {
+            g.code(pc_cross, &prog_cross);
+            g.cpu.state_mut().pc = pc_cross;
+        }
+        assert_eq!(g_t0.cpu.run(), Exit::Svc { imm: 0 });
+        assert_eq!(dbt.run(&mut g_t1.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g_t1.cpu.state().x, g_t0.cpu.state().x);
+        assert_eq!(
+            dbt.stats().insns_grouped,
+            0,
+            "constant accesses on different 4 KiB pages must never coalesce ({regs:?})"
+        );
+        assert_eq!(dbt.stats().ungrouped, 0);
+
+        // Subtest C: Write permission propagation on a read-only page behind a skipped branch
+        // triggers R_UNGROUP cleanly without a false write fault, then ungroups after 2 strikes.
+        let pc_ro = CODE + 0xd80;
+        let prog_ro = [
+            enc_ldr_lit_x(3, pc_ro, lit0), // leader: read from RO code page
+            cbz_x0(pc_ro + 4, pc_ro + 16), // if x0 == 0 skip the RO store
+            enc_adr(4, pc_ro + 8, lit0),   // adr x4, lit0
+            0xf900_0083,                   // str x3, [x4] (grouped -> write = true!)
+            SVC,
+        ];
+        let mut g_t1 = Guest::with_data();
+        let mut g_t0 = Guest::with_data();
+        let mut dbt = Dbt::with_regs(regs).expect("tier 1");
+        for g in [&mut g_t1, &mut g_t0] {
+            g.code(pc_ro, &prog_ro);
+            g.code(lit0, &[0xdead_beef, 0xcafe_babe]);
+        }
+        for (expected_ungrouped, expected_interp) in [(0, 1), (1, 2), (1, 2)] {
+            for g in [&mut g_t1, &mut g_t0] {
+                g.cpu.state_mut().x[0] = 0;
+                g.cpu.state_mut().x[3] = 0;
+                g.cpu.state_mut().pc = pc_ro;
+            }
+            assert_eq!(g_t0.cpu.run(), Exit::Svc { imm: 0 });
+            assert_eq!(dbt.run(&mut g_t1.cpu), Exit::Svc { imm: 0 });
+            assert_eq!(g_t1.cpu.state().x, g_t0.cpu.state().x);
+            assert_eq!(
+                (dbt.stats().ungrouped, dbt.stats().exits_interp),
+                (expected_ungrouped, expected_interp),
+                "skipped RO store in constant group must recover via R_UNGROUP ({regs:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn tier0_base_defined_matches_interp() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    unsafe extern "C" {
+        fn appine_dbt_tier0_base_defined(insn: u32) -> bool;
+    }
+
+    enum Mode {
+        /// `dbt_tier0_base_defined(insn)` must never return true when Tier 0 returns UNDEF.
+        Sound,
+        /// `dbt_tier0_base_defined(insn)` must exactly equal Tier 0 definedness.
+        Exact,
+        /// `dbt_tier0_base_defined(insn)` must equal this exact boolean (and stay sound).
+        Expect(bool),
+    }
+
+    let mmu = Mmu::new();
+    let mut cpu = unsafe { Cpu::new(&mmu) };
+    let mut check = |insn: u32, mode: Mode| {
+        let base = unsafe { appine_dbt_tier0_base_defined(insn) };
+        cpu.state_mut().pc = 0x1000;
+        cpu.state_mut().sp = 0x1000;
+        let tier0_def = !matches!(cpu.exec_insn(insn), Some(Exit::Undefined { .. }));
+        if base {
+            assert!(
+                tier0_def,
+                "dbt_tier0_base_defined returned true for Tier 0 UNDEF insn {insn:#010x}"
+            );
+        }
+        match mode {
+            Mode::Sound => {}
+            Mode::Exact => assert_eq!(
+                base, tier0_def,
+                "dbt_tier0_base_defined mismatch for insn {insn:#010x} (tier0_def={tier0_def})"
+            ),
+            Mode::Expect(expected) => assert_eq!(
+                base, expected,
+                "dbt_tier0_base_defined unexpected result for insn {insn:#010x} (tier0_def={tier0_def})"
+            ),
+        }
+    };
+
+    // dp_imm (bits 28:25 = 100x): logical immediate (g=4), SBFM/BFM/UBFM (g=6), EXTR (g=7), reserved (g=3).
+    for sf in 0..=1u32 {
+        for opc in 0..=3u32 {
+            // g = 3 (reserved / MTE / CSSC): must stay false.
+            check(
+                (sf << 31) | (opc << 29) | (0b100_011 << 23),
+                Mode::Expect(false),
+            );
+            for n in 0..=1u32 {
+                // g = 4: AND/ORR/EOR/ANDS (immediate)
+                for imms in 0..64u32 {
+                    for immr in [0u32, 1, 31, 32, 63] {
+                        let insn = (sf << 31)
+                            | (opc << 29)
+                            | (0b100_100 << 23)
+                            | (n << 22)
+                            | (immr << 16)
+                            | (imms << 10)
+                            | (1 << 5)
+                            | 2;
+                        check(insn, Mode::Exact);
+                    }
+                }
+                // g = 6: SBFM/BFM/UBFM (exhaustive over all 65,536 (sf, opc, n, immr, imms))
+                for immr in 0..64u32 {
+                    for imms in 0..64u32 {
+                        let insn = (sf << 31)
+                            | (opc << 29)
+                            | (0b100_110 << 23)
+                            | (n << 22)
+                            | (immr << 16)
+                            | (imms << 10)
+                            | (3 << 5)
+                            | 4;
+                        check(insn, Mode::Exact);
+                    }
+                }
+                // g = 7: EXTR (exhaustive over sf, op21, N, o0, imms)
+                for o0 in 0..=1u32 {
+                    for imms in 0..64u32 {
+                        let insn = (sf << 31)
+                            | (opc << 29)
+                            | (0b100_111 << 23)
+                            | (n << 22)
+                            | (o0 << 21)
+                            | (2 << 16)
+                            | (imms << 10)
+                            | (1 << 5);
+                        check(insn, Mode::Exact);
+                    }
+                }
+            }
+        }
+    }
+
+    // dp_reg (bits 28:25 = 0xd): ADC/SBC, CCMP/CCMN, CSEL, 2-src (excl. CRC32), 1-src, 3-src.
+    for sf in 0..=1u32 {
+        for op in 0..=1u32 {
+            for s in 0..=1u32 {
+                let prefix = (sf << 31) | (op << 30) | (s << 29) | (0xd << 25);
+                // op2 = 0: ADC/ADCS/SBC/SBCS (imm6 == 0) vs FlagM RMIF/SETF8/SETF16 (imm6 != 0)
+                for imm6 in 0..64u32 {
+                    let insn = prefix | (2 << 16) | (imm6 << 10) | (1 << 5) | 0xd;
+                    check(insn, Mode::Expect(imm6 == 0));
+                }
+                // op2 = 2: CCMN/CCMP (reg & imm)
+                for cond in [0u32, 5, 14, 15] {
+                    for o11 in 0..=1u32 {
+                        for o10 in 0..=1u32 {
+                            for o4 in 0..=1u32 {
+                                let insn = prefix
+                                    | (2 << 21)
+                                    | (3 << 16)
+                                    | (cond << 12)
+                                    | (o11 << 11)
+                                    | (o10 << 10)
+                                    | (1 << 5)
+                                    | (o4 << 4)
+                                    | 0x5;
+                                check(insn, Mode::Exact);
+                            }
+                        }
+                    }
+                }
+                // op2 = 4: CSEL/CSINC/CSINV/CSNEG
+                for o11 in 0..=1u32 {
+                    for o10 in 0..=1u32 {
+                        let insn = prefix | (4 << 21) | (2 << 16) | (o11 << 11) | (o10 << 10);
+                        check(insn, Mode::Exact);
+                    }
+                }
+                // op2 = 6: 2-src (UDIV/SDIV/LSLV/LSRV/ASRV/RORV; CRC32 must stay false) & 1-src
+                for rm in [0u32, 1, 16, 31] {
+                    for opc in 0..64u32 {
+                        let insn = prefix | (6 << 21) | (rm << 16) | (opc << 10) | (1 << 5);
+                        let is_crc32 = op == 0 && s == 0 && (0x10..=0x17).contains(&opc);
+                        check(
+                            insn,
+                            if is_crc32 {
+                                Mode::Expect(false)
+                            } else {
+                                Mode::Exact
+                            },
+                        );
+                    }
+                }
+                // Unallocated op2 = 1, 3, 5, 7
+                for op2 in [1u32, 3, 5, 7] {
+                    check(prefix | (op2 << 21), Mode::Expect(false));
+                }
+                // op2 = 8..15: 3-source (MADD/MSUB/SMADDL/SMSUBL/SMULH/UMADDL/UMSUBL/UMULH)
+                for op31 in 0..8u32 {
+                    for o0 in 0..=1u32 {
+                        for ra in [0u32, 17, 31] {
+                            let insn = prefix
+                                | ((8 | op31) << 21)
+                                | (2 << 16)
+                                | (o0 << 15)
+                                | (ra << 10)
+                                | (1 << 5);
+                            check(insn, Mode::Exact);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Randomized fuzz across all op groups verifying zero false positives against Tier 0.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u32 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as u32
+    };
+    let hot_tops = [0x4u32, 0x5, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd];
+    for i in 0..150_000u32 {
+        let mut insn = next_u32();
+        if i % 4 != 0 {
+            let top = hot_tops[(i as usize) % hot_tops.len()];
+            insn = (insn & !(0xf << 25)) | (top << 25);
+        }
+        check(insn, Mode::Sound);
+    }
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

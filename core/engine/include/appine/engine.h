@@ -425,9 +425,14 @@ int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b, si
                             uint8_t **out_buf, size_t *out_len);
 int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct appine_dbt_source *source,
                                 enum appine_dbt_regs regs, size_t *out_loaded);
+int appine_dbt_validate_image(const uint8_t *buf, size_t len,
+                              const struct appine_dbt_source *source, enum appine_dbt_regs regs);
 int appine_dbt_prewarm_source(struct appine_dbt *dbt, const struct appine_mmu *mmu,
                               const uint8_t *buf, size_t len, const struct appine_dbt_source *source,
                               size_t *out_installed);
+int appine_dbt_prewarm_validated(struct appine_dbt *dbt, const struct appine_mmu *mmu,
+                                 const uint8_t *buf, size_t len,
+                                 const struct appine_dbt_source *source, size_t *out_installed);
 void appine_dbt_buf_free(void *buf);
 
 /* Before the address space goes out of use (the translations go back to the pool): records the
