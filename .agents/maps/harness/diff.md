@@ -1,7 +1,7 @@
 # harness/diff Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/harness/diff.md` for the paired decision history (not yet created; pre-split decisions D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34, D36–D41 stay in `.agents/decisions/harness.md`).
+> See `.agents/decisions/harness/diff.md` for the paired decision history (pre-split decisions D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34, D36–D41 stay in `.agents/decisions/harness.md`).
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >

@@ -1,192 +1,88 @@
 # android/tests Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/tests.md` for the paired decision history (not yet created; pre-split decisions D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D29 stay in `.agents/decisions/android/native.md`).
+> See `.agents/decisions/android/tests.md` for the paired decision history (pre-split decisions D5, D8, and the test portions of D9, D12–D14, D16, D19 and D23–D32 remain in `.agents/decisions/android/native.md`).
 >
-> Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
->
-> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `BackupTest` instrumentation suite and `BackupUnitTest` / `TerminalServiceLifecycleTest` backup coverage)
+> Verified: 2026-12-12 (full mapping, 12 claims independently verified across all 15 instrumentation test classes, runner arguments, isolation boundaries and coverage gaps)
 
 ## Responsibilities
 
-`android/tests` owns Android instrumentation source in `android/app/src/androidTest/`: kernel
-bridge integration, guest setup, terminal interaction, privacy, documents, notices and diagnostics
-checks. Runtime behavior belongs to the corresponding Android and kernel maps; Gradle runner,
-debug variant, manifest and network-security configuration belong to `android/build`.
+`android/tests` owns Android instrumentation tests under `android/app/src/androidTest/java/io/github/mthli/appine/` (15 classes): kernel/JNI bridge, guest setup and backups, GPU Vulkan/Venus integration, terminal input/rendering/shell integration, DocumentsProvider, privacy, diagnostics, tab UI and offline license reader checks.
+
+Outside the module: runtime implementations belong to their `android/*` and `kernel/*` maps; Gradle runner, debug variant (`test-hooks`), manifest and network-security config belong to `android/build`; pure-JVM unit tests under `android/app/src/test/` (e.g. `BackupUnitTest`, `StartConfigTest`, `TerminalServiceLifecycleTest`, `VtRendererTest`) belong alongside their runtime modules.
 
 ## Key types
 
-- `MachineTest` — kernel and app instrumentation tests; `RunPolicyTest` — isolated preferences and idle-grace tests;
-  `LicenseTest` — static notice coverage and offline reader rendering/restoration, without opening the store.
-- The focused test classes and their isolation boundaries are listed below.
+- **Kernel, setup, mirrors, Files provider & fault containment**: `MachineTest` (52 cases; real app store/prefs for most cases, isolated cache stores for 18 cases).
+- **Backup & GPU**: `BackupTest` (5 cases), `GpuTest` (4 cases).
+- **Terminal sessions, input, rendering & shell integration**: `TerminalInputTest` (27 cases), `TerminalResizeTest` (8 cases), `VtShellIntegrationTest` (5 cases), `ShellTitleTest` (2 cases), `TabListTest` (3 cases), `SearchExtraKeysInstrumentedTest` (2 cases).
+- **App features & security**: `BrowserTest` (5 cases), `TerminalFilesTest` (10 cases), `DiagnosticsTest` (6 cases), `PrivacyTest` (7 cases), `RunPolicyTest` (6 cases), `LicenseTest` (2 cases).
 
 ## Public entry points
 
-- From `android/`: `./gradlew connectedDebugAndroidTest`.
-- `-Pandroid.testInstrumentationRunnerArguments.network=true` enables network-dependent cases;
-  `screenshots=true` saves the paste-dialog preview.
+- From `android/`: `./gradlew connectedDebugAndroidTest` (runs all 15 `@RunWith(AndroidJUnit4::class)` classes against the debug APK).
+- Runner arguments (`-Pandroid.testInstrumentationRunnerArguments.<key>=<value>`):
+  - `network=true`: enables `MachineTest.downloadedDistributionsRun`, `MachineTest.debianImportsBothSourcesWithTheSelectedMirror` (~50 MB Debian download), and `BrowserTest.tmuxAndScreenSurviveReattachAndNesting`.
+  - `screenshots=true`: saves `cacheDir/paste-preview.png` in `TerminalInputTest.removingTrailingNewlinesPreservesOtherWhitespaceAndDoesNotReplay`.
+  - `gpuDistro=alpine|debian`: enables `GpuTest.distributionVenus` (requires `cacheDir/venus-<distro>.tgz`).
+  - `gpuUnsupported=true`: enables `GpuTest.unsupportedDriver`.
 
 ## Data flow / lifecycle
 
-### Tests
+### Kernel, setup, mirrors and Files provider (`MachineTest`)
 
-- `BackupTest` covers five instrumentation cases on API 34: isolated-store export/import round-trip
-  with atomic swap, exclusion verification (`/tmp/*`, `/etc/appine/browser`), `Rootfs.generation`
-  increment, and booting the restored store; rollback on corrupt archives, wrong-architecture ELF,
-  unsupported distros, and cancelled imports leaving the existing store intact; `Privacy`
-  `EXPORT_LOGS` vs `EXPORT_BACKUP` isolation and locked/stale callback rejection; end-to-end
-  `TerminalService` export/corrupt-import/valid-import lifecycle with `Settings.login` reset and
-  Settings preference rows; and `Rootfs.access.write` exclusion against concurrent read locks
-  during `exportBackup`. JVM `BackupUnitTest` and `TerminalServiceLifecycleTest` cover `swapStore`
-  rollback, `recoverSwap` crash recovery, sentinel error mapping, `PendingBackupExport` single-use
-  tokens, and wake-lock override during active backups.
-- `GpuTest.disabledByDefault` verifies `Settings.gpu` defaults false and `Native.start(..., gpu = false)`
-  reports `Native.hasGpu == false` with absent `/dev/dri/renderD128` and `/sys/dev/char/226:128`.
-  `GpuTest.toggleRestartsKernel` drives `SettingsActivity` and `TerminalService` end to end: cancellation
-  leaves the kernel untouched, confirming enable restarts the kernel with `appine-gpu` and matching
-  render-node/summary/diagnostics state, and confirming disable restarts without `/dev/dri/renderD128`
-  and reclaims Venus mappings and workers.
-  `GpuTest.distributionVenus` takes `gpuDistro=alpine|debian` and a survey rootfs in app cache.
-  It imports a temporary store, installs the guest GPU launcher, starts with `gpu = true` (asserting `Native.hasGpu`), checks default discovery of
-  both Venus and llvmpipe, and verifies Venus-only compute through the launcher, mapping lifetime,
-  concurrent exit and restart, and checks for retained mappings, allocation threads and retirement threads.
-  `unsupportedDriver` uses the bundled rootfs with `gpuUnsupported=true` and `gpu = true` to check `Native.hasGpu == false` and absent device paths.
-  Other instrumentation tests pass `gpu = false` to `Native.start`.
+- `@Before` runs `Rootfs.prepare(context, ALPINE)` and `Rootfs.updateProfile(context)` on the real store; `start(tier)` records handles stopped in `@After` (all with `gpu = false`). Mutations to the shared store, accounts or `settings` prefs are restored in `finally`; 18 cases use isolated cache stores.
+- **Kernel & JNI**: both tiers (`busyboxRunsUnderBothTiers`, guest page size 4096), `guestCpuTimeTracksRunningAndExitedThreads` (both tiers, exited/pooled threads, idle stability, `-1` after stop), `bootsAndShutsDownByInittab` (`failedServices`, `poweroff`/`takePower`, `< 10 s` shutdown, loopback `interfaces`), `prefersOsclockOverHwclock` (skips if OpenRC exists; tests console `-1` spawn), `interactiveShellTakesInputAndControlC`, `consolesRunConcurrently`, `consoleCwdFollowsTheForegroundShell`, `trimMemoryKeepsTheMachineWorking`, `callsAfterStopAreHarmless`.
+- **Fault containment & crashes**: `bugsKillOnlyTheGuestProcess` (both tiers; static aarch64 ELFs calling `0xa991` for engine fault, kernel panic and host-call panic; verifies ART GC and `StackOverflowError`), `killsAreReportedToTheApp` (bug kmsg fields + cgroup `memory.max` 16 MiB OOM), `guestCrashesReachTheKernelLog` (`debug.exception-trace == 1` + `udf #0` `SIGILL`). Both hook cases call `Os.setenv("APPINE_TEST_HOOKS", "1", true)` without unsetting it.
+- **Networking**: `routesComeFromLinkProperties` (no `assumeTrue` gate; needs default network with IPv4 gateway), `lowPortsTheHostRefusesMoveToHighPorts` (port 79 -> 10079, `takeListens`, dmesg), `lowPortsTheHostAllowsAreBoundAsTheyAre` (gated on binding port 22).
+- **Login, bundles & OpenRC**: `loginShellComesFromPasswd`, `profileMarksPrompts` (ash marks, physical prompt vs logical title with control/backslash/symlink dirs, `~/.profile` + nested ash), `bashRecallsHistoryAfterForcedStop` (`SIGKILL` + restart + Up), `newSystemsLogInWithBash` (offline bash install, `/bin/sh` fallback, bash/nested-sh marks, `adduser` `/etc/skel` ownership, non-interactive `bash -lc`), `existingAlpineStoresSeedBashStartupFilesOnce` (root/regular accounts, missing home, symlinked `.profile`, `/bin/sh`, deletion persistence), `degradedPerStartConfigAllowsExistingStoreToBoot` (fresh-import fail-fast vs existing-store degradation via `prepareStartBridge`, symlink obstructions, bridge closure, `openRcDone == false`, obstructed `bash-startup-done`), `newSystemsInstallProcpsOffline`, `newSystemsInstallBubblewrapOffline` (root + unprivileged sandboxes), four OpenRC cases (`newSystemsBootOpenRcBeforeLogin`, `existingAlpineInstallsMissingOpenRcOnce`, `interruptedOpenRcSetupKeepsTheUpgradeRecoverable`, `existingAlpineKeepsInstalledOpenRc`), `loginStartsInTheSavedDirectory`, `loginAccountsAndDoas`, `loginsInstallOneAtATime` (concurrent install + 3 s `flock` wait), `rulesFollowAPasswordSetLater` (`LoginRules.poll`, in-place shadow/group edits, retry), `loginProtectsSetupFromCtrlCAndRestoresItForInstallAndShell`, `deleteTarballRemovesOnlyAbandonedDistroCache`.
+- **Downloads, mirrors & tabs**: `downloadsAreVerified` (`file:` URLs, digest/short/oversize), `downloadsResumeWhereTheyBrokeOff` (local HTTP 206 vs 200), `downloadsHandleResumesWithNothingToGet` (503; EOF at exact size), `downloadsCanBeCancelled`, `mirrorSelectionEndsBeforeTheGuestCanEditSources` (injected futures, ties, late cancellation, guest edits/deletions), `mirrorSelectionFallsBackToOfficialSources`, `manualMirrorSelectionChecksTheLiveConfiguration` (live `packageSources`/`applyMirror` across edits, symlinks, missing files), `downloadedDistributionsRun` and `debianImportsBothSourcesWithTheSelectedMirror` (`network=true`), `tabsComeBackOnlyAfterAKill` (`/Aa` vs `/BB` hash collision, snapshots, vt mismatch).
+- **Files provider & browse JNI**: `documentsShowTheHomeDirectory` (default-off + legacy `system_documents` ignored, MIME, canonical `%XX` & `%2E`/`%2F` tree-grant rejection, search, read-only outside home, privacy override), `documentsWithoutAHomeDirectory` (`/`, missing, regular file; `rootsChanged`), `documentsWriteInTheHomeDirectory` (CRUD, ownership, stale descendant/symlink grants after recreate), `documentsRevokeAccess`, `documentsGrantsBelowADirectory`, `documentsChangesReachTheKernelAndBack` (`inotifyd` + `takeChangedDirs`/`dirsChanged`), `documentsRefreshRootsWhenAutoLoginPasswdChanges` (`AutoRootsWatcher`), `browseJniErrorsMapByErrno` (`ENOENT`/`ENOTDIR`, `EEXIST`, `EACCES`, `EISDIR`/`EINVAL`), `browseListHandlesLargeDirectoriesWithoutLocalRefLeaks` (1,200 entries).
 
-- `TabListTest` checks session identity across removal/rebinding, a bounded, scrollable 50-tab list
-  and preserved editor focus during opening/scrolling/dismissal; all three cases passed on API 34.
+### Backups and GPU (`BackupTest`, `GpuTest`)
 
-- `ShellTitleTest` uses separate stores for two cases: real bash/ash title restoration after
-  a program exits, directory changes and Unicode/control paths; bash also covers command titles,
-  pipelines, literal/control text, history fallback, exit-status preservation and hook reloads.
-  These and the two existing prompt-mark/login tests passed on API 34.
+- `BackupTest` (5 cases): isolated export/import round-trip (atomic swap, `/tmp/*` and `/etc/appine/browser` exclusions, `Rootfs.generation++`, boot); rollback preserving store/`generation` on corrupt gzip, x86_64 ELF (`WRONG_ARCHITECTURE`), missing distro (`UNSUPPORTED_DISTRO`) and cancel (`Cancelled`); `Privacy` `EXPORT_LOGS` vs `EXPORT_BACKUP` isolation and locked/stale callbacks; live `TerminalService` export/corrupt-import/valid-import lifecycle (`Notice.toast`, `Settings.login` reset to `auto` on valid import only, `SettingsActivity` backup rows); and `Rootfs.access.write` blocking `readLock().tryLock()` during `exportBackup`.
+- `GpuTest` (4 cases): `disabledByDefault` (`Settings.gpu` default false, `hasGpu == false`, absent `/dev/dri/renderD128` and `/sys/dev/char/226:128`); `unsupportedDriver` (`gpuUnsupported=true`, same with `gpu = true`); `distributionVenus` (`gpuDistro=alpine|debian`, staged `venus-<distro>.tgz`: `ensureGpuCommand`, Venus+llvmpipe discovery, Venus-only `appine-gpu /tmp/compute`, mapping lifetime, concurrent kill-in-flight + survivor, restart, `reclaimed()` verifying zero `vkr-shmem` maps and zero `venus-retire`/`venus-allocate` threads); `toggleRestartsKernel` (real `SettingsActivity` + `TerminalService`: cancel no-op, enable/disable restart, `appine-gpu`, render node, summary, `Diagnostics.environment`, worker reclamation).
 
-- `TerminalResizeTest` uses isolated stores and shell-free terminals for seven API 34 checks:
-  preview pixels under full-frame requests and subrow layouts, split control sequences, quiet
-  output, timeout, complete repaint and detach cleanup. It drives layout/draw directly, not the IME.
-- `TerminalFilesTest` uses isolated stores for binary/empty imports, collisions, name/home
-  escaping, read/close failure cleanup, invisibility before source close, a competing name created
-  during the copy, missing homes and provider notifications. A guest shell checks reads and
-  clipboard quoting. A locked MainActivity checks pending-picker retention across recreation.
-  A blocked provider ignores interruption while the test acquires the rootfs write lock, cancels
-  the batch and checks that only the previously published file remains.
-- `DiagnosticsTest` checks two-part byte limits and previous-run rotation, ZIP entries and
-  report retention, own-PID capture excluding another process, read-only share intents and
-  provider root confinement, plus rejection of locked/stale export callbacks and recreation.
-  Save coverage includes ViewModel ownership across recreation, one-shot consumption and owner
-  cleanup, plus isolation from share pruning and FileProvider access.
-  It uses API 34 and does not bypass biometric authentication.
-- `TerminalInputTest` uses an isolated store and native terminal, a shell-free session and a
-  capturing view host to exercise IME replacement/commit/composition and clipboard menu callbacks.
-  It checks confirmation and cancellation, no delayed replay, suggestion replacement diffing via
-  `replaceText`, `setComposingRegion`, `setSelection` and batch edits (including undo-commit
-  re-composing, swipe-to-delete, surrogate-pair code-point counting, CJK preedit after committed
-  text, Backspace sync, Enter/extra-key buffer reset, overflowing `deleteSurroundingText` and
-  unsafe replacements not deleting before confirmation), bracketed paste and its terminator,
-  ordinary Chinese composition/Enter, trailing-newline removal without trimming other
-  whitespace (including unsafe/empty remainders and changed terminal modes), stale clicks on
-  either paste action after a session switch, preservation of preedit through both surrounding-text
-  deletion methods until `finishComposingText` sends it to the terminal, `attach(null)` preedit/blink cleanup,
-  mode 1004 focus events preserving scrolled-back viewports, `VtSession.reset` progress/status
-  clearing, and `VtSession` queued-write cancellation on hangup. A guest printf drives the real
-  console pump to check status and progress on both sides of a primary prompt or command end,
-  including continuation prompts and retention of done and error records. A session test checks
-  that a queued foreground change preserves the next program's reports. The
-  `screenshots=true` runner argument saves `cache/paste-preview.png` for visual inspection of
-  the terminal-themed dialog; the tests do not drive Gboard's UI. A MainActivity case opens
-  two temporary service sessions and checks that OSC 52 can ask again after a notification
-  switches tabs and after the activity stops and resumes. An `englishKeyboardSettingControlsHintLocales`
-  case also checks `Settings.englishKeyboard` default-off persistence and `VtView.onCreateInputConnection`
-  `hintLocales` (including password mode without `IME_FLAG_FORCE_ASCII`).
-- `SearchExtraKeysInstrumentedTest` exercises real `SearchBarView` and `ExtraKeysView` focus and
-  input routing on Android, plus `SearchBarView.setEnglishKeyboard` updating `EditText.imeHintLocales`
-  and `EditorInfo.hintLocales`.
-- `PrivacyTest` covers default-off/mutually exclusive file access, cold and recreated locked pages, pause-only visibility versus stop-and-return locking, secure dialog flags, non-exported action targets, service/broadcast/activity routing and locked report and address clipboard denial without an authentication bypass. `MachineTest.documentsShowTheHomeDirectory` also checks every provider denial with privacy on and a stale true file-access preference.
-- `BrowserTest` imports separate temporary stores and checks custom launcher preservation,
-  launching without a TTY or stdio, root and `su` users, endpoint replacement with a surviving
-  shell, authentication and URL validation, refusal/timeout, queued UI cancellation, and Custom Tab intents.
-  Its `network=true` test installs tmux/screen and checks reattach on another console and nesting.
-  It does not perform a real OAuth login.
-- `RunPolicyTest` uses a separate preference file for legacy migration and remembered toggle
-  targets, checks idle expiry, activity, failed samples and delayed delivery with a fake clock,
-  and checks `ConsoleTracker`/`TerminalService.sessionForKill` routing across reused console
-  numbers. It checks listen address formatting, wildcard family selection, missing addresses and distinct notification keys for remapped ports.
-  `MachineTest.guestCpuTimeTracksRunningAndExitedThreads` checks both tiers, exited and pooled
-  threads, idle stability and stopped handles.
-- `MachineTest` runs in the debug app's own process against the app's real store and
-  preferences: `@Before` imports the bundled rootfs when no store is ready, `start(tier)` records
-  each handle and `@After` stops them; tests change guest files, accounts and preferences and put
-  them back in `finally`. It covers both tiers (guest page size 4096), calls after stop, memory
-  trim, boot and shutdown by inittab (under 10 s), osclock, consoles (input, Ctrl-C, concurrency,
-  the foreground cwd), login from `/etc/passwd`, the saved directory, accounts and doas (two logins installing it at once, and one waiting for apk's lock, included), NOPASSWD
-  rules in a separate Alpine store (first-poll password change, in-place shadow and group
-  rewrites, retry after a failed refresh, and unrelated changes on both 4 KB and 16 KB pages),
-  saved tabs (including 32-bit hash-colliding `/Aa` vs `/BB`
-  cwd layouts), the Files provider (default-off access including
-  legacy preferences, disabled queries/reads/changes and file links, authority-wide grant revocation,
-  canonical `%XX` validation and `%2E`/`%2F` tree-grant rejection, home, no home including regular-file
-  homes and `rootsChanged` cache invalidation, writes,
-  changes both ways, persisted grant selection and stale descendant IDs through direct and symlink paths after deleting and recreating a directory),
-  import-time mirror selection (partial results, ties, official fallback, guest edits and deletion;
-  both Debian source URIs in the network-enabled test), manual preset changes on a running system
-  (exact matches, stale selections, custom contents, symlinks, deleted files and both Debian URIs),
-  verified, resumed and cancelled downloads (`file:` URLs and a local server), routes, low
-  ports, bugs injected through the test hooks killing only the guest process on both tiers, kill
-  reports (including an OOM from a cgroup `memory.max`), a guest crash reaching the kernel log, and
-  prompt marks (busybox ash's with root's shell set to `/bin/sh`, including the raw visible
-  path and the OSC title for a directory with a control character and a literal backslash), and a
-  new Alpine import logging in with bash (`newSystemsLogInWithBash`, its own store: the offline
-  install, the `/bin/sh` fallback, bash's marks and nested shells', root and `adduser`-copied
-  `.bash_profile`/`.bashrc` loading and ownership, and non-interactive `bash -lc` skipping
-  `.bashrc`), history recall with Up after killing Bash and restarting the guest machine in an
-  isolated store, and one-time Alpine bash startup seeding (`existingAlpineStoresSeedBashStartupFilesOnce`:
-  existing root and regular-account `.bashrc` preservation, account ownership and login loading,
-  missing-home safety, deletion persistence, symlinked `.profile` non-shadowing, and `/bin/sh`
-  accounts/stores). `newSystemsInstallProcpsOffline`
-  uses its own store and ash, omits a dependency to check failure/retry, retries in two concurrent
-  logins without repositories, runs ps/top/free/vmstat/uptime/pgrep, and checks that user removal
-  persists. `newSystemsInstallBubblewrapOffline` similarly uses its own store without bash/procps
-  or repositories, checks a missing libcap dependency, concurrent retries and user removal, and
-  runs root and unprivileged sandboxes with namespaces, read-only root and private tmpfs.
-  `newSystemsBootOpenRcBeforeLogin` removes the apk trust keys from a fresh store and retries
-  offline after restoring them. It checks the default runlevel, first-login osclock management,
-  world, cache cleanup and user removal. Two upgrade cases cover an older Alpine without login
-  caches and an existing dependency-only OpenRC installation with custom configuration.
-  `interruptedOpenRcSetupKeepsTheUpgradeRecoverable` restarts between apk transactions, repairs
-  a custom inittab from a login after verification fails, and finishes setup on the next start.
-  Both `downloadedDistributionsRun` and `debianImportsBothSourcesWithTheSelectedMirror` require
-  `network=true` and import the pinned Debian tarball (about 50 MB) into separate stores; `routesComeFromLinkProperties` has no
-  gate but fails without a default network with an IPv4 gateway.
-- The hooks need the debug variant (`test-hooks`) and `APPINE_TEST_HOOKS=1`, which the tests set
-  and never unset. The KDoc and README ask for runs on 4 KB and 16 KB-page arm64 emulators; CI does
-  not run the tests (they need KVM). Nothing here covers `Native.bklStall` (the stall itself is
-  tested in `hosts/cli`), terminal gestures, real IME UI or persisted grants end to end.
+### Terminal UI, input, rendering and shell integration
+
+- `TerminalInputTest` (27 cases; shell-free `VtView` in `LicensesActivity` with isolated store + capturing `VtView.Host`, plus one live `MainActivity` case):
+  - Paste safety: trailing-newline strip (`screenshots=true`), unsafe/empty remainders, live bracketed-paste mode, stale clicks after session switch, `finishComposingText` and `android.R.id.paste` safety, terminator confirmation;
+  - IME shadow buffer & composition: 6 `replaceText` cases gated on API >= 34 (immediate delivery, suggestion diffing, surrogate-pair code-point counting, Backspace/Enter/extra-key sync, unsafe replacement without premature delete, line-break confirmation), plus `setComposingRegion`/undo-commit/selection swipe-to-delete, CJK preedit after committed text, ordinary Chinese composition + Enter, surrounding-text deletion preserving preedit, `attach(null)` clearing preedit/blink;
+  - Mode 1004 focus: scroll preservation and 3-tab focus-out/in deduplication;
+  - Session state & keyboard hint: `VtSession.reset`, real console pump OSC 7501/9;4/133 expiry and error retention, queued foreground ordering, `finishIfRunning` dropping queued writes on hangup, `MainActivity` OSC 52 re-prompting across tab switch and stop/resume, `Settings.englishKeyboard` + `EditorInfo.hintLocales` (including password mode without `IME_FLAG_FORCE_ASCII`).
+- `TerminalResizeTest` (8 cases; isolated stores, shell-free `VtView`): 7 software `Bitmap.sameAs` preview/pending checks (queued full frame, subrow shrink, split DEC mode 2026, ordinary settle, 250 ms timeout, redraw replacement, detach cleanup) + `hardwareRecordingPopulatesAndRecoversAfterDiscard` (`RenderNode` recording, `discardDisplayLists()`, re-recording of viewport `rowNodes`).
+- `VtShellIntegrationTest` (5 cases; isolated Alpine stores): zsh `RPROMPT` (`k=r`) and multi-line `PS1`/`RPROMPT` (`k=c`) `promptClick` arrows; real login `ash` `promptClick` ignoring rows above resumed input after background output; two-phase frame capture (styled cells/search, DEC mode 2026 hold + incremental `dirty != DIRTY_FULL` / `rowCount < rows` release and burst frames, 400-chunk concurrent writer vs reader stress); cross-distro rc hooks (`.zshenv`, one-time Alpine `/etc/zsh/zshrc` and Debian `/etc/bash.bashrc` + `/etc/zsh/zshrc` respecting edits) and bash/ash multi-line `PS1` `k=c` marks; Alpine `20-wheel.conf` upgrade vs custom preservation, `doas -s` preserving `ENV`/marks, and overwritten ash `PS1` foreground-process fallback.
+- `ShellTitleTest` (2 cases; isolated Alpine stores): real login bash/ash OSC 2 directory restoration and Unicode/control paths; bash command titles, pipelines, literal/control text, exit-status preservation, history fallback (`bash`), `appine.bashrc` reloads; ash foreground-process fallback.
+- `TabListTest` (3 cases; no kernel): recycled row identity across removal/rebind, 50-tab bounded/scrollable dropdown revealing active tab, and preserved `EditText` IME focus during open/scroll/close.
+- `SearchExtraKeysInstrumentedTest` (2 cases; `LicensesActivity`): `SearchBarView`/`ExtraKeysView` focus routing, cursor/match keys, Ctrl suppression, ESC close without leaking to terminal, and `setEnglishKeyboard` updating `imeHintLocales`/`hintLocales`.
+
+### Browser, file import, diagnostics, privacy, run policy and licenses
+
+- `BrowserTest` (5 cases; isolated Alpine stores): custom `xdg-open`/symlink preservation, TTY-less root/`su` launch, refusal, surviving shell reloading replaced endpoint, raw socket auth/URL validation, 4–10 s silent-peer timeout, `tmux`/`screen` reattach and nesting (`network=true`), expired queued UI request cancellation, and `TerminalLinks.openBrowser` Custom Tab intent + `ActivityNotFoundException`.
+- `TerminalFilesTest` (10 cases; isolated Alpine stores): binary copy + collision numbering, `Documents` notification, publish-after-close and concurrent-name race, partial-copy cleanup on read/close failure, sanitization/empty files/escaped homes, refusing `/` or missing homes, guest read + shell-escaped `clipboardPaths`, `ImportBatch` staging leaving `Rootfs.access.write` unblocked while a provider waits and cancelling cleanly before publication, and locked `MainActivity` retaining pending picker selection across `recreate()`.
+- `DiagnosticsTest` (6 cases): `PendingLogSave` ViewModel retention across `SettingsActivity.recreate()`, single-use consumption and owner-finish deletion; save-dir isolation from share pruning and `DiagnosticProvider`; `DiagnosticFiles` byte limits and one-previous-run rotation; own-PID logcat filtering and bounded ZIP entry whitelist; read-only `ACTION_SEND` intent and non-exported `DiagnosticProvider` confinement; locked/stale callback rejection.
+- `PrivacyTest` (7 cases; no kernel/auth bypass): isolated-prefs privacy disabling file access (ignoring stale `file_access=true`, not restoring on disable); cold/recreated/resumed locked `LicensesActivity` staying `INVISIBLE` with `FLAG_SECURE` on activity/dialogs; `deferNextUnlock`; pause-visible vs stop-invisible; non-exported `NotificationActivity`/`ReportReceiver`; control actions as service `PendingIntent`s vs copy actions switching broadcast/activity by privacy mode; locked clipboard denial.
+- `RunPolicyTest` (6 cases; isolated prefs via `ContextWrapper`): legacy `keep_awake` migration, `nextRunPolicy`, `GuestActivity` fake-clock idle grace/failures/stale samples, `ConsoleTracker`/`sessionForKill` reused-console routing, `Notifications.listenEndpoint` formatting, and `Notifications.listenKey` uniqueness + live `NotificationManager` posting.
+- `LicenseTest` (2 cases; no kernel/store): `LicenseCatalog` uniqueness, readable assets and required notice text (Appine AGPL, Starnix, libghostty-vt, uucode/simdutf/Highway/Wuffs/translate-c/Zig, JetBrains Mono, Alpine minirootfs + all bundled packages with single `libncursesw`, AndroidX/biometric, rusqlite/SQLite, no proc-macros or Termux), plus `LicenseActivity` offline WebView reflow (`scrollWidth == innerWidth`, `16px`, JS off, network blocked) and scroll restoration across `recreate()`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- Developer/device test runs through `android/build`'s instrumentation runner; CI does not run these tests.
+- Developer/device runs via `android/build`'s `connectedDebugAndroidTest` task; CI does not run instrumentation tests (no KVM emulator).
 
 ### Outbound
 
-- `android/build` supplies the debug APK, test hooks, assets and local-server security configuration.
-- `android/native` exposes real kernel/store operations; the tests exercise the corresponding
-  `android/*` runtime modules and guest programs, with androidx.test runner/ext.junit.
+- `android/build`: debug APK (`test-hooks`), bundled assets (`rootfs.tgz`, `doas.apk`, `notices/`), debug network-security config for local HTTP tests.
+- `android/native` and runtime `android/*` modules (`setup`, `service`, `reports`, `settings`, `documents`, `terminal`, `tabbar`, `keys`, `file-import`, `privacy`, `licenses`, `vt`, `vtcore`, `vtview`, `vtrender`), plus `androidx.test`, JUnit4, `ActivityScenario` and `WindowInspector`.
 
 ## Invariants and gotchas
 
-- The instrumentation tests are not isolated from the app: they use its store, preferences and
-  saved tabs (a store switched to another distribution breaks the Alpine assertions). Root logs
-  in with bash on a store this version imported and with busybox ash on an older one, so
-  assertions on a command's output in a login go through `plain`, which drops control sequences
-  and CRs (bash puts its marks and bracketed paste right before the output).
-- Tests that require test hooks must use the debug build; successful API 34 runs do not
-  establish physical-device, real keyboard or 16 KB-page behavior.
-
-## Confirmed bugs / technical debt
-
-None.
+- Many tests share the app's real store, `settings` prefs, clipboard, or live `TerminalService` (`MachineTest`, `GpuTest.toggleRestartsKernel`, `BackupTest.serviceExportImportLifecycle*`, `PrivacyTest`, `DiagnosticsTest`, `TerminalInputTest.clipboardReadCanAskAgainAfterSwitchAndStop`). Switching the app store to Debian breaks `MachineTest`'s Alpine assertions; `TerminalInputTest.withFixture` requires privacy mode off so `LicensesActivity` is unlocked.
+- Root logs in with bash on current-build stores and busybox ash on older ones, so `MachineTest` strips OSC/CSI/CRs via `plain()`.
+- `MachineTest` bug-hook cases need the debug build (`test-hooks`) and set `APPINE_TEST_HOOKS=1` without unsetting it; `routesComeFromLinkProperties` fails without a default network carrying an IPv4 gateway; 6 `TerminalInputTest` `replaceText` cases skip below API 34.
+- No instrumentation test covers `Native.bklStall` (`harness/cli`), terminal touch/mouse gestures (`android/vtgestures`), real IME/Gboard UI, interactive SAF pickers, real biometrics, or persisted URI grants end to end.
 
 ## Open questions
 
@@ -194,10 +90,6 @@ None.
 
 ## To verify
 
-- Diagnostic exports passed six instrumentation cases and seven privacy cases on API 34;
-  debug/release assembly and lint passed. Manual checks covered authentication before picker
-  launch, saved ZIP integrity, picker cancellation cleanup, locked return without another prompt,
-  and process-death orphan cleanup. Real biometric devices, API 30 trace attachments
-  and 16 KB-page device behavior remain unverified.
-- The static browser launcher on Debian and a 16 KB-page device; current bridge tests use Alpine on API 34.
-- The complete test suite on a 16 KB-page image today.
+- Full `connectedDebugAndroidTest` suite on a 16 KB-page arm64 device/emulator (recent additions — including `MachineTest.degradedPerStartConfigAllowsExistingStoreToBoot`, `TerminalResizeTest.hardwareRecordingPopulatesAndRecoversAfterDiscard`, `VtShellIntegrationTest` Mode 2026 incremental checks, English-keyboard cases, and `BackupTest` `Notice.toast` checks — were compile/lint-checked or verified only on 4 KB-page API 34/36/37 targets).
+- Real biometric devices, API 30 diagnostic trace attachments, real vendor IME/CJK keyboards, interactive SAF backup pickers, and Debian `BrowserTest` / static browser launcher execution.
+- Live Android process force-stop + activity restoration (beyond `MachineTest.bashRecallsHistoryAfterForcedStop`, which keeps the instrumentation process alive).

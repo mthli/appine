@@ -1,7 +1,7 @@
 # engine/dbt-opt Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/engine/dbt-opt.md` for the paired decision history (not yet created; decisions from before the split remain in `.agents/decisions/engine/dbt.md`: D6, D18, D26–D28, and the fast-loop parts of D4, D7, D15 and D21).
+> See `.agents/decisions/engine/dbt-opt.md` for the paired decision history (decisions from before the split remain in `.agents/decisions/engine/dbt.md`: D6, D18, D26–D28, and the fast-loop parts of D4, D7, D15 and D21).
 >
 > Verified: 2026-12-04 (adversarial verification: 15 claims checked — 13 confirmed, 2 partial patched, 0 refuted)
 >

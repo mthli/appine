@@ -1,7 +1,7 @@
 # kernel/vdso Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/vdso.md` for the paired decision history (not yet created; pre-split decisions D2, D4 and the vDSO portion of D12 stay in `.agents/decisions/kernel/signal.md`).
+> See `.agents/decisions/kernel/vdso.md` for the paired decision history (pre-split decisions D2, D4 and the vDSO portion of D12 stay in `.agents/decisions/kernel/signal.md`).
 >
 > Verified: 2026-11-15 (split out of the kernel/signal full mapping of 2026-11-03; the boundary was checked against the source at the split)
 >

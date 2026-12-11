@@ -1,7 +1,7 @@
 # android/settings Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/settings.md` for the paired decision history (not yet created; decisions from before the split are D10–D12, D21–D23, D25, D26, D28, D31–D33, D35, D36, D38, D41, and the Settings halves of D1, D3, D9, D14 and D15 in `.agents/decisions/android/setup.md`).
+> See `.agents/decisions/android/settings.md` for the paired decision history (decisions from before the split are D10–D12, D21–D23, D25, D26, D28, D31–D33, D35, D36, D38, D41, and the Settings halves of D1, D3, D9, D14 and D15 in `.agents/decisions/android/setup.md`).
 >
 > Verified: 2026-11-21 (split out of the android/setup full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >

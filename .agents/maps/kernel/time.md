@@ -1,7 +1,7 @@
 # kernel/time Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/time.md` for the paired decision history (not yet created; decisions from before the split are D11, D15, D19, D25, D54 and the periodic-check part of D30 in `.agents/decisions/kernel/process.md`; the fast-path and deadline-handover contracts remain D6 and D52 there).
+> See `.agents/decisions/kernel/time.md` for the paired decision history (decisions from before the split are D11, D15, D19, D25, D54 and the periodic-check part of D30 in `.agents/decisions/kernel/process.md`; the fast-path and deadline-handover contracts remain D6 and D52 there).
 >
 > Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >

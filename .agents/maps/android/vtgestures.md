@@ -1,7 +1,7 @@
 # android/vtgestures Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/vtgestures.md` for the paired decision history (not yet created; decisions from before the split are D6, D11 and the gesture/selection/scrolling parts of D1 and D5 in `.agents/decisions/android/vtview.md`, and D25, D30, D31, D34, D40 and the gesture/selection/mouse/prompt-tap/scrolling parts of D7, D16, D17, D43, D46 and D48 in `.agents/decisions/android/terminal.md`).
+> See `.agents/decisions/android/vtgestures.md` for the paired decision history (decisions from before the split are D6, D11 and the gesture/selection/scrolling parts of D1 and D5 in `.agents/decisions/android/vtview.md`, and D25, D30, D31, D34, D40 and the gesture/selection/mouse/prompt-tap/scrolling parts of D7, D16, D17, D43, D46 and D48 in `.agents/decisions/android/terminal.md`).
 >
 > Verified: 2026-11-22 (split out of android/vtview, inherited from the android/terminal full mapping of 2026-11-11 and its later maintenance; the boundary was checked against the source at the split)
 

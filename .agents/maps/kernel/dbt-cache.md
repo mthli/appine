@@ -1,7 +1,7 @@
 # kernel/dbt-cache Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/dbt-cache.md` for the paired decision history (not yet created; decisions from before the split are D16–D21 in `.agents/decisions/kernel/mmu.md`).
+> See `.agents/decisions/kernel/dbt-cache.md` for the paired decision history (decisions from before the split are D16–D21 in `.agents/decisions/kernel/mmu.md`).
 >
 > Verified: 2026-12-04 (full mapping after split from kernel/mmu: 15 adversarial claims checked — 13 confirmed, 2 partial patched, 0 refuted, 0 confirmed bugs)
 >

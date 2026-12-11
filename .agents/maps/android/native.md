@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: backup cancel-flag handle table, `exportRootfs`, `importRootfsFd`, `validateBackupStore`, and `BackupProgress` ProGuard keep)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: noted kernel/store-host alongside kernel/store for host store/browse wrappers)
 
 ## Responsibilities
 
@@ -170,7 +170,7 @@ Nonblocking IPv4 TCP connects to loopback, checks `SO_ERROR`, sends token and UR
 
 ### Outbound
 
-- `appine_kernel` supplies machine, store/browse, routing and watchdog APIs.
+- `appine_kernel` supplies machine, store/browse (`kernel/store`, `kernel/store-host`), routing and watchdog APIs.
 - JNI/Binder, Unix fd passing, Vulkan, AHB and patched virglrenderer. The `android_os.c` shim reads options via `getenv` and logs WARN under `appine-venus`.
 - `MainApplication` calls `android/privacy` and `android/reports`. The browser peer is `android/service`.
 

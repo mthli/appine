@@ -1,7 +1,7 @@
 # android/tabbar Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/tabbar.md` for the paired decision history (not yet created; pre-split decisions D4, D18–D24, D27, the drawing half of D39, D51 and D54 stay in `.agents/decisions/android/terminal.md`).
+> See `.agents/decisions/android/tabbar.md` for the paired decision history (pre-split decisions D4, D18–D24, D27, the drawing half of D39, D51 and D54 stay in `.agents/decisions/android/terminal.md`).
 >
 > Verified: 2026-11-15 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
 >

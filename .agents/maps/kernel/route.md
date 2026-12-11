@@ -1,7 +1,7 @@
 # kernel/route Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/route.md` for the paired decision history (not yet created; decisions from before the split are D4 and the routing parts of D3, D9 and D12 in `.agents/decisions/kernel/net.md`).
+> See `.agents/decisions/kernel/route.md` for the paired decision history (decisions from before the split are D4 and the routing parts of D3, D9 and D12 in `.agents/decisions/kernel/net.md`).
 >
 > Verified: 2026-11-22 (split out of the kernel/net full mapping of 2026-11-11; the boundary was checked against the source at the split)
 >

@@ -1,7 +1,7 @@
 # android/licenses Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/licenses.md` for the paired decision history (not yet created; pre-split decisions D3, D4, D13, the license-page part of D50 and D55 stay in `.agents/decisions/android/terminal.md`; the newer offline-reader decision remains in bd580227 Decision 1 with its android/terminal tag until distilled).
+> See `.agents/decisions/android/licenses.md` for the paired decision history (pre-split decisions D3, D4, D13, the license-page part of D50 and D55 stay in `.agents/decisions/android/terminal.md`; the newer offline-reader decision remains in bd580227 Decision 1 with its android/terminal tag until distilled).
 >
 > Verified: 2026-11-14 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
 >

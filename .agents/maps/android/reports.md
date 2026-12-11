@@ -1,7 +1,7 @@
 # android/reports Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/reports.md` for the paired decision history (not yet created; decisions from before the split are D6, D24, D29, and the notification, report and diagnostic parts of D10, D14, D15, D18, D19, D21, D23, D28 and D32 in `.agents/decisions/android/service.md`).
+> See `.agents/decisions/android/reports.md` for the paired decision history (decisions from before the split are D6, D24, D29, and the notification, report and diagnostic parts of D10, D14, D15, D18, D19, D21, D23, D28 and D32 in `.agents/decisions/android/service.md`).
 >
 > Verified: 2026-11-21 (split out of the android/service full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >

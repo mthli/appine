@@ -1,7 +1,7 @@
 # android/privacy Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/privacy.md` for the paired decision history (not yet created; the pre-split boundary is D4 in `.agents/decisions/android/terminal.md`; privacy decisions not yet distilled into that snapshot remain in f61072f3 Decision 1 and c7309c0c Decision 3 with their android/terminal tags).
+> See `.agents/decisions/android/privacy.md` for the paired decision history (the pre-split boundary is D4 in `.agents/decisions/android/terminal.md`; privacy decisions not yet distilled into that snapshot remain in f61072f3 Decision 1 and c7309c0c Decision 3 with their android/terminal tags).
 >
 > Verified: 2026-11-14 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
 >

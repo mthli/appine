@@ -2,9 +2,9 @@
 
 > **Status**: Implemented (2026-12-07).
 >
-> **Scope**: Adding guest rootfs export and import actions to the Android Settings screen (`android/settings`) backed by streaming `.tar.gz` archive operations in `kernel/store`, `android/native`, `android/setup`, `android/service`, `android/privacy`, `android/documents`, and `android/terminal`.
+> **Scope**: Adding guest rootfs export and import actions to the Android Settings screen (`android/settings`) backed by streaming `.tar.gz` archive operations in `kernel/store-host` (on `kernel/store`), `android/native`, `android/setup`, `android/service`, `android/privacy`, `android/documents`, and `android/terminal`.
 >
-> **Key references**: `core/kernel/src/vfs/{store.rs,import.rs}`, `core/kernel/src/lib.rs`, `hosts/android/src/lib.rs`, `hosts/cli/src/main.rs`, `android/app/src/main/java/io/github/mthli/appine/{Native.kt,Rootfs.kt,TerminalService.kt,SettingsActivity.kt,MainActivity.kt,Privacy.kt,Documents.kt}`, and `.agents/maps/{kernel/store,android/native,android/setup,android/service,android/settings,android/privacy,android/documents}.md`.
+> **Key references**: `core/kernel/src/vfs/{store.rs,import.rs,export.rs}`, `core/kernel/src/lib.rs`, `hosts/android/src/lib.rs`, `hosts/cli/src/main.rs`, `android/app/src/main/java/io/github/mthli/appine/{Native.kt,Rootfs.kt,TerminalService.kt,SettingsActivity.kt,MainActivity.kt,Privacy.kt,Documents.kt}`, and `.agents/maps/{kernel/store,kernel/store-host,android/native,android/setup,android/service,android/settings,android/privacy,android/documents}.md`.
 
 ---
 
@@ -25,7 +25,7 @@
 
 ## Architecture by Module
 
-### 1. `kernel/store`: Streaming Export, Cancellable Import, and Validation
+### 1. `kernel/store-host` (on `kernel/store`): Streaming Export, Cancellable Import, and Validation
 
 Files: `core/kernel/src/vfs/export.rs` (new), `core/kernel/src/vfs/import.rs`, `core/kernel/src/vfs/store.rs`, `core/kernel/src/lib.rs`.
 
@@ -56,7 +56,7 @@ Extend `import_tar_gz` to accept a cancellation flag and a compressed-byte progr
 
 - Wrap the input `Read` in a counting reader before `GzDecoder` so progress tracks `(compressed_bytes_read, total_compressed_bytes)` smoothly without scanning the archive twice.
 - Check `cancel` in the entry loop and inside the 64 KiB file-copy loop, returning `Errno::ECANCELED` and rolling back the transaction plus unlinking created objects.
-- **Bug fix in `import_tar_gz`**: Reject tar directory entries whose path already resolves to a non-directory inode with `Errno::ENOTDIR` or `Errno::EEXIST` instead of mutating that inode's attributes (recorded in `.agents/maps/kernel/store.md`).
+- **Bug fix in `import_tar_gz`**: Reject tar directory entries whose path already resolves to a non-directory inode with `Errno::ENOTDIR` or `Errno::EEXIST` instead of mutating that inode's attributes (originally recorded in `.agents/maps/kernel/store.md`, now owned by `.agents/maps/kernel/store-host.md`).
 
 #### Store Validation (`validate_imported_store`)
 
@@ -236,7 +236,7 @@ System
 
 File: `hosts/cli/src/main.rs`.
 
-`appine-run` already provides `--rootfs <dir> --import <rootfs.tar.gz>`. Adding `--rootfs <dir> --export <rootfs.tar.gz>` takes minimal glue over `kernel/store`'s `export_tar_gz`, benefits desktop users, and enables fast host-side end-to-end export/import round-trip tests in `harness/cli`.
+`appine-run` already provides `--rootfs <dir> --import <rootfs.tar.gz>`. Adding `--rootfs <dir> --export <rootfs.tar.gz>` takes minimal glue over `kernel/store-host`'s `export_tar_gz`, benefits desktop users, and enables fast host-side end-to-end export/import round-trip tests in `harness/cli`.
 
 ---
 
@@ -257,7 +257,7 @@ File: `hosts/cli/src/main.rs`.
 
 ## Verification Plan
 
-### Rust Unit and Integration Tests (`kernel/store`, `harness/cli`)
+### Rust Unit and Integration Tests (`kernel/store-host`, `harness/cli`)
 
 - **Export/import round-trip**: Verify regular files, empty directories, permissions (setuid, setgid, `/tmp` `01777`), `uid`/`gid`, `mtime`, hardlinks (shared inode, single payload copy), symlinks, FIFOs, character/block devices, PAX xattrs (`user.*`, POSIX ACLs, `security.capability`), and CoW `shared` files.
 - **Exclusion rules**: Confirm `/run/*`, `/dev/shm/*`, `/tmp/*`, `/etc/appine/browser`, `/var/cache/apk/*`, and `/var/cache/apt/archives/*` contents are omitted while their directory entries and permissions survive, and `/var/cache/appine/*` is preserved.
@@ -275,7 +275,7 @@ File: `hosts/cli/src/main.rs`.
 
 ## Suggested Implementation Order
 
-1. **`kernel/store`**: Fix `import_tar_gz` directory-over-non-directory bug, add cancellation/progress hooks, implement `export_tar_gz` and `validate_imported_store`, and add unit tests (plus optional `appine-run --export`).
+1. **`kernel/store-host`**: Fix `import_tar_gz` directory-over-non-directory bug, add cancellation/progress hooks, implement `export_tar_gz` and `validate_imported_store`, and add unit tests (plus optional `appine-run --export`).
 2. **`android/native`**: Expose `newCancelFlag` / `cancelFlag` / `freeCancelFlag`, `exportRootfs`, `importRootfsFd`, and `validateBackupStore` over JNI.
 3. **`android/setup`**: Implement `Rootfs.exportBackup`, `Rootfs.importBackup`, and `Rootfs.recoverSwap` with JVM/instrumentation tests.
 4. **`android/service` and `android/privacy`**: Add `BackupJob` lifecycle, wake lock, notification id 1 progress/Cancel action, and `Purpose.EXPORT_BACKUP` fresh auth.

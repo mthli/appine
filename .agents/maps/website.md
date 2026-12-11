@@ -1,7 +1,7 @@
 # website Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/website.md` for the paired decision history (not yet created).
+> See `.agents/decisions/website.md` for the paired decision history.
 >
 > Verified: 2026-11-17 (three source-research concerns and nine independently checked claims; static checks passed, external release and visual checks remain below)
 >

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 3 research concerns; 9 claims checked by 2 independent verifiers — 8 confirmed and 1 partial, corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-25 (targeted verification since full mapping: native browse in `DocumentsProvider` callbacks maps `AccessDeniedException` to `SecurityException` and other non-`FileNotFoundException` `IOException`s to `IllegalStateException`)
+> Maintained: 2026-12-12 (targeted verification since full mapping: repointed host browse/readFile dependencies from kernel/store to kernel/store-host)
 
 ## Responsibilities
 
@@ -28,7 +28,7 @@ Root: `android/app/src/main/java/io/github/mthli/appine/Documents.kt` (and its `
 in `android/app/src/main/AndroidManifest.xml`).
 
 Outside the module: the store-side browse implementation, real-path confinement, collision
-numbering and ownership (`kernel/store`); the 2 s poll that delivers guest directory changes
+numbering and ownership (`kernel/store-host`); the 2 s poll that delivers guest directory changes
 (`android/service`); account resolution and the store lock (`android/setup`); JNI wrappers
 (`android/native`); `TerminalLinks` UI dispatch (`android/terminal`); terminal file import
 (`android/file-import`); privacy mode orchestration (`android/privacy`).
@@ -195,7 +195,7 @@ numbering and ownership (`kernel/store`); the 2 s poll that delivers guest direc
 
 ### Outbound
 
-- `android/native` -> `kernel/store`: `Native.browse*`, `Native.readFile`.
+- `android/native` -> `kernel/store-host`: `Native.browse*`, `Native.readFile`.
 - `android/setup`: `Rootfs` (`isReady`, `installed`, `store`, `access`, `loginAccount`).
 - `android/service`: `Settings` (`fileAccess`, `login`).
 - `android/terminal`: shared string/icon resources (`app_name`, `documents_home`,

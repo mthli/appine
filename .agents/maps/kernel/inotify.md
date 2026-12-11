@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 12 claims independently checked across watch identity and limits, queue delivery, open and exec lifetimes, overlay and host events)
 >
-> Maintained: 2026-11-30 (targeted verification since the full mapping covers Linux 6.12 FUSE create/open ordering and open descriptions on dentry invalidation)
+> Maintained: 2026-12-12 (targeted verification since the full mapping: repointed browse Change records dependency from kernel/store to kernel/store-host)
 
 ## Responsibilities
 
@@ -28,7 +28,7 @@ Outside the module: where the hooks are called — the file syscalls and renames
 opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kernel/fileio`, FUSE operations in `kernel/fuse`, cgroup2 file changes in
 `kernel/cgroup`; readiness, epoll and `O_ASYNC` of inotify fds (`kernel/poll`);
 `/proc/sys/fs/inotify/*` (`kernel/sysctl`) and the fdinfo text's place (`kernel/procfs`); the Files app's change list
-(`kernel/store`) and the machine's `store_changed`, which finds each kernel and takes its BKL
+(`kernel/store-host`) and the machine's `store_changed`, which finds each kernel and takes its BKL
 (`kernel/process`); overlay node lifetime and the sweep that keeps watched nodes (`kernel/overlay`).
 
 ## Key types
@@ -199,7 +199,7 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
 
 - `kernel/vfs`: `Node`, path resolution (`read_path`, `watched_at`'s second walk), overlay and
   FUSE keys; `kernel/files`: `OpenFile`; `kernel/fileio`: `host_unshared`.
-- `kernel/store`: the `Change` records of the browse API.
+- `kernel/store-host`: the `Change` records of the browse API.
 - Credentials supply the final `MAY_READ` check on store, overlay and FUSE targets.
 - The kernel's wake objects (`request_wake_object`).
 

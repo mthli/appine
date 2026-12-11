@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/terminal full mapping of 2026-11-14; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-24 (targeted verification only since the full mapping; latest change: cancel blocked provider reads and publish staged files only into the original rootfs generation)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: repointed host browse import publication to kernel/store-host + kernel/store)
 
 ## Responsibilities
 
@@ -67,7 +67,7 @@ remain `android/terminal`; the import button belongs to `android/tabbar`.
 - ContentResolver supplies Android document streams; `android/setup` resolves accounts and
   holds the Rootfs store read lock. `android/documents` supplies naming/path helpers and
   `dirsChanged` notifications.
-- `android/native` supplies the staging fd and publishes the completed file through `kernel/store`.
+- `android/native` supplies the staging fd and publishes the completed file through `kernel/store-host` and `kernel/store`.
 - `android/terminal` supplies localized resources and privacy-protected presentation.
 
 ## Invariants and gotchas

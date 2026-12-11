@@ -1,9 +1,11 @@
 # kernel/bug Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/bug.md` for the paired decision history (not yet created; decisions from before the split are D29, D38, D56, and the bug-containment, watchdog and test-hook parts of D14, D18 and D53 in `.agents/decisions/kernel/process.md`).
+> See `.agents/decisions/kernel/bug.md` for the paired decision history (decisions from before the split are D29, D38, D56, and the bug-containment, watchdog and test-hook parts of D14, D18 and D53 in `.agents/decisions/kernel/process.md`).
 >
 > Verified: 2026-11-21 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
+>
+> Maintained: 2026-12-12 (targeted verification only since the split; latest change: repointed host-call inbound dependency from kernel/store to kernel/store-host)
 
 ## Responsibilities
 
@@ -136,7 +138,7 @@ host polling, in-tab messages and notifications (`android/service`, `android/rep
 - `kernel/boot` (`Machine::start` starts `Watchdog`, `Drop for Machine` stops it last,
   `bug::host_call` wraps host calls).
 - `kernel/time` (timer thread uses `bug::catch` and `bug::kill_process`), `kernel/oom`
-  (`bug::record_kill`), `kernel/store` (`bug::catch`), `kernel/net` (`host_refuses_tcp_filters`).
+  (`bug::record_kill`), `kernel/store-host` (`bug::host_call`), `kernel/net` (`host_refuses_tcp_filters`).
 - Hosts (`android/native`, `android/service`, `android/reports`, `harness/cli`): `take_kills`,
   `stall`, `install_panic_hook`.
 

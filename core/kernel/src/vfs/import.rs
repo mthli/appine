@@ -1,4 +1,4 @@
-//! Imports a rootfs tar.gz into the inode store (the android/setup map).
+//! Imports a rootfs tar.gz into the inode store (the kernel/store-host and android/setup maps).
 //!
 //! The whole import is done in one transaction, keeping permission bits (setuid included),
 //! owners, mtimes, symlinks and hardlinks. Paths are resolved only in the store's namespace, so

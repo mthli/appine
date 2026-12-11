@@ -1,5 +1,5 @@
 //! Streams a rootfs backup as a PAX `.tar.gz` archive and validates imported stores (the
-//! `kernel/store` map).
+//! `kernel/store-host` map).
 //!
 //! Export walks reachable persistent `dentries` depth-first from `ROOT` in deterministic
 //! `ORDER BY name` order inside a single read snapshot, skipping transient runtime directories'
