@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/fuse.md` for the paired decision history.
 >
 > Verified: 2026-12-12 (full refresh: 16 adversarial claims checked by independent verifier — 16 confirmed, 0 partial, 0 refuted; 2 confirmed source bugs and protocol debt recorded below)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: readdir bounds/termination handling and zero-byte notify::STORE FillPages resizing)
 
 ## Responsibilities
 
@@ -130,10 +132,11 @@ validates framing before consuming.
   ID and ignores flags) forget the name, stale parent attrs, disconnect matching open descriptions
   (`dentry_unlinked`), and return `Ok(())` even if absent.
 - `STORE`: validates `data.len() == size`, `offset + size` overflow (`EINVAL`), and node existence
-  (`ENOENT`), extending `attr.size` if `end > attr.size`. With live `FillPages` and `size > 0`,
-  `notify_store` advances generation, fills complete cold pages and EOF tails, updates partial
-  materialized pages and clean baselines, leaves partial cold pages cold, and invalidates
-  overlapping Tier 1 executable code when materialized pages change.
+  (`ENOENT`). With live `FillPages`, calls `notify_store` before updating `attr.size` when
+  `end > attr.size`: zero-byte stores past EOF resize `FillPages` and return `Ok(false)` without
+  code invalidation; nonempty stores also advance generation, fill complete cold pages and EOF
+  tails, update partial materialized pages and clean baselines, leave partial cold pages cold, and
+  invalidate overlapping Tier 1 executable code when materialized pages change.
 - `POLL` returns `Ok(())`; `RETRIEVE` returns `ENOSYS`; unknown codes return `EINVAL`. Guest
   inotify events originate at syscall level.
 
@@ -263,10 +266,12 @@ nonempty writes it clears privileges before `with_io`, then under `with_io` fetc
 unless `no::LSEEK`, falling back to data-to-EOF / hole-at-EOF (`ENXIO` for `< 0` or `>= EOF`).
 Negative result or overflow gives `EINVAL`.
 
-`READDIR` fetches 4 KiB pages from offset 0 until empty reply, rejecting empty, `/`-containing,
-truncated, or >1024-byte names (`EIO`), caching the full `Vec<DirEntry>` per description.
-Directory `lseek` uses cached size or handle-free `getattr` (never `FUSE_LSEEK`); seeking to 0
-clears cached entries.
+`READDIR` fetches 4 KiB pages from offset 0 until an empty reply or a page yielding no complete
+entry, matching Linux `parse_dirfile`: rejecting empty, `/`-containing, or >1024-byte names
+(`EIO`), breaking cleanly on trailing incomplete headers (<24 B) or records whose 8-byte-aligned
+size exceeds remaining bytes, and caching the full `Vec<DirEntry>` per description. Directory
+`lseek` uses cached size or handle-free `getattr` (never `FUSE_LSEEK`); seeking to 0 clears cached
+entries.
 
 `write_sync` sends `FUSE_FSYNC` for `O_SYNC`/`O_DSYNC`/`RWF_SYNC`/`RWF_DSYNC` regular writes
 (`sync_handle` ignores `ENOSYS`). `fsync` writes back the whole inode before `FSYNC`; directories
@@ -425,12 +430,6 @@ with `ECONNABORTED`, and wakes `readers`, `answers`, and `wake::LOCK`.
   `COPY_FILE_RANGE`, `TMPFILE`, `READDIRPLUS`, passthrough backing, and `notify::RETRIEVE`.
 - First `getdents64` reads the entire directory before returning entries; memory and initial
   latency grow with listing size.
-- `vfs::fuse::readdir` silently ignores trailing incomplete headers (<24 B), leaves `offset`
-  unchanged on a nonempty reply containing no complete entry (risking an infinite loop), and
-  advances `at` by `(24 + namelen).next_multiple_of(8)` without checking `reply.len()`, so an
-  unpadded final entry causes `reply.len() - at` to underflow/panic on the next loop check.
-- Zero-byte `notify::STORE` past cached EOF extends `attr.size` while its `size > 0` guard skips
-  resizing live `FillPages`, leaving existing mappings at the old EOF.
 
 ## Open questions
 

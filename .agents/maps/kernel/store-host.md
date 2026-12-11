@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/store-host.md` for the paired decision history (not yet created; decisions from before the split are D9, D18, D21, D33, and the host-wrapper/import/browse parts of D10, D13, D17, D19, D25 and D32 in `.agents/decisions/kernel/store.md`).
 >
 > Verified: 2026-12-12 (15 adversarial claims across import, backup export/validation, browse, lib.rs wrappers, and split boundary: 15 confirmed, 0 partial, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: ExportReport::entries counts only written non-PAX archive entries separately from progress.done)
 
 ## Responsibilities
 
@@ -102,9 +104,9 @@ callers (`android/native`, `android/setup`, `android/documents`, `android/file-i
     over `GzEncoder` (level 3) over `CountingWriter`. Emits `./` (`ROOT`) first, then walks reachable
     persistent `dentries` depth-first (`store.readdir`, `ORDER BY name`).
   - **Exclusions**: skips `/etc/appine/browser` (when `S_IFREG`) and all `S_IFSOCK` nodes (still
-    calling `advance_entry`). Emits directory nodes without recursing into `/run`, `/dev/shm`, `/tmp`,
-    or `/var/cache/apk`. For `/var/cache/apt/archives`, emits the dir and empty `partial/` if present
-    as `S_IFDIR`; keeps `/var/cache/appine/` intact.
+    calling `advance_entry` without incrementing `written_entries`). Emits directory nodes without
+    recursing into `/run`, `/dev/shm`, `/tmp`, or `/var/cache/apk`. For `/var/cache/apt/archives`,
+    emits the dir and empty `partial/` if present as `S_IFDIR`; keeps `/var/cache/appine/` intact.
   - **Non-directories**: tracks `nlink > 1` inodes in `hardlinks`, emitting secondary hits as
     `EntryType::Link` to the first path (no xattrs/payload). Regular files open via
     `open_object_readonly` (no legacy `atime_ns` backfill), stat via `stat_open`, and stream in
@@ -116,9 +118,11 @@ callers (`android/native`, `android/setup`, `android/documents`, `android/file-i
     or rejected by ustar (using sanitized `fallback_ustar_name` or `"pax"`), `uid`/`gid > 0o777_7777`
     or `size`/`mtime > 0o777_7777_7777` (zeroing ustar), or any xattr from `list_xattr`/`get_xattr`
     (ignoring `ENODATA`) is emitted as `SCHILY.xattr.*`.
-  - **Progress**: `ProgressTracker` reports `(done.min(total), total, bytes)` at most every `50`
-    entries or `256 KiB` compressed bytes, checks `cancel` before finishing, flushes tar/gzip/writer,
-    and emits `(total, total, final_bytes)` (`total = initial_total.max(done)`).
+  - **Progress & report**: `ProgressTracker` reports `(done.min(total), total, bytes)` at most every
+    `50` entries or `256 KiB` compressed bytes, checks `cancel` before finishing, flushes
+    tar/gzip/writer, and emits `(total, total, final_bytes)` (`total = initial_total.max(done)`).
+    `ExportReport::entries` returns `Exporter::written_entries`, incremented only when a non-PAX
+    entry is appended to `tar::Builder`.
 
 ### Backup store validation
 
@@ -241,9 +245,7 @@ callers (`android/native`, `android/setup`, `android/documents`, `android/file-i
 
 ## Confirmed bugs / technical debt
 
-- **`ExportReport::entries` overcounts skipped entries:** returns `progress.done` rather than actual
-  written archive entries, overcounting skipped regular `/etc/appine/browser` and `S_IFSOCK` entries
-  (diverging from its doc comment).
+- None.
 
 ## Open questions
 

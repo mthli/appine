@@ -2131,8 +2131,8 @@ impl Tty {
     pub fn start_output(&mut self) {
         if self.tco_stopped {
             self.tco_stopped = false;
-            self.start();
         }
+        self.start();
     }
 
     /// Stops the slave's output (^S, Linux's `__stop_tty`; `pty_stop` reports STOP).
@@ -2901,6 +2901,44 @@ mod tests {
         assert!(!t.has_output());
         t.start_output();
         assert!(t.output_room() > 0);
+    }
+
+    #[test]
+    fn tcoon_restarts_xoff_stopped_output_and_tcooff_ignores_xon() {
+        let mut t = Tty::new(0);
+        t.packet = true;
+
+        // ^S stops output and defers echoes; TCOON (start_output) restarts it, emits
+        // TIOCPKT_START, and flushes deferred echoes.
+        t.write_input(b"\x13");
+        assert_eq!(t.output_room(), 0);
+        assert!(t.output.state.lock().unwrap().stopped);
+        assert_eq!(t.take_pktstatus(), Some(pkt::STOP));
+        t.write_input(b"hi");
+        assert!(!t.has_output());
+        t.start_output();
+        assert!(t.output_room() > 0);
+        assert!(!t.output.state.lock().unwrap().stopped);
+        assert_eq!(t.take_pktstatus(), Some(pkt::START));
+        assert_eq!(t.take_output(16), b"hi");
+        // Calling TCOON while already running is a no-op.
+        t.start_output();
+        assert_eq!(t.take_pktstatus(), None);
+
+        // TCOOFF + ^Q keeps output stopped and echoes deferred until TCOON.
+        t.stop_output();
+        assert_eq!(t.output_room(), 0);
+        assert!(t.output.state.lock().unwrap().stopped);
+        assert_eq!(t.take_pktstatus(), Some(pkt::STOP));
+        t.write_input(b"z\x11");
+        assert_eq!(t.output_room(), 0);
+        assert!(!t.has_output());
+        assert_eq!(t.take_pktstatus(), None);
+        t.start_output();
+        assert!(t.output_room() > 0);
+        assert!(!t.output.state.lock().unwrap().stopped);
+        assert_eq!(t.take_pktstatus(), Some(pkt::START));
+        assert_eq!(t.take_output(16), b"z");
     }
 
     #[test]

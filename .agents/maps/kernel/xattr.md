@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/xattr.md` for the paired decision history (decisions from before the split are D38 and D50 in `.agents/decisions/kernel/vfs.md`).
 >
 > Verified: 2026-12-12 (full source-verified refresh across syscall/xattr.rs, vfs/acl.rs and cred.rs; 10/10 adversarial claims confirmed, 1 bug recorded)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: CAP_SETFCAP enforcement in permission and pre-copy-up validation for security.capability)
 
 ## Responsibilities
 
@@ -55,8 +57,8 @@ syscalls (#463–#466) are intentionally not implemented.
   `E2BIG` on write.
 - `reply` returns the full length when `size == 0` without touching the user buffer, `ERANGE` when
   `0 < size < data.len()`, and otherwise writes `data` and returns `data.len()`.
-- `permission` (store/overlay writes after `EROFS` — before and after copy-up on overlay — plus
-  store/overlay/pseudo reads):
+- `permission` (store/overlay writes after `EROFS` — before copy-up on overlay in `setxattr`, and
+  before and after copy-up in `removexattr` — plus store/overlay/pseudo reads):
   - writes and removals reject inodes carrying `inode_flags::PROTECTED` (`FS_IMMUTABLE_FL` or
     `FS_APPEND_FL`) with `EPERM` (reads, listings, and internal store copy-up/ACL inheritance are
     unaffected);
@@ -65,8 +67,8 @@ syscalls (#463–#466) are intentionally not implemented.
   - `user.*` is restricted to regular files and directories (else `EPERM` on write, `ENODATA` on
     read), requires `cred.owns(st)` to write on a sticky directory (`EPERM`), and requires
     `MAY_WRITE` or `MAY_READ` via `cred.permission`;
-  - `security.*` other than `security.capability` requires `CAP_SYS_ADMIN` on write (`EPERM`);
-    reads are unrestricted;
+  - `security.capability` writes and removals require `cred.capable_wrt(&st, CAP_SETFCAP)`
+    (`EPERM`); other `security.*` writes require `CAP_SYS_ADMIN` (`EPERM`); reads are unrestricted;
   - `system.*` writes require `cred.owns(st)` (owner or `CAP_FOWNER`, `EPERM`); reads are
     unrestricted.
 
@@ -110,14 +112,18 @@ syscalls (#463–#466) are intentionally not implemented.
 
 ### `security.capability`
 
-- On `setxattr` with `size > 0`, `FileCaps::valid_xattr` requires a 20-byte v2 or 24-byte v3 header
-  (checking revision under `VFS_CAP_REVISION_MASK`), else `EINVAL`; the writer needs
-  `cred.capable_wrt(&st, CAP_SETFCAP)` (`EPERM`). `FileCaps::xattr_to_store` keeps v2 as-is when the
-  writer holds `CAP_SETFCAP` in the initial user namespace, and otherwise stores v3 with the kernel
-  ID of uid 0 (for v2) or the supplied rootid (for v3), returning `EINVAL` if unmapped. A
-  zero-length write skips validation and `CAP_SETFCAP` and is stored empty, causing later reads to
+- On `setxattr`, after checking `inode_flags::PROTECTED` (`EPERM`), non-empty values first pass
+  `FileCaps::valid_xattr` (a 20-byte v2 or 24-byte v3 header checking revision under
+  `VFS_CAP_REVISION_MASK`, else `EINVAL` before `CAP_SETFCAP` and before overlay copy-up).
+  `permission` then enforces `cred.capable_wrt(&st, CAP_SETFCAP)` (`EPERM`) for both empty and
+  non-empty writes (and before overlay copy-up). For non-empty values, `FileCaps::xattr_to_store`
+  keeps v2 as-is when the writer holds `CAP_SETFCAP` in the initial user namespace, and otherwise
+  stores v3 with the kernel ID of uid 0 (for v2) or the supplied rootid (for v3), returning
+  `EINVAL` if unmapped (also before overlay copy-up). A zero-length write by a caller holding
+  `CAP_SETFCAP` over the inode skips header conversion and is stored empty, causing later reads to
   fail with `EINVAL`.
-- On `removexattr`, `security.capability` requires `cred.capable_wrt(&st, CAP_SETFCAP)` (`EPERM`).
+- On `removexattr`, `permission` enforces `cred.capable_wrt(&st, CAP_SETFCAP)` (`EPERM`) before
+  overlay copy-up.
 - On `getxattr`, `FileCaps::xattr_for_reader` returns v3 with the mapped rootid when the stored root
   maps to a nonzero UID in the reader's user namespace, v2 when `cred.root_owns(root)`, `EOVERFLOW`
   otherwise, or `EINVAL` if stored bytes are neither valid v2 nor v3.
@@ -125,9 +131,13 @@ syscalls (#463–#466) are intentionally not implemented.
 ### Filesystem routing and notifications
 
 - **Overlay**: `readable_ino` reads `ovl.node(o).real()` and rejects private overlay xattrs
-  (`is_private_xattr`) with `EOPNOTSUPP`; `listxattr` filters them out. `writable_ino` checks
-  `EROFS`, rejects private overlay xattrs (`EOPNOTSUPP`), checks `permission` on `real`, and runs
-  `copy_up(..., CopyUp::All)` before modifying the upper inode.
+  (`is_private_xattr`) with `EOPNOTSUPP`; `listxattr` filters them out. `setxattr` checks `EROFS`,
+  resolves `real` via `readable_ino`, rejects `PROTECTED` inodes (`EPERM`), validates non-empty
+  `security.capability` headers (`valid_xattr`), checks `permission` on `real`, converts non-empty
+  `security.capability` via `xattr_to_store`, and only then runs `copy_up(..., CopyUp::All)`.
+  `writable_ino` (used by `removexattr` and `change_acl`) checks `EROFS`, rejects private overlay
+  xattrs (`EOPNOTSUPP`), checks `permission` on `real`, and runs `copy_up(..., CopyUp::All)` before
+  modifying the upper inode.
 - **FUSE**: `getxattr` checks `fuse::xattr_permission(..., false)` and clamps `size` to 64 KiB;
   `listxattr` checks `vfs.fuse_permission(..., 0)`, clamps `size` to 64 KiB, and forwards the
   daemon's raw list without filtering `trusted.*`. `fuse_change` checks `EROFS` and
@@ -179,10 +189,6 @@ syscalls (#463–#466) are intentionally not implemented.
 
 ## Confirmed bugs / technical debt
 
-- **Unprivileged zero-length `security.capability` write:** `setxattr` on `security.capability`
-  with `size == 0` bypasses both `CAP_SYS_ADMIN` (exempted in `permission`) and `CAP_SETFCAP`
-  (checked only when `size > 0`), allowing unprivileged callers to overwrite `security.capability`
-  with an empty value that reads back as `EINVAL`.
 - **FUSE `security.capability` is not namespaced:** `fuse_change` forwards `security.capability`
   bytes unchanged to the FUSE daemon rather than running `cap_convert_nscap` first.
 

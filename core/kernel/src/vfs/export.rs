@@ -120,6 +120,7 @@ pub fn export_tar_gz(
             builder: tar::Builder::new(gz),
             hardlinks: HashMap::new(),
             cancel,
+            written_entries: 0,
             progress: ProgressTracker {
                 total: total_entries,
                 done: 0,
@@ -155,7 +156,7 @@ pub fn export_tar_gz(
             .map_err(|e| export_io_err(e, cancel))?;
 
         let final_bytes = written.get();
-        let entries = exporter.progress.done;
+        let entries = exporter.written_entries;
         exporter.progress.finish(final_bytes);
         Ok(ExportReport {
             entries,
@@ -286,6 +287,7 @@ struct Exporter<'a, W: Write, F> {
     builder: tar::Builder<GzEncoder<CountingWriter<W>>>,
     hardlinks: HashMap<Ino, Vec<u8>>,
     cancel: &'a AtomicBool,
+    written_entries: u64,
     progress: ProgressTracker<F>,
 }
 
@@ -417,6 +419,7 @@ impl<W: Write, F: FnMut(u64, u64, u64)> Exporter<'_, W, F> {
         if reader.remaining != 0 {
             return Err(Errno::EIO);
         }
+        self.written_entries += 1;
         Ok(())
     }
 
@@ -432,7 +435,9 @@ impl<W: Write, F: FnMut(u64, u64, u64)> Exporter<'_, W, F> {
         let header = self.build_header_and_pax(st, path, entry_type, 0, link_target, &xattrs)?;
         self.builder
             .append(&header, io::empty())
-            .map_err(|e| export_io_err(e, self.cancel))
+            .map_err(|e| export_io_err(e, self.cancel))?;
+        self.written_entries += 1;
+        Ok(())
     }
 
     fn append_hardlink(&mut self, st: &Stat, path: &[u8], target: &[u8]) -> Result<(), Errno> {
@@ -440,7 +445,9 @@ impl<W: Write, F: FnMut(u64, u64, u64)> Exporter<'_, W, F> {
             self.build_header_and_pax(st, path, tar::EntryType::Link, 0, Some(target), &[])?;
         self.builder
             .append(&header, io::empty())
-            .map_err(|e| export_io_err(e, self.cancel))
+            .map_err(|e| export_io_err(e, self.cancel))?;
+        self.written_entries += 1;
+        Ok(())
     }
 
     fn build_header_and_pax(
@@ -765,6 +772,17 @@ mod tests {
         ino
     }
 
+    fn count_tar_entries(archive: &[u8]) -> u64 {
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+        let mut count = 0u64;
+        for entry in tar.entries().unwrap() {
+            let entry = entry.unwrap();
+            assert_ne!(entry.header().entry_type(), tar::EntryType::XHeader);
+            count += 1;
+        }
+        count
+    }
+
     #[test]
     fn round_trips_files_metadata_links_devices_xattrs_and_cow_shared() {
         let src_dir = temp_store_dir("roundtrip-src");
@@ -870,6 +888,7 @@ mod tests {
         })
         .unwrap();
         assert!(report.entries > 0);
+        assert_eq!(report.entries, count_tar_entries(&archive));
         assert_eq!(report.bytes, archive.len() as u64);
         assert!(!progress_calls.is_empty());
         let last = progress_calls.last().copied().unwrap();
@@ -967,6 +986,9 @@ mod tests {
         let dev = store.mkdir(ROOT, b"dev", 0o755, 0, 0).unwrap();
         let shm = store.mkdir(dev, b"shm", 0o1777, 0, 0).unwrap();
         write_reg(&store, shm, b"seg", 0o600, 0, 0, b"shm");
+        store
+            .mknod(dev, b"skip.sock", mode::S_IFSOCK | 0o755, 0, 0, 0)
+            .unwrap();
 
         let tmp = store.mkdir(ROOT, b"tmp", 0o1777, 0, 0).unwrap();
         write_reg(&store, tmp, b"scratch", 0o644, 0, 0, b"tmp");
@@ -1001,7 +1023,17 @@ mod tests {
 
         let mut archive = Vec::new();
         let cancel = AtomicBool::new(false);
-        export_tar_gz(&store, &mut archive, &cancel, |_, _, _| {}).unwrap();
+        let mut progress_calls = Vec::new();
+        let report = export_tar_gz(&store, &mut archive, &cancel, |done, total, bytes| {
+            progress_calls.push((done, total, bytes));
+        })
+        .unwrap();
+        assert_eq!(report.entries, 16);
+        assert_eq!(report.entries, count_tar_entries(&archive));
+        assert_eq!(report.bytes, archive.len() as u64);
+        let last = progress_calls.last().copied().unwrap();
+        assert_eq!(last.0, last.1);
+        assert_eq!(last.2, archive.len() as u64);
 
         let dst = Store::create(&dst_dir).unwrap();
         import_tar_gz(&dst, &archive[..]).unwrap();
@@ -1032,11 +1064,12 @@ mod tests {
         );
         assert!(dst.readdir(children[0].ino).unwrap().is_empty());
 
-        // /etc/appine/browser omitted, sibling kept
+        // /etc/appine/browser and S_IFSOCK omitted, sibling kept
         assert_eq!(
             browse::resolve(&dst, b"/etc/appine/browser"),
             Err(Errno::ENOENT)
         );
+        assert_eq!(browse::resolve(&dst, b"/dev/skip.sock"), Err(Errno::ENOENT));
         assert!(browse::resolve(&dst, b"/etc/appine/keep").is_ok());
 
         // /var/cache/appine/doas.apk preserved

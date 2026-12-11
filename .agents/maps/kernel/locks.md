@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/locks.md` for the paired decision history (decisions from before the split are D12, D43 and the lock-range half of D25 in `.agents/decisions/kernel/vfs.md`).
 >
 > Verified: 2026-12-12 (full source-verified refresh across locks.rs, syscall/lease.rs, syscall/fs.rs and fd.rs; 9 confirmed, 1 partial applied)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Locks::deadlock traverses only POSIX owners and inspects all conflicting POSIX holders)
 
 ## Responsibilities
 
@@ -106,9 +108,9 @@ fdinfo callers (`kernel/procfs`); `/proc/sys/fs/lease-break-time` (`kernel/sysct
 - `F_GETLK`/`F_OFD_GETLK` returns the first conflicting lock (translating positive `l_pid` through
   `cx.pid_out`), or overwrites only `l_type = F_UNLCK` when none conflicts.
 - `F_SETLKW`/`F_OFD_SETLKW` runs `Locks::deadlock` for POSIX requests only (`EDEADLK`; DFS over
-  `waiters` via each waiter's first conflicting lock), registers a `Waiter`, and waits on
-  `wake::LOCK` (`ERESTARTSYS` on signal), clearing its waiter entry on acquisition, deadlock, or
-  error.
+  POSIX `waiters` via all conflicting live `Owner::Posix` locks, excluding `Owner::Ofd`),
+  registers a `Waiter`, and waits on `wake::LOCK` (`ERESTARTSYS` on signal), clearing its waiter
+  entry on acquisition, deadlock, or error.
 - Closing any non-`O_PATH` fd in an `FdTable` calls `locks::closed` (which short-circuits when
   `by_key` is empty and exits early once `by_key` empties) to drop all POSIX locks of that table on
   those keys. Cloning/unsharing an `FdTable` (`fork`, `clone` without `CLONE_FILES`, `unshare`, or
@@ -187,16 +189,12 @@ fdinfo callers (`kernel/procfs`); `/proc/sys/fs/lease-break-time` (`kernel/sysct
 - `lease::break_leases` may release the BKL while holding a looked-up overlay node; opens and
   truncations pin the overlay node with `overlay::Hold::new(o)` across `break_leases`, sit outside
   `kernel/overlay`'s `waits_on_files_only` sweep constraint, and break leases before copy-up.
-- `Locks::deadlock` walks `waiters` even across OFD waiters (which Linux excludes) and inspects
-  only the first conflicting lock (`conflict_ref`) per waiter.
 - `flock` checks `LockKey::of` before validating `op`, so an invalid `op` on a lock-key-less fd
   (such as an eventfd) returns `0` instead of `EINVAL`.
 
 ## Confirmed bugs / technical debt
 
-- **Deadlock traversal differs slightly from Linux:** `Locks::deadlock` can traverse through OFD
-  waiters (Linux excludes them) and inspects only the first conflicting lock per waiter rather than
-  all conflicting locks.
+- None recorded.
 
 ## Open questions
 

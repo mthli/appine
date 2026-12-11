@@ -811,16 +811,19 @@ impl Loops {
             .is_some_and(|d| !path.starts_with(b"loop/") || d.borrow().backing.is_some())
     }
 
-    /// The content of a file under `/sys/block/loop<n>` (paths as in the procfs map's sysfs
-    /// table), as the block layer and the loop driver show them; None for a directory or a file
-    /// that does not exist.
-    pub(crate) fn sysfs_read(&self, n: u32, path: &[u8]) -> Option<String> {
-        if !self.sysfs_exists(n, path) {
-            return None;
+    /// The content of a file under `/sys/block/loop<n>` (paths as in the sysfs table), as the
+    /// block layer and the loop driver show them; `EISDIR` for a directory and `ENOENT` when the
+    /// device or attribute is absent (removed or unbound).
+    pub(crate) fn sysfs_read(&self, n: u32, path: &[u8]) -> Result<String, Errno> {
+        if path.is_empty() || path.ends_with(b"/") {
+            return Err(Errno::EISDIR);
         }
-        let l = self.devices.get(&n)?.borrow();
+        if !self.sysfs_exists(n, path) {
+            return Err(Errno::ENOENT);
+        }
+        let l = self.devices.get(&n).ok_or(Errno::ENOENT)?.borrow();
         let bs = l.block_size;
-        Some(match path {
+        Ok(match path {
             b"dev" => format!("{LOOP_MAJOR}:{n}\n"),
             b"ro" => format!("{}\n", u8::from(l.read_only())),
             b"size" => format!("{}\n", l.size >> 9),
@@ -837,7 +840,7 @@ impl Loops {
             b"queue/rq_affinity" => "1\n".to_owned(),
             // The path the backing file was opened by, as d_path shows it
             b"loop/backing_file" => {
-                let backing = l.backing.as_ref()?.borrow();
+                let backing = l.backing.as_ref().ok_or(Errno::ENOENT)?.borrow();
                 let p = backing.path.as_deref().unwrap_or(b"");
                 format!("{}\n", String::from_utf8_lossy(p))
             }
@@ -846,7 +849,7 @@ impl Loops {
             b"loop/autoclear" => format!("{}\n", u8::from(l.flags & LO_FLAGS_AUTOCLEAR != 0)),
             b"loop/partscan" => format!("{}\n", u8::from(l.flags & LO_FLAGS_PARTSCAN != 0)),
             b"loop/dio" => "0\n".to_owned(),
-            _ => return None,
+            _ => return Err(Errno::ENOENT),
         })
     }
 

@@ -3312,7 +3312,7 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             }
             format!("MAJOR={LOOP_MAJOR}\nMINOR={n}\nDEVNAME=loop{n}\nDEVTYPE=disk\n")
         }
-        SysBlock(n, path) => ps.k.loops.sysfs_read(*n, path).ok_or(Errno::EISDIR)?,
+        SysBlock(n, path) => ps.k.loops.sysfs_read(*n, path)?,
         NetConf(v6, dir, name, net) => crate::netdev::conf_read(&net.0, *v6, *dir, name)?,
         NetSysctl(path, net) => crate::netconf::sysctl_read(&net.0.devs.borrow().conf, path),
         // Removed cgroups / disabled controllers are ENODEV; write-only files are EINVAL
@@ -6337,8 +6337,8 @@ pub(crate) fn pid_exists_in(k: &Kernel, proc: ProcId, tid: Option<Tid>) -> bool 
 
 /// Whether `node` refers to a process or thread that has been reaped (or exited, for a non-leader
 /// thread), or to a cgroup file whose cgroup was removed or whose controller was disabled: reads
-/// at offset 0 of an already-open file must fail with `ESRCH`/`ENODEV` instead of returning a
-/// cached open-time snapshot.
+/// at offset 0 of an already-open file must fail with `ESRCH`/`ENODEV`/`ENOENT` instead of
+/// returning a cached open-time snapshot.
 pub(crate) fn gone(k: &Kernel, node: &PseudoNode) -> bool {
     match node {
         PseudoNode::Pid(proc, tid)
@@ -6352,6 +6352,9 @@ pub(crate) fn gone(k: &Kernel, node: &PseudoNode) -> bool {
             .cgroups
             .files(*id)
             .any(|entry| entry == (*name, *generation)),
+        PseudoNode::SysBlock(n, path) if !path.is_empty() && !path.ends_with(b"/") => {
+            !k.loops.sysfs_exists(*n, path)
+        }
         _ => false,
     }
 }
@@ -7774,6 +7777,264 @@ pub(crate) mod tests {
                 read_sectors(b"/sys/dev/block/8:1/size") + ROOT_PART_START
             );
         });
+    }
+
+    #[test]
+    fn stale_loop_sysfs_fds_return_enoent_while_dirs_return_eisdir() {
+        use crate::fd::oflags;
+        use crate::vfs::SYS_MOUNT;
+
+        const AT_FDCWD: u64 = (-100i64) as u64;
+        const LOOP_SET_FD: u64 = 0x4c00;
+        const LOOP_CLR_FD: u64 = 0x4c01;
+        const LOOP_CTL_REMOVE: u64 = 0x4c81;
+        const SYS_IOCTL: u64 = 29;
+        const SYS_OPENAT: u64 = 56;
+        const SYS_CLOSE: u64 = 57;
+        const SYS_LSEEK: u64 = 62;
+        const SYS_READ: u64 = 63;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "appine-pseudo-loop-sysfs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = Cleanup(dir.clone());
+        let store = Store::create(&dir).unwrap();
+        for name in [b"sys".as_slice(), b"dev", b"tmp"] {
+            store
+                .mkdir(crate::vfs::store::ROOT, name, 0o755, 0, 0)
+                .unwrap();
+        }
+        drop(store);
+        let vfs = Rc::new(Vfs::open(&dir).unwrap());
+
+        // Direct content() checks: directories return EISDIR regardless of loop state, while
+        // absent or unbound loop attributes return ENOENT (matching uevent).
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        {
+            let view = test_view(&k, &vfs);
+            let absent = 99999;
+            for n in [0, absent] {
+                for dir_path in [b"".as_slice(), b"queue/", b"loop/"] {
+                    assert_eq!(
+                        content(&view, SYS_MOUNT, &PseudoNode::SysBlock(n, dir_path)),
+                        Err(Errno::EISDIR),
+                        "loop{n} dir {dir_path:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                content(&view, SYS_MOUNT, &PseudoNode::SysBlock(0, b"size")),
+                Ok(b"0\n".to_vec())
+            );
+            for path in [b"loop/backing_file".as_slice(), b"loop/offset"] {
+                assert_eq!(
+                    content(&view, SYS_MOUNT, &PseudoNode::SysBlock(0, path)),
+                    Err(Errno::ENOENT),
+                    "unbound loop0 {path:?}"
+                );
+            }
+            for path in [
+                b"uevent".as_slice(),
+                b"size",
+                b"queue/rotational",
+                b"loop/backing_file",
+            ] {
+                assert_eq!(
+                    content(&view, SYS_MOUNT, &PseudoNode::SysBlock(absent, path)),
+                    Err(Errno::ENOENT),
+                    "absent loop {path:?}"
+                );
+            }
+        }
+
+        // End-to-end open-fd checks: unbinding makes open loop/* fds return ENOENT, and removing
+        // the loop device makes open non-uevent fds (such as size) return ENOENT while directory
+        // fds still return EISDIR.
+        k.vfs = Some(vfs);
+        let (proc, addr, mut cpu) = add_task(&mut k, 20, 0, true, b"");
+        let shared = std::sync::Arc::new(crate::kernel::Shared::new(k));
+        let k = shared.lock();
+        let task = k.tasks[&proc.pid].clone();
+        let mut state = task.state.borrow_mut();
+        let mut cx = Cx::new(&shared, k, &task, &mut state);
+
+        let buf = addr + 256;
+        let sys = |cx: &mut Cx<'_>, cpu: &mut appine_engine::Cpu, nr: u64, args: [u64; 4]| -> u64 {
+            cpu.state_mut().x[..4].copy_from_slice(&args);
+            cpu.state_mut().x[8] = nr;
+            crate::syscall::dispatch(cx, cpu);
+            cpu.state().x[0]
+        };
+        let open = |cx: &mut Cx<'_>,
+                    cpu: &mut appine_engine::Cpu,
+                    path: &[u8],
+                    flags: u32,
+                    mode: u32|
+         -> u64 {
+            let mut nul = path.to_vec();
+            nul.push(0);
+            cx.write_user(UserSlice::new(addr, nul.len()), &nul)
+                .unwrap();
+            sys(
+                cx,
+                cpu,
+                SYS_OPENAT,
+                [AT_FDCWD, addr, u64::from(flags), u64::from(mode)],
+            )
+        };
+
+        let backing = open(
+            &mut cx,
+            &mut cpu,
+            b"/tmp/back",
+            oflags::O_CREAT | oflags::O_RDWR,
+            0o600,
+        );
+        assert!((backing as i64) >= 0, "open backing: {backing:#x}");
+        let loop_fd = open(&mut cx, &mut cpu, b"/dev/loop0", oflags::O_RDWR, 0);
+        assert!((loop_fd as i64) >= 0, "open loop0: {loop_fd:#x}");
+        assert_eq!(
+            sys(
+                &mut cx,
+                &mut cpu,
+                SYS_IOCTL,
+                [loop_fd, LOOP_SET_FD, backing, 0]
+            ),
+            0
+        );
+
+        let backing_attr = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/loop/backing_file",
+            oflags::O_RDONLY,
+            0,
+        );
+        let backing_attr_fresh = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/loop/backing_file",
+            oflags::O_RDONLY,
+            0,
+        );
+        let size_attr = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/size",
+            oflags::O_RDONLY,
+            0,
+        );
+        let size_attr_fresh = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/size",
+            oflags::O_RDONLY,
+            0,
+        );
+        let queue_dir = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/queue",
+            oflags::O_RDONLY | oflags::O_DIRECTORY,
+            0,
+        );
+        let loop_dir = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/loop",
+            oflags::O_RDONLY | oflags::O_DIRECTORY,
+            0,
+        );
+        for fd in [
+            backing_attr,
+            backing_attr_fresh,
+            size_attr,
+            size_attr_fresh,
+            queue_dir,
+            loop_dir,
+        ] {
+            assert!((fd as i64) >= 0, "open sysfs fd: {fd:#x}");
+        }
+
+        // Reading while bound succeeds; reading directory fds returns EISDIR.
+        let n = sys(&mut cx, &mut cpu, SYS_READ, [backing_attr, buf, 64, 0]);
+        assert_eq!(n, b"/tmp/back\n".len() as u64);
+        let mut out = vec![0u8; n as usize];
+        cx.read_user(UserSlice::new(buf, out.len()), &mut out)
+            .unwrap();
+        assert_eq!(out, b"/tmp/back\n");
+        for dir_fd in [queue_dir, loop_dir] {
+            assert_eq!(
+                sys(&mut cx, &mut cpu, SYS_READ, [dir_fd, buf, 64, 0]),
+                Errno::EISDIR.to_syscall_return()
+            );
+        }
+
+        // Unbind loop0 (LOOP_CLR_FD + close triggers final release and unbind).
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_IOCTL, [loop_fd, LOOP_CLR_FD, 0, 0]),
+            0
+        );
+        assert_eq!(sys(&mut cx, &mut cpu, SYS_CLOSE, [loop_fd, 0, 0, 0]), 0);
+
+        // Both a previously read fd (after lseek(0)) and an unread fd return ENOENT.
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_LSEEK, [backing_attr, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_READ, [backing_attr, buf, 64, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        assert_eq!(
+            sys(
+                &mut cx,
+                &mut cpu,
+                SYS_READ,
+                [backing_attr_fresh, buf, 64, 0]
+            ),
+            Errno::ENOENT.to_syscall_return()
+        );
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_READ, [loop_dir, buf, 64, 0]),
+            Errno::EISDIR.to_syscall_return()
+        );
+
+        // Non-loop/* attributes still read cleanly while loop0 exists, then fail with ENOENT after
+        // LOOP_CTL_REMOVE.
+        assert_eq!(sys(&mut cx, &mut cpu, SYS_READ, [size_attr, buf, 64, 0]), 2);
+        let ctl = open(&mut cx, &mut cpu, b"/dev/loop-control", oflags::O_RDWR, 0);
+        assert!((ctl as i64) >= 0, "open loop-control: {ctl:#x}");
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_IOCTL, [ctl, LOOP_CTL_REMOVE, 0, 0]),
+            0
+        );
+
+        assert_eq!(sys(&mut cx, &mut cpu, SYS_LSEEK, [size_attr, 0, 0, 0]), 0);
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_READ, [size_attr, buf, 64, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_READ, [size_attr_fresh, buf, 64, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        for dir_fd in [queue_dir, loop_dir] {
+            assert_eq!(
+                sys(&mut cx, &mut cpu, SYS_READ, [dir_fd, buf, 64, 0]),
+                Errno::EISDIR.to_syscall_return()
+            );
+        }
     }
 
     #[test]

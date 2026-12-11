@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/sysfs.md` for the paired decision history (decisions from before the split are D14, D29, D42 and the sysfs parts of D2, D3, D9, D25 and D31 in `.agents/decisions/kernel/procfs.md`).
 >
 > Verified: 2026-12-12 (full source-verified refresh across pseudo.rs sysfs tables/handlers and hal host_cpus; 9 confirmed, 1 partial applied, 1 bug recorded)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: stale loop sysfs file reads return ENOENT while directory paths retain EISDIR)
 
 ## Responsibilities
 
@@ -139,10 +141,13 @@ host CPU and `tx_queue_len` probes (`hal`).
 - `/sys/block/loop<n>/` enumerates `k.loops.numbers()` with `BLOCK_FILES` filtered by
   `Loops::sysfs_exists(n, path)` (`loop/` appears only while bound). `uevent` is synthesized as
   `MAJOR=7 / MINOR=<n> / DEVNAME=loop<n> / DEVTYPE=disk`; all other files read from
-  `Loops::sysfs_read`.
+  `Loops::sysfs_read`, which returns `EISDIR` for directory paths (`""`, `"queue/"`, `"loop/"`) and
+  `ENOENT` when the device or attribute is absent (removed or unbound), matching `uevent`.
+  `pseudo::gone` also treats absent non-directory `SysBlock` nodes as gone so even the first
+  offset-0 read on an already-open stale fd returns `ENOENT`.
 - `/sys/dev/block/` exposes `SysDevBlock(major, minor)` symlinks: `7:<n> -> ../../block/loop<n>` for
   every existing loop device (bound or unbound), `8:0 -> ../../block/sda`, and
-  `8:1 -> ../../block/sda/sda1`. Lookup, `readlink`, and `SysBlock` `uevent` re-check existence.
+  `8:1 -> ../../block/sda/sda1`. Lookup, `readlink`, and `SysBlock` file reads re-check existence.
 
 ## Dependencies (inbound / outbound)
 
@@ -181,10 +186,6 @@ host CPU and `tx_queue_len` probes (`hal`).
 
 ## Confirmed bugs / technical debt
 
-- **Stale loop sysfs fds return `EISDIR`:** `content` maps `Loops::sysfs_read`'s `None` to `EISDIR`
-  for non-`uevent` `SysBlock` nodes, so reading an already-open non-`uevent` loop sysfs fd after
-  loop removal or unbinding returns `EISDIR` instead of `ENOENT`/`ENODEV` (unlike `uevent`, which
-  checks `sysfs_exists` and returns `ENOENT`).
 - **Fidelity gaps:** `/sys/class/net/<if>`, `/sys/block/loop<n>`, and `/sys/block/sda` are plain
   directories rather than symlinks into `/sys/devices/`; no `/dev/sda` or `/dev/sda1` block device
   nodes exist despite `/sys/dev/block/8:{0,1}` advertising them; other modules, `firmware/`,

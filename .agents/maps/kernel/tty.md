@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/tty.md` for the paired decision history.
 >
 > Verified: 2026-12-12 (full refresh: direct source inspection of `tty.rs`, `syscall/tty.rs`, `terminal.rs`, and `Fast`/`Machine` call sites; 14 adversarial claims independently verified — 12 confirmed and 2 partial, corrected below; 1 new source bug confirmed in `Tty::start_output`)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Tty::start_output now restarts ^S-stopped output unconditionally)
 
 ## Responsibilities
 
@@ -394,9 +396,6 @@ resize pipes (`harness/cli`, `hal`), and the Android terminal stack (`android/vt
   overwrite earlier input when a doubled `0xff` crosses the end of its circular buffer.
 - Only `N_TTY` (0) is implemented; `TIOCGETD` always returns 0 and `TIOCSETD` returns `EINVAL` for
   every other discipline.
-- `Tty::start_output` (slave `TCXONC(TCOON)`) gates `self.start()` on `if self.tco_stopped`, so
-  unlike its doc comment and Linux's `n_tty`/`__start_tty`, `TCOON` does not restart output stopped
-  by `^S` (`stopped == true, tco_stopped == false`).
 
 ## Open questions
 

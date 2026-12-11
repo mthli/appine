@@ -3,7 +3,9 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/mount.md` and pre-split D2, D4, D6–D8, D10, D30, D32, D35, D48, D52, D53 in `.agents/decisions/kernel/vfs.md`.
 >
-> Verified: 2026-12-12 (full refresh: 16 adversarial claims checked by independent verifier — 16 confirmed, 0 partial, 0 refuted; 7 confirmed bugs/debt items recorded below)
+> Verified: 2026-12-12 (full refresh: 16 adversarial claims checked by independent verifier — 16 confirmed, 0 partial, 0 refuted; 6 confirmed bugs/debt items recorded below)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: moved forward listmount u64::MAX cursor wraparound to Invariants and gotchas as intentional Linux 6.12 parity)
 
 ## Responsibilities
 
@@ -389,6 +391,9 @@ namespaces.
   distinct live non-anon namespace per call (counters start at 1; `pivot_root` calls it 3 times).
   `Shared::fast_changed` is separate. Propagation-only edits, `set_expiring`, and `roots_removed`
   emit no poll event.
+- Forward `listmount` cursor filtering intentionally uses `id >= req.param.wrapping_add(1)` so cursor
+  `u64::MAX` (`LSMT_ROOT`) wraps to `0` and returns from the start, matching Linux 6.12's
+  `mnt_find_id_at(ns, last_mnt_id + 1)` unsigned wraparound.
 
 ## Confirmed bugs / technical debt
 
@@ -405,8 +410,6 @@ namespaces.
 - Explicit `vfs::released(ANY_MOUNT)` after ordinary IDs lands past index 0, so `released_detached`
   (`released[0] == ANY_MOUNT`) misses the wildcard rescan unless `VFS_COLLECT_PENDING` or
   `has_dead_ns()` also triggers.
-- In forward `listmount`, cursor `u64::MAX` (`LSMT_ROOT`) wraps `req.param.wrapping_add(1)` to `0`,
-  returning all matching mounts instead of an empty list.
 
 ## Open questions
 

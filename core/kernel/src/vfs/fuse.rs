@@ -1771,19 +1771,25 @@ fn notification(
                 return Err(Errno::EINVAL);
             }
             let end = offset.checked_add(u64::from(size)).ok_or(Errno::EINVAL)?;
-            let pages = {
-                let mut nodes = vfs.fuse_mut();
+            let (id, pages) = {
+                let nodes = vfs.fuse();
                 let id = *nodes.by_nodeid.get(&(dev, nodeid)).ok_or(Errno::ENOENT)?;
-                let n = nodes.nodes.get_mut(&id).ok_or(Errno::ENOENT)?;
-                if end > n.attr.size {
+                let n = nodes.nodes.get(&id).ok_or(Errno::ENOENT)?;
+                (id, n.pages.upgrade())
+            };
+            let inval_code = match &pages {
+                Some(pages) => pages.notify_store(offset, data)?,
+                None => false,
+            };
+            {
+                let mut nodes = vfs.fuse_mut();
+                if let Some(n) = nodes.nodes.get_mut(&id)
+                    && end > n.attr.size
+                {
                     n.attr.size = end;
                 }
-                n.pages.upgrade()
-            };
-            if let Some(pages) = pages
-                && size > 0
-                && pages.notify_store(offset, data)?
-            {
+            }
+            if inval_code && let Some(pages) = pages {
                 use appine_engine::PAGE_SIZE;
                 let lo = offset / PAGE_SIZE;
                 let hi = end.div_ceil(PAGE_SIZE);
@@ -3369,8 +3375,8 @@ pub(crate) fn write(
 }
 
 /// The entries of directory handle `h` from the daemon (`FUSE_READDIR`, a page at a time from the
-/// offset the last entry gave until an empty reply): name, inode number and type bits, as the
-/// daemon lists them (its `.` and `..` included).
+/// offset the last entry gave until an empty reply or a page with no complete entry): name, inode
+/// number and type bits, as the daemon lists them (its `.` and `..` included).
 pub(crate) fn readdir(
     cx: &mut Cx<'_>,
     h: (&Rc<RefCell<Conn>>, u64, u64, u32),
@@ -3392,14 +3398,21 @@ pub(crate) fn readdir(
             return Ok(out);
         }
         let mut at = 0;
-        // struct fuse_dirent: ino, off, namelen, type, name padded to 8 bytes
-        while reply.len() - at >= 24 {
-            let mut f = Fields::new(&reply[at..]);
+        let mut parsed = 0usize;
+        // struct fuse_dirent: ino, off, namelen, type, name padded to 8 bytes (Linux parse_dirfile)
+        while let Some(rest) = reply.get(at..)
+            && rest.len() >= 24
+        {
+            let mut f = Fields::new(rest);
             let (ino, off, namelen, ty) = (f.u64()?, f.u64()?, f.u32()? as usize, f.u32()?);
             if namelen == 0 || namelen > NAME_MAX {
                 return Err(Errno::EIO);
             }
-            let name = f.rest().get(..namelen).ok_or(Errno::EIO)?;
+            let rec_len = (24 + namelen).next_multiple_of(8);
+            if rec_len > rest.len() {
+                break;
+            }
+            let name = &f.rest()[..namelen];
             if name.contains(&b'/') {
                 return Err(Errno::EIO);
             }
@@ -3409,7 +3422,11 @@ pub(crate) fn readdir(
                 mode: (ty & 0xf) << 12,
             });
             offset = off;
-            at += (24 + namelen).next_multiple_of(8);
+            at += rec_len;
+            parsed += 1;
+        }
+        if parsed == 0 {
+            return Ok(out);
         }
     }
 }
@@ -4511,5 +4528,255 @@ pub(crate) mod tests {
         assert!(!c.borrow().doomed.contains(&14));
         assert_eq!(f.evict(&HashSet::new(), false), 0);
         assert!(f.get(f6).is_some());
+    }
+
+    fn dirent_bytes(ino: u64, off: u64, ty: u32, name: &[u8], padded: bool) -> Vec<u8> {
+        let mut out = Args::default()
+            .u64(ino)
+            .u64(off)
+            .u32(name.len() as u32)
+            .u32(ty)
+            .bytes(name)
+            .0;
+        if padded {
+            let rec_len = (24 + name.len()).next_multiple_of(8);
+            out.resize(rec_len, 0);
+        }
+        out
+    }
+
+    fn wire_reply(unique: u64, error: i32, body: &[u8]) -> Vec<u8> {
+        Args::default()
+            .u32((OUT_HEADER + body.len()) as u32)
+            .u32(error as u32)
+            .u64(unique)
+            .bytes(body)
+            .0
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_vfs(tag: &str) -> (TempDir, Rc<super::super::Vfs>) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "appine-fuse-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let guard = TempDir(dir);
+        super::super::store::Store::create(&guard.0).unwrap();
+        let vfs = Rc::new(super::super::Vfs::open(&guard.0).unwrap());
+        (guard, vfs)
+    }
+
+    fn run_readdir(
+        replies: Vec<Vec<u8>>,
+    ) -> (Result<Vec<super::super::store::DirEntry>, Errno>, Vec<u64>) {
+        use crate::fd::{FileKind, OpenFile, oflags};
+        use crate::kernel::{Kernel, Shared};
+        let (_dir, vfs) = temp_vfs("readdir");
+        let mut kernel = Kernel::new(crate::process::Tier::Interpreter);
+        kernel.vfs = Some(vfs);
+        let (caller, _, _cpu_caller) =
+            crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        let (daemon, _, _cpu_daemon) =
+            crate::pseudo::tests::add_task(&mut kernel, 21, 0, true, b"");
+        let c = Rc::new(RefCell::new(conn(Options::default())));
+        c.borrow_mut().state = InitState::Ready;
+        let mut dev = DevFile::new(&Cred::root(), 1);
+        dev.attach(&c);
+        let dev_file = OpenFile::new(FileKind::FuseDev(dev), oflags::O_RDWR);
+        let dev_fd = 3;
+        kernel.tasks[&daemon.pid]
+            .res
+            .borrow()
+            .fds
+            .borrow_mut()
+            .install_at(dev_fd, dev_file, false, 16)
+            .unwrap();
+        let shared = std::sync::Arc::new(Shared::new(kernel));
+
+        let with_task = |pid: i32, run: &mut dyn FnMut(&mut Cx<'_>)| {
+            let mut held = None;
+            {
+                let k = shared.lock();
+                let task = k.tasks[&pid].clone();
+                let task = held.insert(task);
+                let mut state = task.state.borrow_mut();
+                run(&mut Cx::new(&shared, k, task, &mut state));
+            }
+            let _k = shared.lock();
+            drop(held);
+        };
+
+        let mut offsets = Vec::new();
+        let mut result = None;
+        std::thread::scope(|s| {
+            let server = s.spawn(|| {
+                let mut scripted = VecDeque::from(replies);
+                let mut seen = Vec::new();
+                loop {
+                    let mut req = None;
+                    with_task(daemon.pid, &mut |cx| {
+                        let file = cx.fds().get(dev_fd).unwrap();
+                        req = Some(dev_read(cx, &file, MIN_READ_BUFFER, false));
+                    });
+                    let msg = match req.unwrap() {
+                        Ok(m) => m,
+                        Err(Errno::ENODEV) => break,
+                        Err(e) => panic!("unexpected dev_read error: {e:?}"),
+                    };
+                    let opcode = u32::from_le_bytes(msg[4..8].try_into().unwrap());
+                    let unique = u64::from_le_bytes(msg[8..16].try_into().unwrap());
+                    assert_eq!(opcode, op::READDIR);
+                    let off =
+                        u64::from_le_bytes(msg[IN_HEADER + 8..IN_HEADER + 16].try_into().unwrap());
+                    seen.push(off);
+                    let body = scripted.pop_front().expect(
+                        "readdir requested more pages than scripted (possible infinite loop)",
+                    );
+                    let raw = wire_reply(unique, 0, &body);
+                    with_task(daemon.pid, &mut |cx| {
+                        let file = cx.fds().get(dev_fd).unwrap();
+                        let vfs = cx.vfs().unwrap();
+                        dev_write(cx, &vfs, &file, &raw).unwrap();
+                    });
+                }
+                seen
+            });
+
+            with_task(caller.pid, &mut |cx| {
+                let daemon_task = cx.kr().tasks[&daemon.pid].clone();
+                let dev_file = daemon_task.res.borrow().fds.borrow().get(dev_fd).unwrap();
+                let conn = dev_conn(&dev_file).unwrap();
+                result = Some(readdir(cx, (&conn, ROOT_ID, 1, 0)));
+                conn.borrow_mut().abort();
+                request_wake_object(readers(&conn));
+            });
+
+            offsets = server.join().unwrap();
+        });
+        (result.unwrap(), offsets)
+    }
+
+    #[test]
+    fn readdir_handles_unpadded_final_entry_and_short_replies_without_panic_or_loop() {
+        // Single unpadded entry (27 B, missing 5 B of 8-byte padding): must not panic or loop.
+        let unpadded = dirent_bytes(2, 1, 8, b"foo", false);
+        assert_eq!(unpadded.len(), 27);
+        let (res, offsets) = run_readdir(vec![unpadded]);
+        assert!(res.unwrap().is_empty());
+        assert_eq!(offsets, vec![0]);
+
+        // Valid padded entry followed by an unpadded final entry: emits the valid entry and
+        // queries the next offset cleanly without panicking on the trailing unpadded record.
+        let mut mixed = dirent_bytes(2, 1, 8, b"ok", true);
+        mixed.extend_from_slice(&dirent_bytes(3, 2, 8, b"tail", false));
+        let (res, offsets) = run_readdir(vec![mixed, Vec::new()]);
+        let entries = res.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, b"ok");
+        assert_eq!(entries[0].ino, 2);
+        assert_eq!(entries[0].mode, mode::S_IFREG);
+        assert_eq!(offsets, vec![0, 1]);
+
+        // Nonempty <24 B reply: yields zero complete entries and stops instead of looping forever.
+        let (res, offsets) = run_readdir(vec![vec![0xaa; 10]]);
+        assert!(res.unwrap().is_empty());
+        assert_eq!(offsets, vec![0]);
+
+        // Valid entry followed by <24 B trailing bytes, then another <24 B reply: emits the
+        // valid entry and stops cleanly on the next page.
+        let mut with_tail = dirent_bytes(4, 7, 4, b"dir", true);
+        with_tail.extend_from_slice(&[0x55; 12]);
+        let (res, offsets) = run_readdir(vec![with_tail, vec![0xbb; 8]]);
+        let entries = res.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, b"dir");
+        assert_eq!(entries[0].ino, 4);
+        assert_eq!(entries[0].mode, mode::S_IFDIR);
+        assert_eq!(offsets, vec![0, 7]);
+
+        // Invalid namelen (0 or > NAME_MAX) and '/' in name still fail with EIO.
+        let zero_name = Args::default().u64(2).u64(1).u32(0).u32(8).0;
+        let (res, offsets) = run_readdir(vec![zero_name]);
+        assert_eq!(res.err(), Some(Errno::EIO));
+        assert_eq!(offsets, vec![0]);
+
+        let overlong = Args::default()
+            .u64(2)
+            .u64(1)
+            .u32((NAME_MAX + 1) as u32)
+            .u32(8)
+            .0;
+        let (res, offsets) = run_readdir(vec![overlong]);
+        assert_eq!(res.err(), Some(Errno::EIO));
+        assert_eq!(offsets, vec![0]);
+
+        let slash = dirent_bytes(2, 1, 8, b"a/b", true);
+        let (res, offsets) = run_readdir(vec![slash]);
+        assert_eq!(res.err(), Some(Errno::EIO));
+        assert_eq!(offsets, vec![0]);
+    }
+
+    #[test]
+    fn zero_byte_notify_store_past_eof_resizes_live_fill_pages() {
+        use crate::kernel::{Kernel, Shared};
+        let (_dir, vfs) = temp_vfs("store");
+        let mut kernel = Kernel::new(crate::process::Tier::Interpreter);
+        kernel.vfs = Some(vfs.clone());
+        let (proc, _, _cpu) = crate::pseudo::tests::add_task(&mut kernel, 20, 0, true, b"");
+        let shared = std::sync::Arc::new(Shared::new(kernel));
+        let k = shared.lock();
+        let task = k.tasks[&proc.pid].clone();
+        let mut state = task.state.borrow_mut();
+        let mut cx = Cx::new(&shared, k, &task, &mut state);
+
+        new_syscall();
+        let c = Rc::new(RefCell::new(conn(Options::default())));
+        c.borrow_mut().state = InitState::Ready;
+        let file = device(&c);
+        let root = vfs.fuse_mut().add(c.clone());
+        let entry = Entry {
+            nodeid: 2,
+            attr: Attr {
+                ino: 2,
+                size: 100,
+                mode: mode::S_IFREG | 0o644,
+                nlink: 1,
+                ..Attr::default()
+            },
+            entry_until: None,
+            attr_until: None,
+        };
+        let id = vfs.fuse_mut().enter(root, b"f", &entry).unwrap();
+
+        let host = appine_hal::memfd(c"appine-fuse-store-test").unwrap();
+        host.set_len(100).unwrap();
+        let pages = FillPages::new(host, 100);
+        vfs.fuse_mut().get_mut(id).unwrap().pages = Rc::downgrade(&pages);
+        assert!(pages.window(1).is_none());
+
+        // Zero-byte FUSE_NOTIFY_STORE at offset 8192 past cached EOF (100): must extend both
+        // cached attr.size and live FillPages::size() in lockstep.
+        let body = Args::default().u64(2).u64(8192).u32(0).u32(0).0;
+        let msg = wire_reply(0, notify::STORE, &body);
+        assert_eq!(dev_write(&mut cx, &vfs, &file, &msg), Ok(msg.len()));
+        assert_eq!(vfs.fuse().node(id).attr.size, 8192);
+        assert_eq!(pages.size(), 8192);
+        assert!(pages.window(1).is_some());
+
+        // Zero-byte FUSE_NOTIFY_STORE below current EOF leaves size unchanged.
+        let body = Args::default().u64(2).u64(512).u32(0).u32(0).0;
+        let msg = wire_reply(0, notify::STORE, &body);
+        assert_eq!(dev_write(&mut cx, &vfs, &file, &msg), Ok(msg.len()));
+        assert_eq!(vfs.fuse().node(id).attr.size, 8192);
+        assert_eq!(pages.size(), 8192);
     }
 }
