@@ -830,7 +830,9 @@ fn is_dynamic_interest(f: &OpenFile, events: u32) -> bool {
         | FileKind::TimerFd(_)
         | FileKind::SignalFd(_)
         | FileKind::Pidfd(_)
-        | FileKind::Epoll(_) => true,
+        | FileKind::Epoll(_)
+        | FileKind::AlsaPcm { .. }
+        | FileKind::AlsaTimer { .. } => true,
         FileKind::Socket(s) => match &*s.borrow() {
             crate::net::Socket::Inet(i) if i.udp_tap.is_some() => true,
             crate::net::Socket::Unix(u)
@@ -2255,6 +2257,9 @@ struct Waits {
     /// Files of `EPOLLEXCLUSIVE` interests: not waited on directly, but registered on their
     /// exclusive gates ([`ExGate`]).
     gated: Vec<GatedFile>,
+    /// Set when an ALSA PCM wakeup eventfd drain raced with a fresh callback wakeup that made
+    /// the substream ready right before sleeping; skips blocking so the caller rescans immediately.
+    already_ready: bool,
 }
 
 impl Waits {
@@ -2294,6 +2299,19 @@ impl Waits {
             }
             (FileKind::Epoll(ep), None) if depth < MAX_NESTS => {
                 self.add_epoll_rc(ep, depth + 1);
+            }
+            (FileKind::AlsaPcm { file, .. }, None) => {
+                if let Some(fd) = file.wake_raw_fd() {
+                    file.drain_wake();
+                    if file.readiness() & (wanted | ALWAYS_REPORTED) != 0 {
+                        self.already_ready = true;
+                    } else {
+                        self.host.push((fd, POLLIN, 0));
+                    }
+                }
+            }
+            (FileKind::AlsaTimer { file, .. }, None) => {
+                self.host.push((file.host_fd(), POLLIN, 0));
             }
             _ => {}
         }
@@ -2440,6 +2458,9 @@ impl Waits {
 
     /// Waits until `deadline`, until some host fd is ready or a timerfd expires, or until woken.
     fn wait(mut self, cx: &mut Cx<'_>, deadline: Option<Instant>) -> Result<(), Errno> {
+        if self.already_ready {
+            return Ok(());
+        }
         let until = match (deadline, self.timer) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -2941,6 +2962,9 @@ fn poll_now_full(f: &OpenFile, wanted: i16, depth: u32) -> (i16, Option<i32>, bo
 fn readiness(f: &OpenFile, depth: u32) -> (i16, Option<i32>) {
     match &f.kind {
         FileKind::GpuFence(fd) => (0, Some(std::os::fd::AsRawFd::as_raw_fd(fd))),
+        FileKind::AlsaControl { file, .. } => (file.readiness(), None),
+        FileKind::AlsaPcm { file, .. } => (file.readiness(), None),
+        FileKind::AlsaTimer { file, .. } => (file.readiness(), None),
         FileKind::Host(fd) => (0, Some(*fd)),
         FileKind::Socket(s) => super::net::readiness(&s.borrow()),
         FileKind::Pipe(end) => {
@@ -3119,6 +3143,9 @@ fn wake_objects(f: &OpenFile, out: &mut Vec<wake::Object>) {
         FileKind::MessageQueue(q) => out.push(wake::of(q)),
         FileKind::SeccompNotify(l) => out.push(l.object()),
         FileKind::FuseDev(d) => out.extend(d.object()),
+        FileKind::AlsaControl { file, .. } => out.push(file.wake_object()),
+        FileKind::AlsaPcm { file, .. } => out.push(file.wake_object()),
+        FileKind::AlsaTimer { file, .. } => out.push(file.wake_object()),
         FileKind::Device {
             kmsg: Some(user), ..
         } => out.push(wake::of(&*user.log)),
@@ -3179,6 +3206,9 @@ fn arrivals_with(f: &OpenFile, host: fn(&HostEdges) -> [u64; 2], depth: u32) -> 
         FileKind::SignalFd(s) => [s.borrow().arrivals(), 0],
         FileKind::MessageQueue(q) => q.borrow().arrivals(),
         FileKind::SeccompNotify(l) => l.arrivals(),
+        FileKind::AlsaControl { file, .. } => [file.generation(), 0],
+        FileKind::AlsaPcm { file, .. } => [0, file.wake_gen()],
+        FileKind::AlsaTimer { file, .. } => [file.wake_gen(), 0],
         FileKind::Device {
             kmsg: Some(user), ..
         } => [user.log.borrow().next_seq(), 0],

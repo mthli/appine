@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: O(1) FdTable::next_fd lowest-free tracking and OpenFile::store_dir shared directory snapshot)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: virtual ALSA audio card, control/PCM/timer devices, ioctl dispatch, and SharedRing host mapping)
 
 ## Responsibilities
 
@@ -14,10 +14,11 @@
 - fd tables and open file descriptions, open flags, `fcntl` and the generic ioctls;
 - opening a path (the checks and the file each node kind gives), magic-link reopens, file handles
   and `memfd_create`, and the dentry records used for inotify;
-- opening character devices by device number, random ioctls, and render-node DRM ioctls (`gpu.rs`,
-  `syscall/gpu.rs`).
+- opening character devices by device number, random ioctls, render-node DRM ioctls (`gpu.rs`,
+  `syscall/gpu.rs`), and virtual ALSA control/PCM/timer devices (`audio.rs`, `syscall/audio.rs`).
 
-Root: `core/kernel/src/gpu.rs`, `syscall/gpu.rs`, `core/kernel/src/fd.rs` (its `EventFd` and
+Root: `core/kernel/src/gpu.rs`, `syscall/gpu.rs`, `core/kernel/src/audio.rs`, `syscall/audio.rs`,
+`syscall/audio/{control,hw_params,pcm,timer}.rs`, `core/kernel/src/fd.rs` (its `EventFd` and
 `TimerFd` are described by `kernel/poll`), and in `syscall/fs.rs` the section Opening, closing,
 duplicating (except `write_at`, `clone_range` and the `FICLONE`/`FICLONERANGE`/`FIDEDUPERANGE`
 ioctl arms in `kernel/fileio`, `open_overlay`, `flock`, the fcntl lock commands, `pipe2`,
@@ -52,7 +53,8 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `Kernel::seals`), `ovl` and `ovl_holds` (the overlay
   node behind a file opened through an overlay, and its `Hold`s), and old host handles kept until
   close: `ovl_lower` (after a copy-up) and `retired` (after `rehome`).
-- `FileKind` — Host, Regular, Directory, Path, Pipe, Device, Render, GpuFence, Pty, Socket, Epoll, EventFd,
+- `FileKind` — Host, Regular, Directory, Path, Pipe, Device, Render, GpuFence, AlsaControl,
+  AlsaPcm, AlsaTimer, Pty, Socket, Epoll, EventFd,
   TimerFd, SignalFd, Inotify, Pidfd, MessageQueue, SeccompNotify, FsContext, Bpf, Proc, Fuse, FuseSnapshot
   and FuseDev (`FsContext` holds an `fsopen`/`fspick` filesystem context fd: `O_RDWR`, mode `0o600`,
   `ENODATA` on empty read, `EINVAL` on write, `ESPIPE` on lseek, `anon_inode:[fscontext]`; a FUSE directory is a Directory with the daemon's handle; `FuseSnapshot` is a
@@ -66,6 +68,10 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   handle; a memfd never read-only).
 - `Renderer`, `Context`, `Mapping` (`gpu.rs`) — host render-node interfaces used by `syscall/gpu.rs`
   and retained by `kernel/hostmem`'s GPU mappings.
+- `AudioBackend`, `AudioStream`, `SharedRing`, `RingState`, `AudioCard` (`audio.rs`) — host-agnostic
+  playback audio backend traits, lock-free page-aligned shared ring buffer (implementing
+  `gpu::Mapping` for `Mm::mmap_gpu` retention), card-wide Master volume/mute mixer, 16-slot
+  substream table, and control event queues used by `syscall/audio.rs`.
 
 ## Public entry points
 
@@ -147,6 +153,7 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - A pidfd records a stable group identity and the target TID. Leader lookups follow the same
   group across exec, while non-leaders also require the original task at its original TID.
 - ioctl: `O_PATH` is `EBADF`; then render-node DRM requests (`'d'`, `syscall/gpu.rs`),
+  virtual ALSA control/PCM/timer requests (`'U'`/`'A'`/`'T'`, `syscall/audio.rs`),
   pagemap-only `PAGEMAP_SCAN` using the mm captured at open, maps-only `PROCMAP_QUERY`,
   `FIOCLEX`/`FIONCLEX`/`FIONBIO`/`FIOASYNC`, the clone and dedupe requests (`kernel/fileio`),
   socket owners and `FIONREAD` on regular inodes (store, tmpfs, procfs, sysfs, nsfs, FUSE
@@ -277,6 +284,15 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   fence gets a read-only, close-on-exec, pollable `GpuFence` descriptor. Failure to copy the
   result back closes that descriptor. GEM close removes the guest handle.
   Host operations use the `Renderer`, `Context` and `Mapping` interfaces in `gpu.rs`.
+- `syscall/audio.rs` handles ALSA major 116 devices when `Kernel::audio` is attached (`ENXIO`
+  otherwise): control 116:0 (`AlsaControlFile`: card/PCM info, software Master volume/mute with dB
+  TLV, `Playback Channel Map`, event subscriptions and `read`/`poll`), playback PCM 116:16
+  (`AlsaPcmFile`: up to 16 concurrent substreams with `EBUSY`/`EAGAIN` when full, `HW_REFINE`/
+  `HW_PARAMS` solver for 6 formats, `SW_PARAMS`, `RW_INTERLEAVED` & `MMAP_INTERLEAVED` +
+  `SYNC_PTR`, auto-start, `DRAIN`, `DROP`, `PAUSE`/`RESUME`, `XRUN`/freewheeling, `REWIND`/
+  `FORWARD`; host stream calls run off-BKL and drops defer `AudioStream::close` via
+  `mm::defer_audio_close`), and global system timer 116:33 (`AlsaTimerFile`: host `timerfd`-backed
+  ticks and `TREAD`/`TREAD64`).
 - Opening dispatches by device number for store, overlay and FUSE nodes anywhere and handle opens,
   after nodev (`EACCES`, including `SB_I_NODEV` on non-initial-userns FUSE mounts), permission and
   the cgroup BPF
@@ -285,7 +301,8 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   store directory; the boot devpts when no directory was recorded), major 136 a boot devpts slave,
   1:3/5/7/8/9/11 `kernel/vfs`'s `Device` (`/dev/kmsg`: `EPERM` when devkmsg is off, syslog
   permission to read), 10:237 loop-control and block 7:N (`kernel/loop`), 10:229 `/dev/fuse`
-  (`kernel/fuse`), 226:128 render node (`syscall/gpu.rs`); other character devices and block majors
+  (`kernel/fuse`), 226:128 render node (`syscall/gpu.rs`), 116:0/16/33 virtual ALSA devices
+  (`syscall/audio.rs`); other character devices and block majors
   `ENXIO`, counted as unimplemented paths. An opened PTY retains the store or overlay device
   node's lock identity independently of the terminal it serves.
 - Random-device ioctls follow `random_ioctl` (entropy count fixed at 256; changing ones need

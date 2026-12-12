@@ -66,6 +66,7 @@ macro_rules! guarded {
     }};
 }
 
+mod audio;
 mod gpu;
 mod vt;
 
@@ -1130,7 +1131,8 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             None
         };
         let has_gpu = renderer.is_some();
-        match Machine::start_with_renderer(&options, renderer) {
+        let audio = Some(audio::AndroidAudioBackend::new() as Arc<dyn appine_kernel::audio::AudioBackend>);
+        match Machine::start_with_devices(&options, renderer, audio) {
             Ok(m) => {
                 let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
                 machines().insert(

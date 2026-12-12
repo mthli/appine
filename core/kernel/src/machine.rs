@@ -117,7 +117,7 @@ thread_local! {
 impl Machine {
     /// Creates a kernel instance: opens the inode store and creates the built-in init (pid 1).
     pub fn start(options: &MachineOptions) -> Result<Machine, RunError> {
-        Self::start_with_renderer(options, None)
+        Self::start_with_devices(options, None, None)
     }
 
     /// Starts a machine with a render node when the host supplied a probed renderer.
@@ -125,13 +125,23 @@ impl Machine {
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
     ) -> Result<Machine, RunError> {
-        crate::bug::host_call("Machine::start", || Self::start_kernel(options, gpu))
+        Self::start_with_devices(options, gpu, None)
+    }
+
+    /// Starts a machine with optional host GPU renderer and host audio backend.
+    pub fn start_with_devices(
+        options: &MachineOptions,
+        gpu: Option<Arc<dyn crate::gpu::Renderer>>,
+        audio: Option<Arc<dyn crate::audio::AudioBackend>>,
+    ) -> Result<Machine, RunError> {
+        crate::bug::host_call("Machine::start", || Self::start_kernel(options, gpu, audio))
             .unwrap_or(Err(RunError::Internal))
     }
 
     fn start_kernel(
         options: &MachineOptions,
         gpu: Option<Arc<dyn crate::gpu::Renderer>>,
+        audio: Option<Arc<dyn crate::audio::AudioBackend>>,
     ) -> Result<Machine, RunError> {
         crate::bug::install_panic_hook();
         if options.tier == Tier::Dbt && !Dbt::is_supported() {
@@ -139,7 +149,8 @@ impl Machine {
         }
         let vfs = match &options.rootfs {
             Some(dir) => Some(Rc::new(
-                Vfs::open_with_gpu(dir, gpu.is_some()).map_err(RunError::Rootfs)?,
+                Vfs::open_with_devices(dir, gpu.is_some(), audio.is_some())
+                    .map_err(RunError::Rootfs)?,
             )),
             None => None,
         };
@@ -166,6 +177,7 @@ impl Machine {
             }
             k.vfs = vfs;
             k.gpu = gpu;
+            k.audio = audio.map(crate::audio::AudioCard::new);
             k.oom.limit = options
                 .memory_limit
                 .unwrap_or_else(crate::oom::default_limit);
@@ -893,6 +905,10 @@ impl Machine {
             }
         });
         self.wait_for(|k| k.tasks.is_empty().then_some(()));
+        let audio = self.shared.lock().audio.clone();
+        if let Some(audio) = audio {
+            audio.shutdown();
+        }
     }
 
     /// Takes the shutdown request the guest sent to the built-in init (busybox's reboot, halt,

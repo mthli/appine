@@ -5,6 +5,7 @@
 //! kernel lock; through [`Machine`] the host starts processes and opens consoles (the Android
 //! terminal tabs, `appine-run`). The root filesystem is the inode store.
 
+pub mod audio;
 mod bpf;
 mod bug;
 mod cell;

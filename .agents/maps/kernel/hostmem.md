@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full source-verified refresh across mm.rs Host backing and mmap_gpu; 7 confirmed, 3 partial applied; 2 external residuals retained)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: lazy DEFERRING/with_deferred UNMAPPED batching, guarded UNMAPPING release, NEED_REFILL gate on spare::refill, and deferred spare eviction unmaps)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Unmapped::audio_streams and defer_audio_close for off-BKL PCM teardown, plus SharedRing via mmap_gpu)
 
 ## Responsibilities
 
@@ -88,9 +88,10 @@ mappings (`kernel/files`, `android/native`).
   pieces carved from one `spare` region at fork.
 - `Unmapped` / `DEFERRING` / `UNMAPPED` / `UNMAPPING` — thread-local `DEFERRING: Cell<DeferState>`
   (`Off` | `Empty` | `Pending`) gating lazy creation (via `with_deferred`) of the thread-local
-  `UNMAPPED` deferral batch (`regions`, `anonymous`, `file_views`, `mmus`, `disk_cache`) while the
+  `UNMAPPED` deferral batch (`regions`, `anonymous`, `file_views`, `mmus`, `disk_cache`,
+  `audio_streams`) while the
   BKL is held, plus a global `AtomicUsize` byte count (`UNMAPPING`) of pending host memory releases
-  (excluding `mmus` and `disk_cache`).
+  (excluding `mmus`, `disk_cache`, and `audio_streams`).
 
 ## Public entry points
 
@@ -127,9 +128,10 @@ mappings (`kernel/files`, `android/native`).
     stay coherent with host page-cache `read`/`write`; read-write `MAP_PRIVATE` for private
     mappings); FUSE files map their `Fill`'s memfd;
   - `Mm::mmap_gpu` -> validates page-rounded `len <= mapping.size()`, `check_mmap_prot`, and
-    `PAGE_SIZE` alignment of `mapping.base()`, wraps `Arc<dyn gpu::Mapping>` in a `Backing::Shared`
-    `HostRegion` (`may_write: true`), and calls `deny_exec` (retaining the GPU mapping across fork,
-    VMA splits, GEM close, and TLB shootdown).
+    `PAGE_SIZE` alignment of `mapping.base()`, wraps `Arc<dyn gpu::Mapping>` (also implemented by
+    `audio::SharedRing`) in a `Backing::Shared`
+    `HostRegion` (`may_write: true`), and calls `deny_exec` (retaining the host mapping across fork,
+    VMA splits, GEM/PCM close or `HW_FREE`, and TLB shootdown).
 - On a 16 KiB-page host, `appine_hal::map_file*` rounds the host mapping down to a 16 KiB boundary
   and returns `m.base` (for `HostRegion`) and `m.ptr` (at the 4 KiB guest offset for `Vma::host`);
   `copy_private_file` recomputes `delta = offset % page_size()` when reusing a `ForkFileView`.
@@ -196,8 +198,9 @@ mappings (`kernel/files`, `android/native`).
      then decrements `UNMAPPING` (`Release`) for retained views;
   4. sorts `regions` by `base`, coalesces strictly contiguous runs into single `appine_hal::unmap`
      calls, and decrements `UNMAPPING` (`Release`);
-  5. flushes `disk_cache` via `DbtDiskCache::flush_pending()` last so host memory and `UNMAPPING`
-     are released before any disk I/O or lock waits.
+  5. flushes `disk_cache` via `DbtDiskCache::flush_pending()` and closes any deferred
+     `audio_streams` (queued by `defer_audio_close` when `AlsaPcmFile` drops under the BKL) last so
+     host memory and `UNMAPPING` are released before any disk I/O, Binder IPC, or lock waits.
 - Immediately after `release_unmapped()`, BKL release calls `spare::refill()`, which fast-exits
   when `!NEED_REFILL.load(Acquire)` and otherwise replenishes missing `MAP_NORESERVE` pieces for
   the `LENS` (8) most-recently-wanted fork sizes (clearing `NEED_REFILL` under `SPARES` once every

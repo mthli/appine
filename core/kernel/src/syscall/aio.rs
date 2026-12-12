@@ -248,7 +248,10 @@ fn has_iter(f: &OpenFile, write: bool) -> bool {
         | FileKind::MessageQueue(_)
         | FileKind::SeccompNotify(_)
         | FileKind::FsContext(_)
-        | FileKind::Bpf(_) => false,
+        | FileKind::Bpf(_)
+        | FileKind::AlsaControl { .. }
+        | FileKind::AlsaPcm { .. }
+        | FileKind::AlsaTimer { .. } => false,
         FileKind::EventFd(_) | FileKind::TimerFd(_) | FileKind::SignalFd(_) => !write,
         FileKind::Device { dev, .. } => match dev {
             Device::Kmsg => write,

@@ -6,6 +6,8 @@
 //! those that need to wait release it temporarily through [`Cx::wait`].
 
 mod aio;
+mod audio;
+pub(crate) use audio::{AlsaControlFile, AlsaPcmFile, AlsaTimerFile};
 mod bpf;
 mod cred;
 pub(crate) mod fast;

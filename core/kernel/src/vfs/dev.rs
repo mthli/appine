@@ -67,6 +67,14 @@ pub const LOOP_MIN_COUNT: u32 = 8;
 /// The `disk` group (6 in Alpine and Debian), which owns the loop nodes as udev's and mdev's
 /// rules set them.
 pub const DISK_GID: u32 = 6;
+/// The ALSA character device major (`CONFIG_SND_DYNAMIC_MINORS=n` static layout).
+pub const ALSA_MAJOR: u32 = 116;
+/// `/dev/snd/controlC0` (card 0 control/mixer interface).
+pub const ALSA_CONTROL_RDEV: u64 = rdev(ALSA_MAJOR, 0);
+/// `/dev/snd/pcmC0D0p` (card 0 device 0 playback PCM).
+pub const ALSA_PCM_PLAYBACK_RDEV: u64 = rdev(ALSA_MAJOR, 16);
+/// `/dev/snd/timer` (ALSA global system timer).
+pub const ALSA_TIMER_RDEV: u64 = rdev(ALSA_MAJOR, 33);
 
 /// The standard character nodes in `/dev`: name, device number, permissions, group. Terminal
 /// devices (tty, console, ptmx) are connected to PTYs by the syscall layer by device number.
@@ -198,6 +206,21 @@ pub(crate) fn populate_gpu(store: &Store, dev: Ino) -> Result<(), Errno> {
             0,
             0,
         )?;
+        Ok(())
+    })
+}
+
+/// Registers the virtual ALSA device nodes only in this machine's boot devtmpfs.
+pub(crate) fn populate_audio(store: &Store, dev: Ino) -> Result<(), Errno> {
+    store.inode_transaction(dev, |s| {
+        let snd = s.mkdir(dev, b"snd", 0o755, 0, 0)?;
+        for (name, node) in [
+            (&b"controlC0"[..], ALSA_CONTROL_RDEV),
+            (&b"pcmC0D0p"[..], ALSA_PCM_PLAYBACK_RDEV),
+            (&b"timer"[..], ALSA_TIMER_RDEV),
+        ] {
+            s.mknod(snd, name, mode::S_IFCHR | 0o666, node, 0, 0)?;
+        }
         Ok(())
     })
 }

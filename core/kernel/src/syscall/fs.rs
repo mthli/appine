@@ -1840,6 +1840,18 @@ pub(super) fn open_char_device(
             ino,
             file: super::gpu::open(cx)?,
         },
+        dev::ALSA_CONTROL_RDEV => FileKind::AlsaControl {
+            ino,
+            file: super::audio::open_control(cx)?,
+        },
+        dev::ALSA_PCM_PLAYBACK_RDEV => FileKind::AlsaPcm {
+            ino,
+            file: super::audio::open_pcm_playback(cx, flags & oflags::O_NONBLOCK != 0)?,
+        },
+        dev::ALSA_TIMER_RDEV => FileKind::AlsaTimer {
+            ino,
+            file: super::audio::open_timer(cx)?,
+        },
         crate::vfs::fuse::DEV_RDEV => FileKind::FuseDev(crate::vfs::fuse::DevFile::new(cred, ino)),
         // Terminal device nodes outside devpts: those in the boot instance
         r => match pts_index(r) {
@@ -2958,6 +2970,24 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
     if let Some((mnt, kind, r)) = ns {
         return super::ns::ioctl(cx, mnt, kind, &r, request, arg);
     }
+    let alsa = match &file.borrow().kind {
+        FileKind::AlsaControl { file, .. } => Some((Some(file.clone()), None, None)),
+        FileKind::AlsaPcm { file, .. } => Some((None, Some(file.clone()), None)),
+        FileKind::AlsaTimer { file, .. } => Some((None, None, Some(file.clone()))),
+        _ => None,
+    };
+    if let Some((ctl, pcm, timer)) = alsa {
+        if let Some(ctl) = ctl {
+            return super::audio::control_ioctl(cx, &ctl, request, arg);
+        }
+        if let Some(pcm) = pcm {
+            let nonblock = file.borrow().nonblocking();
+            return super::audio::pcm_ioctl(cx, &pcm, nonblock, request, arg);
+        }
+        if let Some(timer) = timer {
+            return super::audio::timer_ioctl(cx, &timer, request, arg);
+        }
+    }
     if matches!(file.borrow().kind, FileKind::FuseDev(_)) {
         return super::fuse::dev_ioctl(cx, &file, request, arg);
     }
@@ -3209,6 +3239,12 @@ enum IoPath {
     Fuse(super::fuse::Io),
     /// `/dev/fuse`: a daemon reading requests and writing replies.
     FuseDev,
+    /// Virtual ALSA control device (`/dev/snd/controlC0`): reads queued `snd_ctl_event` records.
+    AlsaControl(Rc<super::AlsaControlFile>),
+    /// Virtual ALSA playback PCM (`/dev/snd/pcmC0D0p`): writes interleaved PCM frames.
+    AlsaPcm(Rc<super::AlsaPcmFile>),
+    /// Virtual ALSA global system timer (`/dev/snd/timer`): reads timer ticks.
+    AlsaTimer(Rc<super::AlsaTimerFile>),
     /// Everything else (files in the store, devices, other synthetic files, and files with no
     /// read or write operation): never waits for data. Regular files are read and written with
     /// the BKL released ([`unlocked_io`]), except `O_APPEND` writes; the rest is done directly
@@ -5842,6 +5878,9 @@ fn read_bytes_inner(
             buf[..message.len()].copy_from_slice(&message);
             Ok(message.len())
         }
+        IoPath::AlsaControl(ctl) => super::audio::control_read(cx, &ctl, nonblock, buf),
+        IoPath::AlsaPcm(_) => Err(Errno::EINVAL),
+        IoPath::AlsaTimer(timer) => super::audio::timer_read(cx, &timer, nonblock, buf),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;
             let pos = offset.unwrap_or(file.borrow().pos);
@@ -6318,6 +6357,8 @@ fn write_bytes_with_flags(
             let vfs = cx.vfs()?;
             crate::vfs::fuse::dev_write(cx, &vfs, file, data)
         }
+        IoPath::AlsaControl(_) | IoPath::AlsaTimer(_) => Err(Errno::EINVAL),
+        IoPath::AlsaPcm(pcm) => super::audio::pcm_write_slice(cx, &pcm, nonblock, data),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;
             let pos = offset.unwrap_or(file.borrow().pos);
@@ -6882,6 +6923,9 @@ fn io_path(f: &OpenFile) -> IoPath {
         } => IoPath::ProcKmsg(log.clone()),
         FileKind::Fuse(h) => IoPath::Fuse(super::fuse::Io::of(h)),
         FileKind::FuseDev(_) => IoPath::FuseDev,
+        FileKind::AlsaControl { file, .. } => IoPath::AlsaControl(file.clone()),
+        FileKind::AlsaPcm { file, .. } => IoPath::AlsaPcm(file.clone()),
+        FileKind::AlsaTimer { file, .. } => IoPath::AlsaTimer(file.clone()),
         _ => IoPath::Local,
     }
 }
@@ -7689,7 +7733,11 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
             block: Some(open), ..
         } => return super::loopdev::seek(&open.dev, pos, offset, whence),
         // As with Linux's /dev/null and the like, seek always succeeds and stays at 0
-        FileKind::Render { .. } | FileKind::GpuFence(_) => return Err(Errno::ESPIPE),
+        FileKind::Render { .. }
+        | FileKind::GpuFence(_)
+        | FileKind::AlsaControl { .. }
+        | FileKind::AlsaPcm { .. }
+        | FileKind::AlsaTimer { .. } => return Err(Errno::ESPIPE),
         FileKind::Device { .. } => return Ok(0),
         FileKind::Directory { entries, node, .. } => {
             // Where SEEK_END and SEEK_DATA/SEEK_HOLE count from: store directories stand in for

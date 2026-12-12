@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full source-verified refresh across pseudo.rs sysfs tables/handlers and hal host_cpus; 9 confirmed, 1 partial applied, 1 bug recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: stale loop sysfs file reads return ENOENT while directory paths retain EISDIR)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: split shared SYS_PLATFORM from SYS_GPU and add conditional SYS_AUDIO /sys/class/sound and /sys/dev/char/116:* paths)
 
 ## Responsibilities
 
@@ -17,9 +17,10 @@
 - `/sys/block/loop<n>/` loop-device attributes, `/sys/block/sda/` (`sda1/`) synthetic rootfs
   backing block attributes, and `/sys/dev/block/<major>:<minor>` symlinks;
 - `/sys/module/overlay/parameters/` defaults, `/sys/kernel/sched_ext/{state,enable_seq}`, the
-  `/sys/fs/cgroup/` mount point, and conditional platform DRM render-node discovery paths (`SYS_GPU`).
+  `/sys/fs/cgroup/` mount point, and conditional platform DRM render-node (`SYS_GPU`) and ALSA
+  sound (`SYS_AUDIO`) discovery paths sharing `SYS_PLATFORM`.
 
-Root: in `core/kernel/src/pseudo.rs`, `SYS_GPU`, `ROOT_BLOCK_DEV`, `ROOT_PART_START`, `SYS_STATIC`,
+Root: in `core/kernel/src/pseudo.rs`, `SYS_PLATFORM`, `SYS_GPU`, `SYS_AUDIO`, `ROOT_BLOCK_DEV`, `ROOT_PART_START`, `SYS_STATIC`,
 `SYS_NET_DIR`, `SYS_BLOCK_DIR`, `SYS_DEV_BLOCK_DIR`, `BLOCK_FILES`, `NET_FILES`, `BRIDGE_FILES`,
 `PORT_FILES`, `SYS_CPU_DIR`, `CPU_FILES`, `HOST_CPU_FILES`, `CGROUP_POINT`,
 `PseudoNode::{SysRoot, Sys, SysCpu, SysNet, SysBrif, SysBlock, SysDevBlock}`, the `sysfs` section
@@ -41,7 +42,7 @@ host CPU and `tx_queue_len` probes (`hal`).
 
 - `PseudoNode` sysfs variants:
   - `SysRoot` (`/sys`);
-  - `Sys(&'static [u8])` (static path from `SYS_STATIC` or `SYS_GPU`);
+  - `Sys(&'static [u8])` (static path from `SYS_STATIC`, `SYS_PLATFORM`, `SYS_GPU`, or `SYS_AUDIO`);
   - `SysCpu(u32, &'static [u8])` (`cpu<n>` or subpath in `CPU_FILES` / `HOST_CPU_FILES`);
   - `SysNet(u32, &'static [u8])` (interface index in mount's netns + subpath in `NET_FILES` /
     `BRIDGE_FILES` / `PORT_FILES`);
@@ -49,7 +50,9 @@ host CPU and `tx_queue_len` probes (`hal`).
   - `SysBlock(u32, &'static [u8])` (`loop<n>` or subpath in `BLOCK_FILES`);
   - `SysDevBlock(u32, u32)` (`/sys/dev/block/<major>:<minor>` symlink for `7:<n>`, `8:0`, `8:1`).
 - `CGROUP_POINT` — `pub(crate) const PseudoNode::Sys(b"fs/cgroup/")`.
-- Fixed tables: `SYS_STATIC` (53 paths), `SYS_GPU` (9 paths, conditional on `k.gpu.is_some()`),
+- Fixed tables: `SYS_STATIC` (53 paths), `SYS_PLATFORM` (3 shared parent directories conditional on
+  `k.gpu.is_some() || k.audio.is_some()`), `SYS_GPU` (6 paths, conditional on `k.gpu.is_some()`),
+  `SYS_AUDIO` (conditional on `k.audio.is_some()`),
   `BLOCK_FILES` (23), `NET_FILES` (36), `BRIDGE_FILES` (10), `PORT_FILES` (4), `CPU_FILES` (19),
   and `HOST_CPU_FILES` (68, sorted for binary search).
 - `HOST_CPU_PRESENT` — process-wide `OnceLock<Box<[[AtomicU8; 68]]>>` caching tri-state
@@ -72,10 +75,16 @@ host CPU and `tx_queue_len` probes (`hal`).
   point, `kernel/sched_ext/{state,enable_seq}` (`disabled\n` and `0\n`), and
   `module/overlay/parameters/` (`redirect_max` = `256\n`; `check_copy_up`, `index`, `metacopy`,
   `nfs_export`, `redirect_always_follow`, `redirect_dir`, `xino_auto` all `N\n`).
-- When `k.gpu.is_some()`, `SYS_GPU` adds `bus/platform/` and `dev/char/226:128/device/`
+- When `k.gpu.is_some() || k.audio.is_some()`, `SYS_PLATFORM` adds shared `bus/`, `bus/platform/`,
+  and `dev/char/` directories once without duplicate `readdir` entries.
+- When `k.gpu.is_some()`, `SYS_GPU` adds `dev/char/226:128/device/`
   (`drm/renderD128/`, symlink `subsystem -> /sys/bus/platform`, and `uevent` reporting
   `OF_FULLNAME=/appine-gpu`, `OF_COMPATIBLE_N=1`, `OF_COMPATIBLE_0=virtio,mmio`) so `libdrm`
   discovers `/dev/dri/renderD128`.
+- When `k.audio.is_some()`, `SYS_AUDIO` adds `class/sound/{card0,controlC0,pcmC0D0p,timer}/*`
+  (`id`, `number`, `dev`, `uevent`, `device`/`subsystem` symlinks) and
+  `dev/char/116:{0,16,33}` symlinks to `/sys/class/sound/{controlC0,pcmC0D0p,timer}` so
+  `alsa-lib`, PulseAudio, and PipeWire discover card 0 without `udevd`.
 - Metadata (`stat`): directories are `0755`, symlinks `0777`, regular files `0444` with reported
   `size = 4096` and `blocks = Some(0)` (`st_blksize` 4096), owned by `(0, 0)`. `SysRoot` has inode
   `1`; all other sysfs nodes hash to `ino_of(node) | 1`.
@@ -173,9 +182,10 @@ host CPU and `tx_queue_len` probes (`hal`).
 
 - `cpus()` must stay consistent with `/proc/cpuinfo`, `/proc/stat`, `status`, `sched_getaffinity`,
   and cgroup `cpuset`.
-- `SYS_GPU`'s device number (`226:128`) must match `/dev/dri/renderD128` (`kernel/vfs`,
-  `kernel/files`), and `SYS_STATIC` supplies the shared `dev/` parent so `SYS_GPU` adds only
-  `dev/char/` without duplicating `dev/`.
+- `SYS_GPU`'s device number (`226:128`) must match `/dev/dri/renderD128` and `SYS_AUDIO`'s device
+  numbers (`116:{0,16,33}`) must match `/dev/snd/{controlC0,pcmC0D0p,timer}` (`kernel/vfs`,
+  `kernel/files`), while `SYS_STATIC` supplies `dev/` and `SYS_PLATFORM` supplies `bus/`,
+  `bus/platform/`, and `dev/char/` without duplication.
 - `HOST_CPU_FILES` must stay strictly lexicographically sorted because `host_cpu_has` indexes
   `HOST_CPU_PRESENT` via `HOST_CPU_FILES.binary_search(&path)`.
 - Dynamic directories (`class/net/`, `block/`, `dev/block/`, `brif/`, and `cpu<digits>` under

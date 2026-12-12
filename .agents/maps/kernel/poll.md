@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: EpollWatches exclusive_objects/watch_mask, SMALL_POLL stack buffers, Epoll::ready data tuples, and poll::arrived timer wake)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: virtual ALSA control/PCM/timer readiness, dynamic interest, and AlsaPcm wake_fd wait handling)
 
 ## Responsibilities
 
@@ -95,7 +95,10 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   (`tty::readiness`), sockets (`net::readiness` → unix, netlink, inet, raw ICMP), message queues,
   seccomp notify, kmsg, `/dev/fuse` (`kernel/fuse`: always writable, readable while a request or
   interrupt waits, only `POLLERR` once aborted or before a mount attached it; it lists its
-  connection's reader object); synthetic files with change notifications (`fd::ProcEvent`:
+  connection's reader object), virtual ALSA devices (`AlsaControl` `POLLIN|POLLRDNORM` on queued
+  events; `AlsaPcm` `POLLOUT|POLLWRNORM` when `PREPARED`/`RUNNING` with `avail >= avail_min`,
+  `POLLOUT|POLLWRNORM|POLLERR` in `XRUN`/`DISCONNECTED`/`OPEN`/`SETUP`, `0` in `PAUSED`/`DRAINING`;
+  `AlsaTimer` polling its host `timerfd` for `POLLIN|POLLRDNORM`); synthetic files with change notifications (`fd::ProcEvent`:
   mounts and mountinfo `POLLIN|POLLRDNORM`, sysfs and cgroup2 files readable and writable, both
   plus `POLLERR|POLLPRI` while changed, their counter as wake object and read arrival,
   `kernel/procfs`, `kernel/sysfs` and `kernel/cgroup`); `O_PATH` files `POLLNVAL`; everything else (regular files,
@@ -120,8 +123,10 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   the thread's event fd; the timeout is the earliest of the deadline and any timerfd deadline;
   pidfd waits listen on CHILD and EXITED. Leader pidfds report `POLLIN | POLLRDNORM` once the
   last thread exits and add `POLLHUP` on reap. A non-leader thread pidfd reports all three on
-  exit or loss of its TID during exec. Signalfd waits listen on SIGNAL. Spurious wakeups
-  rescan under the BKL.
+  exit or loss of its TID during exec. Signalfd waits listen on SIGNAL. `AlsaPcm` waits register
+  the substream's host `eventfd` (`wake_fd`) for host `POLLIN` wakeup without translating it to
+  guest `POLLIN`, draining `wake_fd` and re-evaluating ALSA readiness immediately to avoid missed
+  edges. Spurious wakeups rescan under the BKL.
 - AIO uses the same `Waits`: io_getevents waits on its pending polls' files plus the context's wake
   object (`wait_aio_polls`), and the timer thread takes each eventfd-signalling poll's host fds and
   timerfd expiration (`watch_aio_poll`), relying on its all-channel interest for the rest.
@@ -182,7 +187,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   `HostEpoll::wait_now`, drain only queued entries from `ready_queue` (re-queuing ready entries at
   the tail until `reported` confirms copy-out for `EFAULT` safety and round-robin fairness), and
   scan the `dynamic` list (timers, signalfds, pidfds, nested epolls, `EPOLLEXCLUSIVE`, host stdio,
-  `udp_tap` sockets, duplicate/non-epollable host fds, and unconnected or datagram AF_UNIX sockets); return if
+  `udp_tap` sockets, `AlsaPcm`, `AlsaTimer`, duplicate/non-epollable host fds, and unconnected or datagram AF_UNIX sockets); return if
   anything is ready or past the deadline; interrupted → `EINTR` (never restarted; the temporary
   mask is kept); otherwise wait. `Epoll::ready` (and `HostPollBatch::report`) returns
   `Vec<(usize, u32, u64)>` carrying each interest's `data`, so `epoll_pwait` copies each 16-byte

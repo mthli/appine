@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: deleted cgroup paths for zombies)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: conditional /proc/asound/* and card0/pcm0p/sub0..15 synthetic views via PseudoNode::{Asound, AsoundSub})
 
 ## Responsibilities
 
@@ -44,7 +44,8 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
 
 - `PseudoNode` — every synthetic node: devpts (`PtsRoot(dev)`, `Pts(dev, n)`, `PtsPtmx(dev)`),
   procfs (`ProcRoot`, `Global`, `SelfLink`, `ThreadSelf`, `Static(path)` for `/proc/sysvipc` plus
-  `kernel/sysctl`'s `/proc/sys`, `Pid(ProcId, tid)`, `Entry(ProcId, tid, Entry)`, `Net`, `Fd(ProcId, tid, fd)`, `OpenFd`
+  `kernel/sysctl`'s `/proc/sys`, `Asound(&'static [u8])` and `AsoundSub(u8, &'static [u8])` for
+  conditional `/proc/asound/*`, `Pid(ProcId, tid)`, `Entry(ProcId, tid, Entry)`, `Net`, `Fd(ProcId, tid, fd)`, `OpenFd`
   (the open file an fd link reaches when it is not in the store), `OpenExe` (a deleted program),
   `FdInfo(ProcId, tid, fd)`, `Ns` (the magic link), `NsFile(kind, id)` (the nsfs file), plus `kernel/sysctl`'s
   `NetConf`/`NetSysctl`), `kernel/sysfs`'s `Sys*` variants, `Cgroup(id, name)` (an empty name is
@@ -82,7 +83,9 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
 - Each procfs mount is a new instance with its own device; if the mounter is in a non-initial pid
   namespace, the instance is bound to it (by device, so bind mounts share it), otherwise it uses
   the initial one. Mount options (`hidepid`, `subset`) are ignored.
-- `/proc` lookup tries `self`, `thread-self`, the top-level static directories (`sys/`,
+- `/proc` lookup tries `self`, `thread-self`, `asound` (when `k.audio.is_some()`, exposing
+  `version`, `cards`, `devices`, `pcm`, `timers`, `Appine -> card0`, `card0/id`, `card0/pcm0p/info`,
+  and live `card0/pcm0p/sub0..15/{info,status,hw_params,sw_params}`), the top-level static directories (`sys/`,
   `sysvipc/`), the global files, then a pid; readdir lists them in that order, then the processes
   visible in the instance's namespace, sorted (zombies until reaped; threads are never listed). A
   pid name is mapped through that namespace and may name any thread (`group_of`): `/proc/<tid>` is

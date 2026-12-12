@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: add kernel/dbt-cache outbound dependency after kernel/mmu split)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Machine::start_with_devices optional audio backend wiring and off-BKL AudioCard::shutdown in kill_all)
 
 ## Responsibilities
 
@@ -42,7 +42,7 @@ terminal bridge behaviour (`kernel/tty`).
 
 ## Public entry points
 
-- `Machine::start`, `spawn`, `boot`, `shutdown`, `kill_all`, `take_power`, `Drop for Machine`.
+- `Machine::start`, `start_with_renderer`, `start_with_devices`, `spawn`, `boot`, `shutdown`, `kill_all`, `take_power`, `Drop for Machine`.
 - `run` is the CLI's kernel entry point; it uses `RunOptions`, returns `RunReport`/`RunError`
   and calls the console and wait APIs owned by `kernel/tty` and `kernel/process`.
 - `inittab::parse`, `boot_plan`, `shutdown_plan`, `program`, `script`.
@@ -52,8 +52,9 @@ terminal bridge behaviour (`kernel/tty`).
 
 ### Machine start and host spawn
 
-- `Machine::start_with_renderer` passes the optional renderer to the kernel and its presence to
-  `Vfs::open_with_gpu` during store setup. Existing `Machine::start` callers pass no renderer.
+- `Machine::start_with_devices` passes the optional GPU renderer and optional `AudioBackend` (wrapped
+  in `AudioCard`) to the kernel and their presence to `Vfs::open_with_devices` during store setup.
+  `Machine::start_with_renderer` passes no audio backend and `Machine::start` passes neither.
 
 - `start_kernel` checks `Dbt::is_supported()` before opening the rootfs. An unsupported Tier 1
   request returns `TierUnavailable` without allocating a translator. With Tier 1 and a store,
@@ -101,7 +102,9 @@ terminal bridge behaviour (`kernel/tty`).
 - With init enabled, the program exiting or a power request starts shutdown; a reboot request
   ends the run rather than starting another kernel. Without init, the program's exit is followed
   by `kill_all`. The terminal bridge is joined before the report is returned.
-- Machine drop kills all remaining tasks, flushes any pending persistent DBT cache writes (`DbtDiskCache::flush_pending`), syncs the store, sets `shutting_down` and wakes waiters, joins the timer thread, then stops the watchdog last.
+- Machine drop kills all remaining tasks (`kill_all`, which also invokes `AudioCard::shutdown()`
+  outside the BKL after guest threads exit so active audio streams stop across `shutdown`, `stop`,
+  and `Drop`), flushes any pending persistent DBT cache writes (`DbtDiskCache::flush_pending`), syncs the store, sets `shutting_down` and wakes waiters, joins the timer thread, then stops the watchdog last.
 
 ## Dependencies (inbound / outbound)
 

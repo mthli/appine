@@ -256,6 +256,21 @@ pub(super) fn mmap(
                 deny_write = !f.writable();
                 None
             }
+            FileKind::AlsaPcm { ino, file } => {
+                if !f.readable() || (shared_write && !f.writable()) {
+                    return Err(Errno::EACCES);
+                }
+                if !shared || prot & prot::EXEC != 0 || growsdown {
+                    return Err(Errno::EINVAL);
+                }
+                gpu_mapping = Some(file.mapping(offset, len)?);
+                label = Some((f.path.clone(), *ino));
+                if !f.pseudo {
+                    file_mnt = Some(f.mnt);
+                }
+                deny_write = !f.writable();
+                None
+            }
             // /dev/zero: a private mapping is anonymous memory, a shared one is shared anonymous
             // memory
             FileKind::Device {

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 15 adversarial claims independently verified — 11 confirmed, 4 partial, 0 refuted; all partial statements, source-audit discrepancies, and confirmed bugs applied)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: pipe user copies, ephemeral mapping objects and per-inode fsync durability)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: IoPath, read/write, and lseek ESPIPE dispatch for virtual ALSA control, PCM, and timer files)
 
 ## Responsibilities
 
@@ -21,8 +21,8 @@ Overlay copy-up belongs to `kernel/overlay` and pipe I/O and splice to `kernel/p
   `retired` pins replaced regular handles, `ovl_lower` the old lower handle after copy-up.
   `regular_backing` includes `O_PATH` via `path_object`.
 - `IoPath` selects the backend before dropping the open-file borrow. `Host` carries a raw fd.
-  `Pipe`, `Pty` (side and hangup generation), `Socket`, `EventFd`, `TimerFd`, `SignalFd` and
-  `Inotify` carry backend objects. `Pagemap` and `Mem` upgrade the open-time `Mm` or carry
+  `Pipe`, `Pty` (side and hangup generation), `Socket`, `EventFd`, `TimerFd`, `SignalFd`,
+  `Inotify`, `AlsaControl`, `AlsaPcm`, and `AlsaTimer` carry backend objects. `Pagemap` and `Mem` upgrade the open-time `Mm` or carry
   `None`. `Kmsg` uses the open cursor, `ProcKmsg` the shared log, `Loop` the block device,
   and `Fuse` a daemon handle. `FuseDev` is a unit variant. Its handler looks up the connection
   from the open description when needed. `Local` covers store files, snapshots, other
@@ -239,8 +239,8 @@ position guard. Ordinary SET/CUR/END results must fit a nonnegative signed posit
   stay within device size (CUR zero returns current position). Kmsg takes zero offset, setting
   its sequence to oldest/last-clear/next on SET/DATA/END and returning zero. Other simple
   devices return zero. Path gives `EBADF`. Pipe, PTY, socket, epoll, eventfd, timerfd, signalfd,
-  inotify, pidfd, seccomp notification, FUSE device, filesystem context, BPF, render and fence
-  descriptions give `ESPIPE`.
+  inotify, pidfd, seccomp notification, FUSE device, filesystem context, BPF, render, fence,
+  and ALSA control/PCM/timer descriptions give `ESPIPE`.
 
 ### Sendfile and range copies
 

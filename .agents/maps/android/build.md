@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Android and Cargo release versions updated to 1.4.0 / versionCode 6)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: link NDK libaaudio into libappine.so in hosts/android/build.rs with zero new third-party dependencies or notices)
 
 ## Responsibilities
 
@@ -62,7 +62,8 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   `gpu/` files and `build.ninja`. Inside `gpu/CMakeLists.txt`, a SHA-256 `.patch-stamp` over sorted
   `vkr_*.c`/`vkr_*.h`, both patch files and `vkr_device_object.{py,json}` skips copying, patching and
   code generation when unchanged, and `config.h` is rewritten only when its content changes. The static
-  archive and Android Vulkan, log and Hardware Buffer libraries link into `libappine.so`.
+  archive and Android Vulkan, AAudio (`libaaudio`), log and Hardware Buffer libraries link into
+  `libappine.so` (API 30+; no extra C++ runtime or third-party notice entries).
 - On an Android target `build.rs` asserts the libghostty-vt source (`build.zig` in
   `target/ghostty/libghostty-vt-1.1.0`, or `APPINE_GHOSTTY_SRC`) and the release's Zig packages
   beside it (the same path with `-deps`), panics on any architecture but aarch64, and skips invoking

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-02 (full refresh; 17 claims independently verified across layout/vvar, Linux 6.12 syscalls/seals/MDWE/droppable/anon-names, faults/FUSE/pin_io, queries/dumps and 4 confirmed bugs; 8 confirmed, 9 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: mmap floor in intermediate gaps, effective permissions for EOF faults, and vDSO base checks)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: FileKind::AlsaPcm mmap at offset 0 via Mm::mmap_gpu and ENXIO on ALSA status/control mmap offsets)
 
 ## Responsibilities
 
@@ -103,7 +103,10 @@ qualifies for the vDSO code-sharing identity when its bytes match the original i
    Tmpfs supplies `TmpfsMapping`, FUSE an open-specific `Fill`. Direct-I/O shared FUSE gives
    `ENODEV`. Snapshots reject shared W. Readable zero fds map anon. Shared RO zero loses W
    permanently. Only private anon (including private zero) records grows-down. Render fds need
-   shared, non-exec, non-grows-down. Path fds give `EBADF`, unsupported kinds `ENODEV`.
+   shared, non-exec, non-grows-down. `AlsaPcm` fds return `ENXIO` at ALSA status/control offsets
+   (`0x80000000`/`0x81000000`) to select `SYNC_PTR`, and map their `SharedRing` at offset 0 via
+   `Mm::mmap_gpu` (shared, non-exec, non-grows-down, writable open required for `PROT_WRITE`).
+   Path fds give `EBADF`, unsupported kinds `ENODEV`.
 5. For positive lengths that round without overflow, check MDWE (W+X gives `EACCES`) then memlock.
    At zero allowance explicit `MAP_LOCKED` gives `EPERM`. Above allowance it or `MCL_FUTURE`
    gives `EAGAIN`. `CAP_IPC_LOCK` lifts the limit. `map` rejects zero/overflow length (`EINVAL`).

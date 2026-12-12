@@ -5,17 +5,18 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: pollBatch/setTrackChangedDirs JNI, kill rollback, non-negative uid/gid, 0-len read, GpuConnection fixes, and forward-probe GPU UUID pinning)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: in-process NDK libaaudio playback backend in hosts/android/src/audio.rs wired unconditionally in Native.start)
 
 ## Responsibilities
 
-Runtime JNI, app startup, Venus and the guest browser client span `Native.kt`, `GpuService.kt`, `MainApplication.kt`, `hosts/android/src/{lib,gpu}.rs`, `hosts/android/open-url.c` and the C sources, headers and patches in `hosts/android/gpu/`. GPU `CMakeLists.txt`, manifest and generated rootfs/browser packaging belong to `android/build`, guest shell scripts to `android/setup`, terminal fonts to `android/vtrender`, and instrumentation to `android/tests`.
+Runtime JNI, app startup, Venus, AAudio and the guest browser client span `Native.kt`, `GpuService.kt`, `MainApplication.kt`, `hosts/android/src/{lib,gpu,audio}.rs`, `hosts/android/open-url.c` and the C sources, headers and patches in `hosts/android/gpu/`. GPU `CMakeLists.txt`, manifest and generated rootfs/browser packaging belong to `android/build`, guest shell scripts to `android/setup`, terminal fonts to `android/vtrender`, and instrumentation to `android/tests`.
 
 ## Key types
 
 - `MACHINES` is a process-local `Mutex<BTreeMap<jlong, RegisteredMachine>>`. Each entry holds `Arc<Machine>` and `has_gpu: bool`. `NEXT_HANDLE` starts at 1 and allocates by relaxed `AtomicI64::fetch_add` after successful start. `machines()` recovers a poisoned table lock. `machine(handle)` clones the Arc under that lock.
 - `CANCEL_FLAGS` is a process-local `Mutex<BTreeMap<jlong, Arc<AtomicBool>>>` allocated by `NEXT_CANCEL_FLAG` (starting at 1) for backup cancellation without JNI upcalls on the hot I/O loop.
 - `AndroidRenderer` owns the capset, JVM service reference, machine-process Vulkan mapper and optional reverse `GpuRoute` (physical-device UUID, CPU export and GPU import indices). Each `AndroidContext` uses a `Channel` holding a Java `GpuConnection` and `probe: Option<ProbeRoute>` (`Forward(GpuRoute)` or `Reverse(GpuRoute)`). `AndroidMapping` ties a resource ID to a refcounted `Backing` (address, size, Vulkan memory or SHM, mapper). `CpuExports` holds pending reverse allocations.
+- `AndroidAudioBackend` / `AndroidAudioStream` (`hosts/android/src/audio.rs`) implement `appine_kernel::audio::{AudioBackend, AudioStream}` over NDK `libaaudio` (`AAUDIO_SHARING_MODE_SHARED`, `USAGE_MEDIA`, `CONTENT_TYPE_MUSIC`, float preferred with `i16` fallback, adaptive `NONE` vs `LOW_LATENCY` performance mode, no AudioFocus grab), with a lock-free RT data callback reading `SharedRing` and a background `audio-reconnect` worker that transparently reopens disconnected streams on Bluetooth/headset route changes with bounded retries before marking `DISCONNECTED`.
 - `Native.PollBatch` holds the nullable `listens`, `kills`, `changedDirs` and `loginRuleInputs` arrays plus `power`, `processes` and `cpuTime` returned by `Native.poll`.
 
 ## Public entry points
@@ -105,7 +106,7 @@ After `super.onCreate()`, `MainApplication` returns if the process name equals `
 
 ### Machine lifetime and locking
 
-Under `Rootfs.access.write`, start sets the store and `exception_trace=true`. The default-off GPU flag gates probing. An unavailable renderer ordinarily yields `None` and kernel startup continues. `hasGpu` reports availability at registration, independent of later context failures.
+Under `Rootfs.access.write`, start sets the store and `exception_trace=true`, constructs `AndroidAudioBackend::new()`, and passes both GPU (if enabled and probed) and audio to `Machine::start_with_devices`. The default-off GPU flag gates probing; audio is always enabled and opens AAudio streams lazily on guest PCM `PREPARE`/`START`. An unavailable renderer ordinarily yields `None` and kernel startup continues. `hasGpu` reports availability at registration, independent of later context failures.
 
 Lookup releases the table guard before kernel work. A cloned Arc survives removal. `stop` removes first, then calls `kill_all`. `shutdown` clones the machine, calls `Machine::shutdown(Power::PowerOff, SHUTDOWN_TIMEOUT)`, and unregisters the handle on normal return; a concurrent `stop` or `shutdown` can unregister it during poweroff. Inittab shutdown commands, when enabled, share a 30 s wait budget. SIGTERM and up to 1 s grace precede forced exit and a wait for all guest threads. Both paths drop the removed entry outside the table lock. The last Arc owner runs `Machine::drop`, which kills, syncs, sets the shutdown flag, wakes and joins the timer, then stops the watchdog.
 
@@ -173,8 +174,8 @@ Nonblocking IPv4 TCP connects to loopback, checks `SO_ERROR`, sends token and UR
 
 ### Outbound
 
-- `appine_kernel` supplies machine, store/browse (`kernel/store`, `kernel/store-host`), routing and watchdog APIs.
-- JNI/Binder, Unix fd passing, Vulkan, AHB and patched virglrenderer. The `android_os.c` shim reads options via `getenv` and logs WARN under `appine-venus`.
+- `appine_kernel` supplies machine, store/browse (`kernel/store`, `kernel/store-host`), audio traits (`kernel/files`), routing and watchdog APIs.
+- JNI/Binder, Unix fd passing, Vulkan, AHB, NDK `libaaudio` and patched virglrenderer. The `android_os.c` shim reads options via `getenv` and logs WARN under `appine-venus`.
 - `MainApplication` calls `android/privacy` and `android/reports`. The browser peer is `android/service`.
 
 ## Invariants and gotchas
@@ -211,3 +212,4 @@ None.
 
 - Verify both AHB routes, guest mmap and teardown on physical 16 KiB-page hardware, including driver stalls and OEM-delayed binds.
 - Verify the packaged browser client on Debian and on 16 KiB-page Android.
+- Verify in-process NDK AAudio playback, concurrent multi-substream mixing, Bluetooth/headset route-change reconnect, background/lockscreen playback, and clean shutdown on physical ARM64 Android hardware.

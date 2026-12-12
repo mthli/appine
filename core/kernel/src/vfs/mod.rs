@@ -1902,10 +1902,15 @@ impl Vfs {
     /// the store: no tmpfs used to be mounted on them, and the shared memory and pid files left
     /// there must not stay.
     pub fn open(dir: &Path) -> Result<Vfs, Errno> {
-        Self::open_with_gpu(dir, false)
+        Self::open_with_devices(dir, false, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn open_with_gpu(dir: &Path, gpu: bool) -> Result<Vfs, Errno> {
+        Self::open_with_devices(dir, gpu, false)
+    }
+
+    pub(crate) fn open_with_devices(dir: &Path, gpu: bool, audio: bool) -> Result<Vfs, Errno> {
         let store = Store::open(dir, &[b"dev/shm", b"run"])?;
         // The same as Linux distributions' default mount options
         let flags = ms::NOSUID | ms::NODEV | ms::NOEXEC | ms::RELATIME;
@@ -1974,6 +1979,13 @@ impl Vfs {
         if gpu {
             if let Some(Node::Store(DEV_MOUNT, ino)) = &dev {
                 dev::populate_gpu(&store, *ino)?;
+            } else {
+                return Err(Errno::ENODEV);
+            }
+        }
+        if audio {
+            if let Some(Node::Store(DEV_MOUNT, ino)) = &dev {
+                dev::populate_audio(&store, *ino)?;
             } else {
                 return Err(Errno::ENODEV);
             }

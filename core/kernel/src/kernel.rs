@@ -228,6 +228,8 @@ pub(crate) struct Kernel {
     pub watched: BTreeMap<Tid, Option<ExitStatus>>,
     /// Root filesystem; without it the guest sees no filesystem at all.
     pub gpu: Option<Arc<dyn crate::gpu::Renderer>>,
+    /// Virtual ALSA audio card when the host supplied an audio backend.
+    pub audio: Option<Arc<crate::audio::AudioCard>>,
     pub vfs: Option<Rc<crate::vfs::Vfs>>,
     /// The Machine is shutting down: the timer thread exits.
     pub shutting_down: bool,
@@ -454,6 +456,7 @@ impl Kernel {
             tier,
             watched: BTreeMap::new(),
             gpu: None,
+            audio: None,
             vfs: None,
             shutting_down: false,
             dbt_stats: None,
