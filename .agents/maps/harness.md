@@ -4,6 +4,8 @@
 > See `.agents/decisions/harness.md` for the paired decision history, including pre-split decisions for harness/cli and harness/diff.
 >
 > Verified: 2026-12-12 (full refresh: direct source inspection of `tests/{bench,survey,crash}/`, `scripts/{dev,dev.Dockerfile,bench-proot,build-ltp,ltp,survey}`, and `.github/workflows/`; 11 adversarial claims independently verified — 10 confirmed and 1 partial, corrected below)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: updated references to renamed CLI integration test targets `bench` and `rootfs`)
 
 ## Responsibilities
 
@@ -61,7 +63,7 @@ and bug containment/`TEST_SYSCALL` hooks (`kernel/bug`).
   programs into `<exe_dir>/bench-programs`, runs native and Tier 1 `runs` times (default 5, taking
   min time) and Tier 0 once (unless `--skip-tier0`), fails on stdout drift or native mismatch, and
   prints times, ratios, and geometric means. `--quick` uses `(rounds / 20).max(1)`; `--stats` adds
-  a Tier 1 `--stats` run printing stderr. `bench_programs` (`harness/cli`) checks outputs with
+  a Tier 1 `--stats` run printing stderr. `bench` (`harness/cli`) checks outputs with
   `test_rounds` in `cargo test`.
 - `scripts/bench-proot` builds `appine-proot-bench` (`tests/bench/proot/Dockerfile`: Alpine 3.24's
   static `proot-static` 5.4.0 with `seccomp_filter` and `process_vm` copied into
@@ -184,7 +186,7 @@ and bug containment/`TEST_SYSCALL` hooks (`kernel/bug`).
 
 ### Inbound
 
-- Developers, local scripts, GitHub Actions CI, and `harness/cli`'s `bench_programs` dev-dependency
+- Developers, local scripts, GitHub Actions CI, and `harness/cli`'s `bench` dev-dependency
   on `appine-bench`.
 
 ### Outbound

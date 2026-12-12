@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: `audio_programs` integration suite with `PacedNullAudioBackend` and `tests/guest/audio.c`)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: renamed CLI integration test targets to `guest`, `rootfs`, `bench`, and `audio`)
 
 ## Responsibilities
 
@@ -21,7 +21,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
   — what `appine-run` passes to the kernel's `run`; `RunReport` (status, Tier 1 statistics),
   `RunError` (I/O, rootfs, exec, load, console, Tier 1 unavailable, internal), `ExitStatus`
   (exited, or signalled with signal, pc, fault address and core dump).
-- `Interactive` (in `rootfs_programs.rs`) — a child `appine-run --pty /bin/sh -i` with a fixed
+- `Interactive` (in `rootfs.rs`) — a child `appine-run --pty /bin/sh -i` with a fixed
   prompt and `expect`/`send`/`exit` under 30 s deadlines, killed on drop, for PTY tests.
 
 ## Public entry points
@@ -83,7 +83,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
 - Guest programs (`tests/guest`): assembly built with `$CC` or the host `cc` (`-nostdlib -static
   -no-pie`), C with `musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`, both natively on the
   aarch64 host; most run as host paths, a few are copied into the store.
-- `rootfs_programs` imports the newest Alpine tarball by version under `target/rootfs/` (or
+- `rootfs` imports the newest Alpine tarball by version under `target/rootfs/` (or
   `APPINE_ROOTFS_TARBALL`) into one shared store per test process, which tests running at the same
   time share; groups cover busybox and files, core dumps and the kernel log, shell semantics and
   job control, procfs/sysfs/net, the PTY (interactive shell, ^C/^Z, vi, end of input without a
@@ -97,7 +97,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
   memory-file opens and the lifetime of descriptors opened while the leader was alive.
 - In debug builds the host-refused TCP filter check runs `sockfilter` and the filtered DNAT
   variant of `net_regressions` on both tiers, using hook 14 to force the restricted-host path.
-- `audio_programs` runs end-to-end virtual ALSA guest tests through `Machine::start_with_devices`
+- `audio` runs end-to-end virtual ALSA guest tests through `Machine::start_with_devices`
   with a test-only wall-clock-paced `PacedNullAudioBackend` (leaving `appine-run` CLI options
   unchanged): offline Tier 0 and Tier 1 cases compile `tests/guest/audio.c` with `musl-gcc` to check
   device absence without a backend, `/dev/snd` + `/proc/asound` + `/sys/class/sound` discovery,

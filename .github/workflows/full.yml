@@ -165,7 +165,7 @@ jobs:
         env:
           APPINE_REQUIRE_ROOTFS: "1"
           APPINE_NETWORK_TESTS: "1"
-        run: cargo test -p appine-run --test rootfs_programs -- --exact apk_installs_packages_and_git_clones_over_https
+        run: cargo test -p appine-run --test rootfs -- --exact apk_installs_packages_and_git_clones_over_https
 
       - name: Lockstep (extended)
         run: cargo run --release -p appine-lockstep -- --iterations 200000
