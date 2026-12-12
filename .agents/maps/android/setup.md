@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/setup.md` for the paired decision history (it still holds the decisions on the Settings screen made before it was split out into `android/settings`).
 >
 > Verified: 2026-12-12 (full mapping, 16 claims independently verified across package fetching, verified downloads, store import/backup/swap, per-start setup, OpenRC, mirrors, login rules and shell integration)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: atomic Rootfs.reset staging with async cleanup and IOException, prepare awaiting cleanup, non-negative passwd IDs, and pre-sampled LoginRules.poll)
 
 ## Responsibilities
 
@@ -60,7 +62,7 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 
 ### Store import
 
-- `prepare` runs `recoverSwap(store)` (which acquires `access.write` briefly and uses synchronous default `retire`), returning immediately if `isReady(store)` (`meta.db` exists); `prepare` does not hold `access.write` across import/rename or increment `generation`. Otherwise:
+- `prepare` runs `recoverSwap(store)` (which acquires `access.write` briefly and uses synchronous default `retire`), returning immediately if `isReady(store)` (`meta.db` exists); `prepare` does not hold `access.write` across import/rename or increment `generation`. Otherwise it calls `awaitCleanup()` and deletes any stale `trashDirs(parent, store.name)`, then:
   1. if `store == store(context)`, commits `KEY_DISTRO` (`commit = true`) so a kill mid-import resumes the same distro via `importing(context)`;
   2. deletes `<store>.tmp`;
   3. populates `cacheDir/<distro>.tar.gz` (copies APK `rootfs.tgz` unchecked for Alpine; calls `download` for Debian);
@@ -79,7 +81,7 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 - `mapBackupError` maps native messages `"backup:canceled"` -> `Cancelled`, `"backup:nospace"` -> `NO_SPACE`, `"backup:unsupported_distro"` -> `UNSUPPORTED_DISTRO`, `"backup:wrong_architecture"` -> `WRONG_ARCHITECTURE`, `"backup:invalid_archive"` -> `INVALID_ARCHIVE`; others pass through.
 - `swapStore`: under `access.write`, deletes stale `old`, moves `store` -> `old`, moves `tmp` -> `store` (restoring `old` -> `store` on failure), calls `syncParent`, `onSwapped`, `generation++`, and stages `old` to `storeName.trash-<nanoTime>-<seq>` via `stageForCleanup` (inline delete fallback if rename fails); outside `access.write`, invokes `retireOld`.
 - `recoverSwap`: run before `isReady` in `TerminalService.startOrImport` (`recoverSwap(context)`, async `cleanup`) and `prepare` (`recoverSwap(store)`, sync). Under `access.write`, restores `old` -> `store` (deleting partial `store`, syncing parent) if `!isReady(store) && isReady(old)`; once ready, stages leftover `tmp`/`old` and collects `trashDirs` to retire outside the lock.
-- `reset`: calls `awaitCleanup()`, then under `access.write` increments `generation++` and deletes `rootfs.tmp`, `rootfs.old`, `rootfs.trash-*` and `rootfs` (keeping prefs and cache tarballs).
+- `reset`: under `access.write`, increments `generation++`, stages `rootfs.tmp`, `rootfs.old` and `rootfs` aside via `stageForCleanup` (falling back to inline delete if rename fails), throws `IOException` if `dir.exists()`, calls `syncDir(parent)`, collects staged and leftover `trashDirs`, and outside `access.write` queues `deleteInBackground` for each (keeping prefs and cache tarballs).
 
 ### Per-start preparation and boot
 
@@ -113,10 +115,10 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 
 ### Accounts and login
 
-- `loginAccount` and `regularAccounts` read `/etc/passwd` once: `auto` picks lowest-UID regular user (UID 1000–65533, numeric UID/GID, shell nonempty and not ending in `/nologin` or `/false`), else `root`; `root` defaults to `0:0:/root` if unreadable; missing named account falls back to `root`. `login.sh` applies the same rules without requiring numeric GID or all 7 fields.
+- `loginAccount` and `regularAccounts` read `/etc/passwd` once: `auto` picks lowest-UID regular user (UID 1000–65533, non-negative numeric UID and GID, shell nonempty and not ending in `/nologin` or `/false`), else `root`; `root` defaults to `0:0:/root` if unreadable; missing named account falls back to `root`. `parsePasswd` rejects negative `uid` or `gid`. `login.sh` applies the same rules without requiring numeric GID or all 7 fields.
 - `login.sh` ignores `SIGINT` (`trap '' INT`) during short setup, enables `cancellable` (`trap 'interrupted=1' INT`, default in child) only around `flock 9`, `apk add --wait 3600`, and Debian `apt-get`/`sleep`, and restores `trap - INT` before every `exec`:
   - Detects Alpine (`/etc/alpine-release` -> `wheel`, `doas`, `/etc/doas.d/{30-appine,20-wheel}.conf`) vs Debian (`sudo`, `sudo`, `/etc/sudoers.d/appine`).
-  - `--refresh-rules`: runs `refresh_rules` and exits with its status. `LoginRules.poll` (2 s service poll) skips while a prior waiter thread is alive, samples `Native.loginRuleInputs(machine)` (`/etc`, `/etc/{passwd,group,shadow}`, `/var/lib/appine/admins`), clears `appliedInputs` on change or `null`, spawns `--refresh-rules` without console, and stores `appliedInputs = inputs` on thread `appine-login-rules` only on exit 0.
+  - `--refresh-rules`: runs `refresh_rules` and exits with its status. `LoginRules` exposes `isRefreshing` (`pendingRefresh?.isAlive == true`); `LoginRules.poll(context, sampledInputs = null, hasSampledInputs = false)` (2 s service poll) skips while `isRefreshing`, reuses `sampledInputs` when `hasSampledInputs` is true (else samples `Native.loginRuleInputs(machine)` for `/etc`, `/etc/{passwd,group,shadow}`, `/var/lib/appine/admins`), clears `appliedInputs` on change or `null`, spawns `--refresh-rules` without console, and stores `appliedInputs = inputs` on thread `appine-login-rules` only on exit 0.
   - `refresh_rules` (subshell, `umask 077`, `/run/appine-rules.lock`): upgrades stock `20-wheel.conf` on Alpine, deduplicates `admins`, checks `ingroup` and `/etc/shadow` (passwordless iff field 2 after leading `!`s is empty or `*`; `!hash`, missing entry, or unreadable shadow count as passworded), writes 0440 `$rules.new.$$` and `mv -f`s to `$rules` (deleting `$rules` if none qualify or dir missing, and deleting both `$tmp` and `$rules` on failure).
   - Pre-account installs: installs `/var/cache/appine/procps` then `/var/cache/appine/bubblewrap` offline under `locked` (`/run/appine-install.lock`, `umask 077` around lock creation, braced group so `interrupted=1` propagates), checking `apk info -e`, re-adding by name, and removing cache only on success (retaining failures for retry and respecting user removal).
   - `ensure_shell`: if shell is `/bin/bash` and `/var/cache/appine/bash` exists, under `locked` installs offline if `! apk info -e bash` or `! -x /bin/bash`, runs `apk_add bash`, and removes bundle only on success (still execs `/bin/bash` if world registration fails; falls back to `/bin/sh` if missing).
@@ -149,7 +151,7 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 - `Rootfs.access` prevents `Documents` read-lock opens from overlapping `Native.start`, `exportBackup`, `swapStore`, `recoverSwap`, or `reset` (`access.write`). `prepare` acquires `access.write` only in its leading `recoverSwap(store)` call (not across import/rename); `prepareStart` runs without `access`.
 - `Rootfs.generation` advances under `access.write` in `reset` and `swapStore`; `TerminalFiles` rechecks it under `access.read` before publishing staged imports.
 - A store is ready only once `meta.db` exists after synced rename. `prepare` commits `KEY_DISTRO` before importing (default store only) and deletes the cached tarball only after rename + `syncDir`; on Debian fallback to Alpine, `TerminalService` calls `deleteTarball` to clean up abandoned cache + `.part`. Non-default test stores skip `KEY_DISTRO` but still share `cacheDir/<distro>.tar.gz`.
-- A crash between `swapStore`'s `syncDir` and `commitDistro` can briefly desync `KEY_DISTRO`; `importBackup` needs headroom for both `rootfs` and `rootfs.tmp`, and `rootfs.trash-*` reclaims space asynchronously until drained by `awaitCleanup()` or `recoverSwap`.
+- A crash between `swapStore`'s `syncDir` and `commitDistro` can briefly desync `KEY_DISTRO`; `importBackup` needs headroom for both `rootfs` and `rootfs.tmp`, and `rootfs.trash-*` (retired by `swapStore` and `reset`) reclaims space asynchronously until drained by `awaitCleanup()` (in `prepare` and `importBackup`) or `recoverSwap`.
 - `updateProfile` replaces only exact stock versions (`OLD_PROFILE`, `UNMARKED_PROFILE` by text; `REPLACED_PROFILES` by SHA-256). Edits to `profile.sh` must append the replaced asset's SHA-256 to `REPLACED_PROFILES`; companions (`ashrc`/`bashrc`/`zshrc`/`.zshenv`/`/etc/bash/appine.sh`) only update alongside `profile.sh`. `/etc/motd` is import-only.
 - `writeIfChanged` skips byte-identical `doas.apk` and `appine-open-url` (preserving mode/owner); `ensureGpuCommand` and `xdg-open` skip asset reads and store writes for non-legacy regular files.
 - `/run/appine-rules.lock` and `/run/appine-install.lock` are never nested, both created root-only (`umask 077`), restoring caller umask before other work.

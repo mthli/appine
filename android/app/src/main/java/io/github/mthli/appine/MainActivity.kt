@@ -86,10 +86,10 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     private var toast: Toast? = null
 
     /**
-     * The key of the shortcut or volume key last taken ([dispatchKeyEvent]), whose release is
-     * taken too.
+     * Key codes of active intercepted shortcuts, Escape dismissals, or volume-key switches
+     * ([dispatchKeyEvent]), whose matching releases are swallowed too.
      */
-    private var shortcutKey = 0
+    private val shortcutKeys = HashSet<Int>()
 
     /** The saved menu choice; Android honours the flag only while this window is visible. */
     private var keepScreenOn = false
@@ -224,6 +224,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     }
 
     override fun onPause() {
+        shortcutKeys.clear()
         closeTabList()
         if (Settings.privacyMode(this)) {
             toast?.cancel()
@@ -455,7 +456,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     }
 
     private fun confirmClipboardRead(session: VtSession, text: String) {
-        val preview = if (text.length > CLIPBOARD_PREVIEW) text.take(CLIPBOARD_PREVIEW) + "…" else text
+        val preview = truncatePreview(text, CLIPBOARD_PREVIEW)
         fun mayAllow() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !Privacy.locked(this)
         var allowed = false
         clipboardQuestion = MaterialAlertDialogBuilder(this)
@@ -737,7 +738,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
 
     /**
      * Ask before closing any [busy][VtSession.busy] shell, since hanging it up usually ends its
-     * programs. A running shell without prompt marks always counts as busy.
+     * programs.
      */
     private fun confirmClose(targets: List<VtSession>) {
         if (targets.none { it.busy }) {
@@ -805,21 +806,24 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (Privacy.locked(this)) return true
-        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (layout.tabList.isVisible || shortcutKey == KeyEvent.KEYCODE_ESCAPE)) {
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
+            (layout.tabList.isVisible || layout.searchBar.isVisible || KeyEvent.KEYCODE_ESCAPE in shortcutKeys)
+        ) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                closeTabList()
-                shortcutKey = event.keyCode
-            } else if (event.action == KeyEvent.ACTION_UP) shortcutKey = 0
+                if (layout.tabList.isVisible) closeTabList() else if (layout.searchBar.isVisible) closeSearch()
+                shortcutKeys.add(event.keyCode)
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                shortcutKeys.remove(event.keyCode)
+            }
             return true
         }
         if (event.action == KeyEvent.ACTION_DOWN && (shortcut(event) || volumeKey(event))) {
-            shortcutKey = event.keyCode
+            shortcutKeys.add(event.keyCode)
             return true
         }
         // Its release too, or the terminal would send a release (Kitty protocol) for a key it never
         // saw pressed
-        if (event.action == KeyEvent.ACTION_UP && event.keyCode == shortcutKey) {
-            shortcutKey = 0
+        if (event.action == KeyEvent.ACTION_UP && shortcutKeys.remove(event.keyCode)) {
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -890,7 +894,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
             else -> return false
         }
         // Repeats follow the press: swallowed after a switch, else the volume keeps changing
-        if (event.repeatCount > 0) return shortcutKey == event.keyCode
+        if (event.repeatCount > 0) return event.keyCode in shortcutKeys
         if (!Settings.volumeKeysSwitchTabs(this) || !switchBy(delta)) return false
         layout.screen.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         return true

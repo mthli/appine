@@ -1705,10 +1705,14 @@ fn writers(k: &crate::kernel::Kernel) -> HashSet<MountId> {
             }
     };
     let mut mounts = HashSet::new();
+    let mut seen_fds = HashSet::new();
     for task in k.tasks.values() {
         let res = task.res.borrow();
+        if !seen_fds.insert(Rc::as_ptr(&res.fds) as usize) {
+            continue;
+        }
         let fds = res.fds.borrow();
-        for file in fds.open_fds().into_iter().filter_map(|fd| fds.get(fd).ok()) {
+        for file in fds.files() {
             let f = file.borrow();
             if writes(&f)
                 && let Some(node) = f.node()

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across CPU layout, Tier 0 dispatch, atomics, features, native code and fault recovery)
 >
-> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: repoint Tier 1 optimizer references to engine/dbt-opt)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: sparse itlb_used bitmap flush, odd dbt_lookup_seq recovery in guard.c, and aarch64 guard on host_dit)
 
 ## Responsibilities
 
@@ -45,7 +45,8 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
   exclusive monitor (`excl_addr`, `excl_value`, `excl_size`; size 0 means none), Tier 1 scratch,
   `dbt_fp_loaded`, `nwatch` and group slots (`dbt_groups[8]`), `ivau_page`, 4096 data TLB entries
   for 4 KiB pages, 512 instruction TLB entries, and 1024 superpage TLB entries for 2 MiB mappings.
-  Each data TLB has a used-entry bitmap. The state also holds V0–V31, DIT and 16 slots each for
+  Each TLB (`tlb`, `itlb`, `stlb`) has a used-entry bitmap (`itlb_used[8]` sits in existing
+  alignment padding before `stlb`). The state also holds V0–V31, DIT and 16 slots each for
   breakpoints and watchpoints. Fields before the TLB (`TLB_OFF = 480`) are addressed by
   `engine/dbt` with immediate offsets.
 - `Cpu` — owns one state (pooled: up to 8 spares); `Send`, not `Sync`.
@@ -89,8 +90,9 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
   any fragment sharing a host page with the ABI prefix (falling back to zeroing the whole tail if
   discard fails). Initialization clears the prefix before
   the first TLB and the vector registers, resets DIT and both debug slot counts, and binds the
-  page table. A flush clears used entries in both data TLBs and the entire instruction TLB.
-  Changing active watch ranges or types flushes translations. A breakpoint-only update keeps them.
+  page table. A flush clears only used entries in both data TLBs and the instruction TLB via their
+  `*_used` bitmaps. Changing active watch ranges or types flushes translations. A breakpoint-only
+  update keeps them.
 - `run` syncs host PSTATE.DIT with the guest's, arms the fault guard, and loops; each iteration
   consumes `pending` (a kick ends the run with `Kick`) and executes one instruction.
 - The C exit code is decoded from the state's exit and fault fields; `HostFault` reads the
@@ -192,7 +194,8 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
 - `install_fault_guard` installs SIGSEGV, SIGBUS and SIGILL handlers (chained after ART's); the
   machine installs it only when kernel bugs are contained (release builds by default, or
   `APPINE_ON_BUG`). During a guarded run, a host fault with `si_code > 0` long-jumps back: the host
-  FPCR is restored, `dbt_fp_loaded` is cleared on the thread's active CPU, registered locks are
+  FPCR is restored, `dbt_fp_loaded` is cleared and an odd `dbt_lookup_seq` is advanced by 1
+  (release store) on the thread's active CPU, registered locks are
   released newest first (the outer four of those held;
   deeper ones are counted so drops still pair), the signal is unblocked, and the run returns
   `HostFault`. The locks taken during a run are registered: the native-stub lock, plus `engine/dbt`'s
@@ -263,11 +266,6 @@ compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only 
   processes sharing a page get correct atomicity for free.
 - The `llvm-mc` whitelist check follows LLVM on should-be-one fields: exclusives and LDAR/STLR
   ignore them, CAS/CASP require Rt2 all ones.
-
-## Confirmed bugs / technical debt
-
-- `cpu.c` declares the thread-local `host_dit` on every architecture and uses it only on aarch64.
-  Clang's x86-64 build fails on the unused variable with the project's warning-as-error flags.
 
 ## Open questions
 

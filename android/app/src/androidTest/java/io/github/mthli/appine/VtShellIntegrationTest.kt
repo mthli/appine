@@ -244,11 +244,14 @@ class VtShellIntegrationTest {
         assertTrue(started.await(5, TimeUnit.SECONDS))
         var frames = 0
         while (!stop.get() || frames < 20) {
-            val buf = VtNative.frame(tab, frames % 10 == 0)
-            assertNotNull(buf)
-            val f = VtFrame(buf!!)
-            assertEquals(80, f.cols)
-            assertEquals(24, f.rows)
+            val full = frames % 10 == 0
+            val buf = VtNative.frame(tab, full)
+            if (full) assertNotNull("Expected non-null full frame buffer", buf)
+            if (buf != null) {
+                val f = VtFrame(buf)
+                assertEquals(80, f.cols)
+                assertEquals(24, f.rows)
+            }
             frames++
         }
         writer.join(10_000)
@@ -257,6 +260,9 @@ class VtShellIntegrationTest {
         val (_, finalScreen) = captureScreen(tab, full = true)
         val allText = (0 until finalScreen.rows).joinToString("\n") { rowText(finalScreen, it) }
         assertTrue("Expected final output in screen:\n$allText", allText.contains("line-399"))
+        // Clean incremental frames return null lock-free; explicit full frames still capture.
+        assertNull("Expected clean incremental frame to return null", VtNative.frame(tab, false))
+        assertNotNull("Expected full frame to run even when clean", VtNative.frame(tab, true))
     }
 
     @Test

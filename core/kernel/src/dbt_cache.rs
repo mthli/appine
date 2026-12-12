@@ -582,11 +582,26 @@ impl DbtDiskCache {
                 .extend(jobs.iter().map(|job| ((job.src, job.regs), job.blocks)));
             jobs
         };
+        let mut dir = None;
+        let mut published = HashSet::new();
         for (idx, job) in jobs.into_iter().enumerate() {
             if self.read_only.load(Ordering::Relaxed) {
                 break;
             }
-            let result = self.write(&job);
+            // Acquire the directory lock lazily once per batch instead of per job.
+            let locked = match &dir {
+                Some(file) => file,
+                None => match self.lock_dir() {
+                    Ok(file) => dir.insert(file),
+                    Err(err) => {
+                        if let Some(code) = err.raw_os_error() {
+                            self.note_write_error(code);
+                        }
+                        break;
+                    }
+                },
+            };
+            let result = self.write(locked, &job);
             if let Err(err) = &result
                 && err.raw_os_error().is_some_and(|e| self.note_write_error(e))
             {
@@ -594,17 +609,35 @@ impl DbtDiskCache {
             }
             let mut pending = self.pending.lock().unwrap();
             pending.writing[idx].1 = 0;
-            if matches!(result, Ok(true)) {
-                pending.record_persisted((job.src, job.regs), job.blocks);
+            match result {
+                Ok(WriteOutcome::Published) => {
+                    pending.record_persisted((job.src, job.regs), job.blocks);
+                    published.insert(job.name);
+                }
+                Ok(WriteOutcome::Unchanged) => {
+                    pending.record_persisted((job.src, job.regs), job.blocks);
+                }
+                Ok(WriteOutcome::Skipped) | Err(_) => {}
             }
+        }
+        // Run eviction (and stale `.tmp` cleanup) once per batch, exempting all images published
+        // in this batch.
+        if let Some(locked) = &dir
+            && !published.is_empty()
+        {
+            evict_exempt(
+                locked,
+                |name| published.contains(name),
+                MAX_CACHE_BYTES,
+                MAX_CACHE_FILES,
+            );
         }
         self.pending.lock().unwrap().writing.clear();
     }
 
-    fn write(&self, job: &PendingImage) -> io::Result<bool> {
-        let dir = self.lock_dir()?;
+    fn write(&self, dir: &File, job: &PendingImage) -> io::Result<WriteOutcome> {
         let name = &job.name;
-        let latest = match read_image(&dir, name, None) {
+        let latest = match read_image(dir, name, None) {
             Ok((image, _)) => Some(image),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => None,
             Err(err)
@@ -623,27 +656,30 @@ impl DbtDiskCache {
             .and_then(|old| old.merge(&job.image, &job.src.dbt_source, job.regs));
         let image = match &merged {
             Some(merged) => merged,
-            None if job.require_base => return Ok(false),
+            None if job.require_base => return Ok(WriteOutcome::Skipped),
             None => &job.image,
         };
         if latest
             .as_ref()
             .is_some_and(|old| old.as_bytes() == image.as_bytes())
         {
-            return Ok(true);
+            return Ok(WriteOutcome::Unchanged);
         }
-        // Reclaim abandoned temporary files from crashed writers before allocating space.
-        scan_cache_dir(&dir, None);
-        if let Err(err) = publish_image(&dir, name, image) {
+        if let Err(err) = publish_image(dir, name, image) {
             if err.raw_os_error() != Some(libc::ENOSPC) {
                 return Err(err);
             }
-            evict(&dir, name, 0, 0);
-            publish_image(&dir, name, image)?;
+            evict(dir, name, 0, 0);
+            publish_image(dir, name, image)?;
         }
-        evict(&dir, name, MAX_CACHE_BYTES, MAX_CACHE_FILES);
-        Ok(true)
+        Ok(WriteOutcome::Published)
     }
+}
+
+enum WriteOutcome {
+    Skipped,
+    Unchanged,
+    Published,
 }
 
 fn create_temp(fd: RawFd) -> io::Result<(CString, File)> {
@@ -762,7 +798,7 @@ fn scan_cache_dir(dir: &File, mut visit_image: Option<&mut ImageVisitor<'_>>) {
     unsafe { libc::closedir(entries) };
 }
 
-fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
+fn evict_exempt(dir: &File, is_exempt: impl Fn(&CStr) -> bool, max_bytes: u64, max_files: usize) {
     let mut files = Vec::new();
     let mut bytes = 0u64;
     let mut count = 0;
@@ -772,7 +808,7 @@ fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
             count += 1;
             let size = st.st_size as u64;
             bytes = bytes.saturating_add(size);
-            if name != newest {
+            if !is_exempt(name) {
                 files.push(((st.st_mtime, st.st_mtime_nsec), name.to_owned(), size));
             }
         }),
@@ -793,6 +829,10 @@ fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
             bytes -= size;
         }
     }
+}
+
+fn evict(dir: &File, newest: &CStr, max_bytes: u64, max_files: usize) {
+    evict_exempt(dir, |name| name == newest, max_bytes, max_files);
 }
 
 #[cfg(test)]
@@ -1988,5 +2028,33 @@ mod tests {
                 .persisted
                 .contains_key(&(src, regs))
         );
+    }
+
+    #[test]
+    fn batch_flush_cleans_stale_tmp_and_exempts_all_published_names() {
+        let dir = Temp::new();
+        for i in 0..8 {
+            let path = dir.0.join(format!("{i}.dbt"));
+            fs::write(&path, [0; 10]).unwrap();
+            File::open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(i))
+                .unwrap();
+        }
+        let stale_tmp = dir.0.join(".appine-dbt-99-1.tmp");
+        File::create(&stale_tmp)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let dir_fd = File::open(&dir.0).unwrap();
+        let exempt: HashSet<CString> = [c"0.dbt".to_owned(), c"1.dbt".to_owned()]
+            .into_iter()
+            .collect();
+        evict_exempt(&dir_fd, |name| exempt.contains(name), 50, 6);
+        assert!(!stale_tmp.exists());
+        assert!(dir.0.join("0.dbt").exists());
+        assert!(dir.0.join("1.dbt").exists());
+        assert!(!dir.0.join("2.dbt").exists());
+        assert!(dir.0.join("7.dbt").exists());
     }
 }

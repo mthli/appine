@@ -52,6 +52,7 @@
 //! host memory ([`Mm::sync`](crate::mm::Mm::sync)), just as for guest code's own memory accesses.
 //! It is not marked while sleeping, and after waking it no longer accesses guest memory.
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -150,8 +151,7 @@ struct Paths {
     /// `newfstatat`/`statx`/`readlinkat` directory search checks and `faccessat2(..., AT_EACCESS)`.
     eaccess_cred: CachedCred,
     /// Real-ID credentials (`cx.cred().for_access()`) used by `faccessat` / `faccessat2` without
-    /// `AT_EACCESS`. Both `access_cred` and `eaccess_cred` may lack `searches_all`, in which case
-    /// [`Paths::faccessat`] falls back to the BKL path before reading guest memory.
+    /// `AT_EACCESS`. Non-owner ACL or group-dependent checks fall back to the BKL path.
     access_cred: CachedCred,
 }
 
@@ -276,34 +276,40 @@ impl Fast {
             || crate::seccomp::always_allowed(task, s.x[8])
     }
 
+    #[inline(always)]
     fn dispatch(&self, shared: &Shared, task: &Task, cpu: &Cpu) -> Option<Done> {
         let s = cpu.state();
-        let a = [s.x[0], s.x[1], s.x[2], s.x[3], s.x[4], s.x[5]];
         match s.x[8] {
             63 => self
-                .pipe_io(shared, cpu, a[0] as i32, a[1], a[2] as usize, false)
+                .pipe_io(shared, cpu, s.x[0] as i32, s.x[1], s.x[2] as usize, false)
                 .map(Done::InGuest),
             64 => self
-                .pipe_io(shared, cpu, a[0] as i32, a[1], a[2] as usize, true)
-                .or_else(|| self.tty_write(shared, cpu, a[0] as i32, a[1], a[2] as usize))
+                .pipe_io(shared, cpu, s.x[0] as i32, s.x[1], s.x[2] as usize, true)
+                .or_else(|| self.tty_write(shared, cpu, s.x[0] as i32, s.x[1], s.x[2] as usize))
                 .map(Done::InGuest),
             66 => self
-                .tty_writev(shared, cpu, a[0] as i32, a[1], a[2] as i32)
+                .tty_writev(shared, cpu, s.x[0] as i32, s.x[1], s.x[2] as i32)
                 .map(Done::InGuest),
-            98 if a[1] as u32 & FUTEX_PRIVATE_FLAG != 0 || !self.in_shared_map(a[0]) => {
-                futex(shared, (task, cpu, self.mm), &a, self.time[0])
+            98 if s.x[1] as u32 & FUTEX_PRIVATE_FLAG != 0 || !self.in_shared_map(s.x[0]) => {
+                futex(shared, (task, cpu, self.mm), self.time[0])
             }
-            101 => nanosleep(task, cpu, a[0]),
+            101 => nanosleep(task, cpu, s.x[0]),
             115 => {
-                let clock = a[0] as i32;
-                clock_nanosleep(task, cpu, (clock, self.offset(clock)), a[1] as u32, a[2])
+                let clock = s.x[0] as i32;
+                clock_nanosleep(
+                    task,
+                    cpu,
+                    (clock, self.offset(clock)),
+                    s.x[1] as u32,
+                    s.x[2],
+                )
             }
             124 => Some(Done::LeftGuest(sched_yield(task))),
             113 => self
-                .clock_gettime(cpu, a[0] as i32, a[1])
+                .clock_gettime(cpu, s.x[0] as i32, s.x[1])
                 .map(Done::InGuest),
-            114 => clock_getres(cpu, a[0] as i32, a[1]).map(Done::InGuest),
-            169 => gettimeofday(cpu, a[0], a[1]).map(Done::InGuest),
+            114 => clock_getres(cpu, s.x[0] as i32, s.x[1]).map(Done::InGuest),
+            169 => gettimeofday(cpu, s.x[0], s.x[1]).map(Done::InGuest),
             // getpid, getppid, getuid, geteuid, getgid, getegid, gettid
             172..=178 => {
                 if shared.fast_epoch() != self.epoch {
@@ -326,11 +332,18 @@ impl Fast {
                     return None;
                 }
                 match s.x[8] {
-                    48 => p.faccessat(cpu, a[0] as i32, a[1], a[2] as u32, 0),
-                    78 => p.readlinkat(cpu, a[0] as i32, a[1], a[2], a[3] as usize),
-                    79 => p.newfstatat(cpu, a[0] as i32, a[1], a[2], a[3] as u32),
-                    291 => p.statx(cpu, a[0] as i32, a[1], a[2] as u32, a[3] as u32, a[4]),
-                    _ => p.faccessat(cpu, a[0] as i32, a[1], a[2] as u32, a[3] as u32),
+                    48 => p.faccessat(cpu, s.x[0] as i32, s.x[1], s.x[2] as u32, 0),
+                    78 => p.readlinkat(cpu, s.x[0] as i32, s.x[1], s.x[2], s.x[3] as usize),
+                    79 => p.newfstatat(cpu, s.x[0] as i32, s.x[1], s.x[2], s.x[3] as u32),
+                    291 => p.statx(
+                        cpu,
+                        s.x[0] as i32,
+                        s.x[1],
+                        s.x[2] as u32,
+                        s.x[3] as u32,
+                        s.x[4],
+                    ),
+                    _ => p.faccessat(cpu, s.x[0] as i32, s.x[1], s.x[2] as u32, s.x[3] as u32),
                 }
                 .map(Done::InGuest)
             }
@@ -375,6 +388,9 @@ impl Fast {
             && self.fd_epoch.load(Ordering::Acquire) == self.fd_epoch_seen
     }
 
+    /// Out-of-line so its 4 KiB stack scratch buffer neither forces a stack probe on every
+    /// [`Fast::syscall`] entry nor pushes [`Fast::dispatch`] past the inlining threshold.
+    #[inline(never)]
     fn tty_write(
         &self,
         shared: &Shared,
@@ -390,11 +406,13 @@ impl Fast {
         if !self.tty_epochs_match(shared) {
             return None;
         }
-        let mut scratch = [0u8; FAST_TTY_MAX];
-        read(cpu, addr, &mut scratch[..len])?;
-        self.tty_write_bytes(shared, entry, &scratch[..len])
+        let mut scratch = [const { MaybeUninit::<u8>::uninit() }; FAST_TTY_MAX];
+        let data = read(cpu, addr, &mut scratch[..len])?;
+        self.tty_write_bytes(shared, entry, data)
     }
 
+    /// Out-of-line for the same reason as [`Self::tty_write`].
+    #[inline(never)]
     fn tty_writev(
         &self,
         shared: &Shared,
@@ -411,8 +429,8 @@ impl Fast {
             return None;
         }
         let count = iovcnt as usize;
-        let mut iov_raw = [0u8; FAST_TTY_IOV_MAX * 16];
-        read(cpu, iov_addr, &mut iov_raw[..count * 16])?;
+        let mut iov_raw = [const { MaybeUninit::<u8>::uninit() }; FAST_TTY_IOV_MAX * 16];
+        let iov_raw = read(cpu, iov_addr, &mut iov_raw[..count * 16])?;
         let mut iovs = [(0u64, 0usize); FAST_TTY_IOV_MAX];
         let mut total = 0usize;
         for (i, slot) in iovs.iter_mut().take(count).enumerate() {
@@ -431,7 +449,7 @@ impl Fast {
         if total == 0 {
             return None;
         }
-        let mut scratch = [0u8; FAST_TTY_MAX];
+        let mut scratch = [const { MaybeUninit::<u8>::uninit() }; FAST_TTY_MAX];
         let mut pos = 0;
         for &(base, len) in iovs.iter().take(count) {
             if len == 0 {
@@ -440,7 +458,10 @@ impl Fast {
             read(cpu, base, &mut scratch[pos..pos + len])?;
             pos += len;
         }
-        self.tty_write_bytes(shared, entry, &scratch[..total])
+        debug_assert_eq!(pos, total);
+        // SAFETY: `read` initialized every byte in `scratch[..total]`.
+        let data = unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), total) };
+        self.tty_write_bytes(shared, entry, data)
     }
 
     fn tty_write_bytes(
@@ -557,18 +578,18 @@ const CLOCK_BOOTTIME: i32 = 7;
 const TIMER_ABSTIME: u32 = 1;
 
 /// Futex wait and wake of `misc::futex` for private keys (`FUTEX_PRIVATE_FLAG` on any writable
-/// page, or non-private operations on private memory), with `a` the syscall arguments and `mm`
-/// the address space's [`crate::mm::Mm::id`]. The timeout is relative in FUTEX_WAIT and absolute
-/// in WAIT_BITSET.
+/// page, or non-private operations on private memory), reading syscall arguments from `cpu` with
+/// `mm` as the address space's [`crate::mm::Mm::id`]. The timeout is relative in FUTEX_WAIT and
+/// absolute in WAIT_BITSET.
 /// `monotonic` is the monotonic clock's offset in the time namespace (WAIT_BITSET's absolute
 /// timeout is converted with it).
-fn futex(
-    shared: &Shared,
-    (task, cpu, mm): (&Task, &Cpu, u64),
-    a: &[u64; 6],
-    monotonic: i64,
-) -> Option<Done> {
-    let (uaddr, op, val, timeout, val3) = (a[0], a[1] as u32, a[2] as u32, a[3], a[5] as u32);
+/// Out-of-line so its wait/drop state does not inflate [`Fast::syscall`]'s stack frame or
+/// register saves.
+#[inline(never)]
+fn futex(shared: &Shared, (task, cpu, mm): (&Task, &Cpu, u64), monotonic: i64) -> Option<Done> {
+    let s = cpu.state();
+    let (uaddr, op, val, timeout, val3) =
+        (s.x[0], s.x[1] as u32, s.x[2] as u32, s.x[3], s.x[5] as u32);
     let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     // FUTEX_CLOCK_REALTIME with another command is ENOSYS, which the BKL path answers
     if op & FUTEX_CLOCK_REALTIME != 0 && cmd != FUTEX_WAIT_BITSET {
@@ -730,8 +751,8 @@ fn sched_yield(task: &Task) -> SysResult {
 /// Reads a `struct timespec` from guest memory (`super::read_timespec`). Returns None when it
 /// cannot be read or is invalid, so the BKL path reports the error.
 fn read_timespec(cpu: &Cpu, addr: u64) -> Option<Duration> {
-    let mut b = [0u8; 16];
-    read(cpu, addr, &mut b)?;
+    let mut b = [const { MaybeUninit::<u8>::uninit() }; 16];
+    let b = read(cpu, addr, &mut b)?;
     let sec = i64::from_le_bytes(b[..8].try_into().unwrap());
     let nsec = i64::from_le_bytes(b[8..].try_into().unwrap());
     super::timespec(sec, nsec)
@@ -757,8 +778,24 @@ impl Paths {
         if size as isize <= 0 {
             return None;
         }
-        let mut path_buf = [0u8; PATH_MAX];
+        let mut path_buf = [const { MaybeUninit::<u8>::uninit() }; PATH_MAX];
         let (cwd, path) = self.read_at(cpu, dirfd, path, &mut path_buf)?;
+        let mut small = [0u8; 256];
+        let small_cap = size.min(small.len());
+        let n = match self.vfs.readlink(
+            self.root,
+            cwd,
+            path,
+            &mut small[..small_cap],
+            self.eaccess_cred,
+        )? {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+        if n < small.len() || size <= small.len() {
+            write(cpu, buf, &small[..n])?;
+            return Some(Ok(n as u64));
+        }
         let mut out = [0u8; PATH_MAX];
         let cap = size.min(out.len());
         let n = match self
@@ -791,10 +828,7 @@ impl Paths {
         } else {
             self.access_cred
         };
-        if !cred.searches_all() {
-            return None;
-        }
-        let mut path_buf = [0u8; PATH_MAX];
+        let mut path_buf = [const { MaybeUninit::<u8>::uninit() }; PATH_MAX];
         let (cwd, path) = self.read_at(cpu, dirfd, path, &mut path_buf)?;
         self.vfs
             .access(
@@ -853,7 +887,7 @@ impl Paths {
     /// The case of `fs::stat_at` where the path is not empty and starts at the root or the current
     /// directory.
     fn stat(&self, cpu: &Cpu, dirfd: i32, path: u64, flags: u32) -> Option<Result<Stat, Errno>> {
-        let mut buf = [0u8; PATH_MAX];
+        let mut buf = [const { MaybeUninit::<u8>::uninit() }; PATH_MAX];
         let (cwd, path) = self.read_at(cpu, dirfd, path, &mut buf)?;
         self.vfs.stat(
             self.root,
@@ -871,7 +905,7 @@ impl Paths {
         cpu: &Cpu,
         dirfd: i32,
         addr: u64,
-        buf: &'b mut [u8; PATH_MAX],
+        buf: &'b mut [MaybeUninit<u8>; PATH_MAX],
     ) -> Option<(Ino, &'b [u8])> {
         let path = read_path(cpu, addr, buf)?;
         let cwd = match path.first()? {
@@ -883,9 +917,13 @@ impl Paths {
     }
 }
 
-/// Reads a NUL-terminated path from guest memory into `buf` (`syscall::read_path`). Returns None
-/// when it cannot be read or is too long.
-fn read_path<'b>(cpu: &Cpu, addr: u64, buf: &'b mut [u8; PATH_MAX]) -> Option<&'b [u8]> {
+/// Reads a NUL-terminated path from guest memory into `buf` (`syscall::read_path`). Returns the
+/// initialized prefix before the NUL byte, or None when it cannot be read or is too long.
+fn read_path<'b>(
+    cpu: &Cpu,
+    addr: u64,
+    buf: &'b mut [MaybeUninit<u8>; PATH_MAX],
+) -> Option<&'b [u8]> {
     let mut done = 0;
     while done < buf.len() {
         let cur = addr.checked_add(done as u64)?;
@@ -895,27 +933,53 @@ fn read_path<'b>(cpu: &Cpu, addr: u64, buf: &'b mut [u8; PATH_MAX]) -> Option<&'
         // released meanwhile
         let bytes = unsafe { std::slice::from_raw_parts(host.as_ptr(), chunk) };
         if let Some(n) = bytes.iter().position(|&b| b == 0) {
-            buf[done..done + n].copy_from_slice(&bytes[..n]);
-            return Some(&buf[..done + n]);
+            // SAFETY: MaybeUninit<u8> has the same layout as u8, and `buf[..done + n]` is
+            // initialized after this copy.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buf[done..].as_mut_ptr().cast::<u8>(),
+                    n,
+                );
+                return Some(std::slice::from_raw_parts(
+                    buf.as_ptr().cast::<u8>(),
+                    done + n,
+                ));
+            }
         }
-        buf[done..done + chunk].copy_from_slice(bytes);
+        // SAFETY: MaybeUninit<u8> has the same layout as u8 and `chunk <= buf.len() - done`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                buf[done..].as_mut_ptr().cast::<u8>(),
+                chunk,
+            );
+        }
         done += chunk;
     }
     None
 }
 
-/// Reads guest memory, requiring every page to be readable; returns None when it cannot be read.
-fn read(cpu: &Cpu, addr: u64, buf: &mut [u8]) -> Option<()> {
+/// Reads guest memory into `buf`, requiring every page to be readable; returns the initialized
+/// slice, or None when it cannot be read.
+fn read<'b>(cpu: &Cpu, addr: u64, buf: &'b mut [MaybeUninit<u8>]) -> Option<&'b [u8]> {
     let mut done = 0;
     while done < buf.len() {
         let cur = addr.checked_add(done as u64)?;
         let chunk = ((PAGE_SIZE - cur % PAGE_SIZE) as usize).min(buf.len() - done);
         let host = cpu.translate(cur, prot::READ)?;
-        // SAFETY: as in read_path
-        unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), buf[done..].as_mut_ptr(), chunk) };
+        // SAFETY: as in read_path; MaybeUninit<u8> has the same layout as u8.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                host.as_ptr(),
+                buf[done..].as_mut_ptr().cast::<u8>(),
+                chunk,
+            );
+        }
         done += chunk;
     }
-    Some(())
+    // SAFETY: every byte in `buf` was initialized by the loop above.
+    Some(unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) })
 }
 
 /// Writes guest memory, requiring every page to be writable; returns None when it cannot be
@@ -1252,7 +1316,17 @@ mod tests {
         let guard = shared.lock();
         assert_eq!(f.io(64, 1, addr, 4), None);
         drop(guard);
+        // An unrelated empty epoll fd leaves the fast pipe path enabled; adding this pipe falls
+        // back to the BKL, and closing the epoll restores the fast path.
         let epfd = f.locked(|cx, _| poll::epoll_create1(cx, 0).unwrap() as i32);
+        assert_eq!(f.io(64, 1, addr, 4), Some(4));
+        assert_eq!(f.io(63, 0, addr + PAGE_SIZE, 4), Some(4));
+        f.locked(|cx, _| {
+            let mut ev = [0u8; 16];
+            ev[..4].copy_from_slice(&1u32.to_le_bytes()); // EPOLLIN
+            super::super::put(cx, addr + 256, ev).unwrap();
+            poll::epoll_ctl(cx, epfd, 1, 0, addr + 256).unwrap();
+        });
         assert_eq!(f.io(64, 1, addr, 4), None);
         f.locked(|cx, _| fs::close(cx, epfd).unwrap());
         assert_eq!(f.io(64, 1, addr, 4), Some(4)); // non-pipe fd leaves snapshot valid
@@ -2310,6 +2384,66 @@ mod tests {
                 );
             }
 
+            let read_long_out = |cx: &Cx<'_>, len: usize| {
+                let mut out = vec![0u8; len];
+                cx.mm()
+                    .read(crate::uaccess::UserSlice::new(out_addr, len), &mut out)
+                    .unwrap();
+                out
+            };
+            // Create and cache a 300-byte symlink target to cover the 256-byte -> PATH_MAX buffer
+            // fallback in Paths::readlinkat.
+            let long_target = vec![b'a'; 300];
+            {
+                let vfs = cx.vfs().unwrap();
+                let root = crate::vfs::store::ROOT;
+                vfs.store()
+                    .symlink(root, b"longlink", &long_target, 0, 0)
+                    .unwrap();
+            }
+            let long_args = |size: usize| {
+                [
+                    AT_FDCWD as i64 as u64,
+                    path_addr,
+                    out_addr,
+                    size as u64,
+                    0,
+                    0,
+                ]
+            };
+            write_cstr(&cx, path_addr, b"/longlink");
+            // Warm the store metadata + symlink target cache via one slow-path call.
+            assert_eq!(
+                run_slow(&mut cx, &mut fx.cpu, 78, long_args(512)),
+                long_target.len() as u64
+            );
+            for size in [64usize, 256, 300, 512] {
+                cx.mm()
+                    .write(
+                        crate::uaccess::UserSlice::new(out_addr, 512),
+                        &[0xAAu8; 512],
+                    )
+                    .unwrap();
+                cx.task.sync.in_guest.store(true, Ordering::SeqCst);
+                let outcome =
+                    run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, 78, long_args(size));
+                assert_eq!(outcome, FastOutcome::InGuest);
+                let fast_ret = fx.cpu.state().x[0];
+                let fast_out = read_long_out(&cx, 512);
+
+                cx.mm()
+                    .write(
+                        crate::uaccess::UserSlice::new(out_addr, 512),
+                        &[0xAAu8; 512],
+                    )
+                    .unwrap();
+                let slow_ret = run_slow(&mut cx, &mut fx.cpu, 78, long_args(size));
+                let slow_out = read_long_out(&cx, 512);
+                assert_eq!(fast_ret, slow_ret);
+                assert_eq!(fast_ret as usize, size.min(long_target.len()));
+                assert_eq!(fast_out, slow_out);
+            }
+
             // Fallback cases: size <= 0, empty path, non-AT_FDCWD relative path, uncached path,
             // mount point (/proc), read-only output buffer.
             for (label, dirfd, path, buf, size) in [
@@ -2507,8 +2641,8 @@ mod tests {
 
             // Setuid-root credentials (ruid=1000, euid=0, full caps, securebits=0):
             // - AT_EACCESS uses effective caps (fast path returns Ok(0) on /bin/secret).
-            // - Without AT_EACCESS, for_access() drops caps for non-root ruid=1000, so fast path
-            //   MUST fall back and slow path returns EACCES on 0600 root-owned /bin/secret.
+            // - Without AT_EACCESS, for_access() drops caps for non-root ruid=1000, so on 0600
+            //   root-owned /bin/secret (group-independent) the fast path returns EACCES directly.
             let mut setuid_cred = cx.cred();
             setuid_cred.ruid = 1000;
             setuid_cred.rgid = 1000;
@@ -2533,21 +2667,21 @@ mod tests {
 
             for (nr, flags) in [(48u64, 0u32), (439, 0)] {
                 let args = acc_args(AT_FDCWD, R_OK, flags);
-                assert_eq!(
-                    run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, nr, args),
-                    FastOutcome::Fallback,
-                    "setuid-root without AT_EACCESS must fall back for syscall {nr}"
-                );
-                assert_eq!(
-                    run_slow(&mut cx, &mut fx.cpu, nr, args),
-                    Errno::EACCES.to_syscall_return()
+                assert_fast_in_guest_matches_slow(
+                    &fast,
+                    &shared,
+                    &mut cx,
+                    &mut fx.cpu,
+                    nr,
+                    args,
+                    Errno::EACCES.to_syscall_return(),
                 );
             }
 
             // SECBIT_NO_SETUID_FIXUP with ruid=1000, euid=0, CAP_DAC_READ_SEARCH only:
             // access_cred keeps fsuid=1000 and CAP_DAC_READ_SEARCH, so on uid-1000 0400
-            // /bin/owned_ro, R_OK -> fast Ok(0) and W_OK -> fast EACCES; on uid-0 /bin/plain,
-            // W_OK falls back to BKL.
+            // /bin/owned_ro, R_OK -> fast Ok(0) and W_OK -> fast EACCES; on uid-0 0644 /bin/plain,
+            // W_OK is group-independent and also returns fast EACCES directly.
             let mut fixup_cred = cx.cred();
             fixup_cred.securebits = secbit::NO_SETUID_FIXUP;
             fixup_cred.cap_effective = 1 << cap::DAC_READ_SEARCH;
@@ -2576,16 +2710,14 @@ mod tests {
             );
 
             write_cstr(&cx, path_addr, b"/bin/plain");
-            assert_eq!(
-                run_fast_outcome(
-                    &fast,
-                    &shared,
-                    cx.task,
-                    &mut fx.cpu,
-                    48,
-                    acc_args(AT_FDCWD, W_OK, 0)
-                ),
-                FastOutcome::Fallback
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                48,
+                acc_args(AT_FDCWD, W_OK, 0),
+                Errno::EACCES.to_syscall_return(),
             );
 
             // Restore root credentials and test ROOT_MOUNT MS_NOEXEC and ROOT_DEV MS_RDONLY.
@@ -2655,6 +2787,7 @@ mod tests {
                 let store = vfs.store();
                 let pub_dir = store.mkdir(ROOT, b"pub", 0o755, 0, 0).unwrap();
                 let _ = store.create_file(pub_dir, b"f", 0o644, 0, 0).unwrap();
+                let _ = store.create_file(pub_dir, b"gdep", 0o640, 0, 1000).unwrap();
                 let _ = store.symlink(pub_dir, b"l", b"f", 0, 0).unwrap();
                 let owned = store.mkdir(ROOT, b"owned", 0o700, 1000, 1000).unwrap();
                 let _ = store.create_file(owned, b"f", 0o600, 1000, 1000).unwrap();
@@ -2668,6 +2801,7 @@ mod tests {
                 }
                 for (d, name) in [
                     (pub_dir, b"f".as_slice()),
+                    (pub_dir, b"gdep".as_slice()),
                     (pub_dir, b"l".as_slice()),
                     (owned, b"f".as_slice()),
                     (priv_dir, b"f".as_slice()),
@@ -2759,11 +2893,132 @@ mod tests {
             );
             assert_eq!(run_slow(&mut cx, &mut fx.cpu, 79, stat_args), 0);
 
-            // faccessat (48) still falls back for non-root credentials without searches_all.
+            // faccessat (48) and faccessat2 (439) run on the fast path for non-root
+            // group-independent modes and owner checks, and fall back to BKL for group-dependent
+            // directory or file modes.
+            let acc_r = [AT_FDCWD as i64 as u64, path_addr, 4, 0, 0, 0];
+            let acc_w = [AT_FDCWD as i64 as u64, path_addr, 2, 0, 0, 0];
+            let acc_rw = [AT_FDCWD as i64 as u64, path_addr, 6, 0, 0, 0];
+            let acc_e_w = [
+                AT_FDCWD as i64 as u64,
+                path_addr,
+                2,
+                AT_EACCESS as u64,
+                0,
+                0,
+            ];
+            let acc_e_r = [
+                AT_FDCWD as i64 as u64,
+                path_addr,
+                4,
+                AT_EACCESS as u64,
+                0,
+                0,
+            ];
             write_cstr(&cx, path_addr, b"/pub/f");
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                48,
+                acc_args,
+                0,
+            );
+            assert_fast_in_guest_matches_slow(&fast, &shared, &mut cx, &mut fx.cpu, 48, acc_r, 0);
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                48,
+                acc_w,
+                Errno::EACCES.to_syscall_return(),
+            );
+            write_cstr(&cx, path_addr, b"/owned/f");
+            assert_fast_in_guest_matches_slow(&fast, &shared, &mut cx, &mut fx.cpu, 48, acc_rw, 0);
+            write_cstr(&cx, path_addr, b"/pub/gdep");
+            // On 0640, W_OK is group-independent (neither group nor other has W) -> fast EACCES.
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                48,
+                acc_w,
+                Errno::EACCES.to_syscall_return(),
+            );
+            // On 0640, R_OK depends on group membership -> fallback to BKL (which allows gid 1000).
+            assert_eq!(
+                run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, 48, acc_r),
+                FastOutcome::Fallback
+            );
+            assert_eq!(run_slow(&mut cx, &mut fx.cpu, 48, acc_r), 0);
+            write_cstr(&cx, path_addr, b"/grp/f");
             assert_eq!(
                 run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, 48, acc_args),
                 FastOutcome::Fallback
+            );
+            assert_eq!(run_slow(&mut cx, &mut fx.cpu, 48, acc_args), 0);
+
+            // Real vs effective UID (setuid root: ruid=1000, euid=fsuid=0, caps=ALL):
+            // without AT_EACCESS uses real UID 1000 (no caps); with AT_EACCESS uses effective root.
+            let mut setuid_root = cx.cred();
+            setuid_root.ruid = 1000;
+            setuid_root.euid = 0;
+            setuid_root.suid = 0;
+            setuid_root.fsuid = 0;
+            let root_caps = crate::cred::Cred::root().cap_effective;
+            setuid_root.cap_permitted = root_caps;
+            setuid_root.cap_effective = root_caps;
+            cx.set_cred(setuid_root);
+            fast.refresh(&shared, cx.task, cx.t);
+            write_cstr(&cx, path_addr, b"/pub/f");
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                439,
+                acc_w,
+                Errno::EACCES.to_syscall_return(),
+            );
+            assert_fast_in_guest_matches_slow(
+                &fast,
+                &shared,
+                &mut cx,
+                &mut fx.cpu,
+                439,
+                acc_e_w,
+                0,
+            );
+
+            // Real vs effective GID (rgid=1000, egid=fsgid=2000) on group-dependent 0640 file:
+            // both without and with AT_EACCESS fall back to BKL, matching Linux real-vs-effective GID.
+            let mut split_gid = cx.cred();
+            split_gid.ruid = 1000;
+            split_gid.euid = 1000;
+            split_gid.fsuid = 1000;
+            split_gid.rgid = 1000;
+            split_gid.egid = 2000;
+            split_gid.fsgid = 2000;
+            split_gid.cap_permitted = 0;
+            split_gid.cap_effective = 0;
+            cx.set_cred(split_gid);
+            fast.refresh(&shared, cx.task, cx.t);
+            write_cstr(&cx, path_addr, b"/pub/gdep");
+            assert_eq!(
+                run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, 439, acc_r),
+                FastOutcome::Fallback
+            );
+            assert_eq!(run_slow(&mut cx, &mut fx.cpu, 439, acc_r), 0);
+            assert_eq!(
+                run_fast_outcome(&fast, &shared, cx.task, &mut fx.cpu, 439, acc_e_r),
+                FastOutcome::Fallback
+            );
+            assert_eq!(
+                run_slow(&mut cx, &mut fx.cpu, 439, acc_e_r),
+                Errno::EACCES.to_syscall_return()
             );
 
             // Entering a child user namespace disables Fast::paths so uid/gid mapping stays on BKL.
@@ -3071,5 +3326,215 @@ mod tests {
                 .is_none()
         );
         drop(out);
+    }
+
+    #[test]
+    fn fast_pipe_and_tty_with_unrelated_and_watched_epolls() {
+        use super::super::{fs, poll, put};
+        use crate::fd::{FileKind, OpenFile, oflags};
+        use crate::kernel::{pipe_watch_bit, wake};
+        use crate::tty::Winsize;
+
+        const EPOLL_CTL_ADD: u32 = 1;
+        const EPOLL_CTL_DEL: u32 = 2;
+        const EPOLLIN: u32 = 1;
+        const EPOLLEXCLUSIVE: u32 = 1 << 28;
+        const EPOLLET: u32 = 1 << 31;
+
+        let mut f = PipeFixture::new();
+        let addr = f.addr;
+        let ev_addr = addr + 512;
+        let out_addr = addr + 1024;
+        let pipe_obj = f.locked(|cx, _| crate::pipe::object(&pipe_at(cx, 0)));
+
+        // Attach a foreground console PTY slave and a second PTY master/slave pair for epoll tests.
+        let (console_id, tty, slave_fd, tty_obj) = f.locked(|cx, fast| {
+            let tgid = cx.tgid();
+            let id = crate::terminal::open(cx.k(), Winsize::default());
+            let (slave, tty) = crate::terminal::attach(cx.k(), id, tgid).unwrap();
+            let slave_fd = cx.install_fd(slave, false).unwrap();
+            let tty_obj = wake::of(&tty);
+            fast.refresh(cx.shared, cx.task, cx.t);
+            (id, tty, slave_fd, tty_obj)
+        });
+        let tty_master_fd = f.locked(|cx, fast| {
+            let master = OpenFile::new(
+                FileKind::Pty(crate::tty::PtyEnd::new(tty.clone(), true)),
+                oflags::O_RDWR | oflags::O_NONBLOCK,
+            );
+            let fd = cx.install_fd(master, false).unwrap();
+            fast.refresh(cx.shared, cx.task, cx.t);
+            fd
+        });
+        // Pick an unrelated eventfd whose bloom bit collides with neither pipe_obj nor tty_obj.
+        let avoid_bits = pipe_watch_bit(pipe_obj) | pipe_watch_bit(tty_obj);
+        let (epfd, unrelated_efd) = f.locked(|cx, _| {
+            let epfd = poll::epoll_create1(cx, 0).unwrap() as i32;
+            let mut held = Vec::new();
+            let chosen = loop {
+                let fd = poll::eventfd2(cx, 0, oflags::O_NONBLOCK).unwrap() as i32;
+                let file = cx.fds().get(fd).unwrap();
+                let FileKind::EventFd(e) = &file.borrow().kind else {
+                    unreachable!();
+                };
+                if pipe_watch_bit(wake::of(e)) & avoid_bits == 0 {
+                    break fd;
+                }
+                held.push(fd);
+            };
+            for fd in held {
+                fs::close(cx, fd).unwrap();
+            }
+            let mut ev = [0u8; 16];
+            ev[..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+            ev[8..].copy_from_slice(&0x1111u64.to_le_bytes());
+            put(cx, ev_addr, ev).unwrap();
+            poll::epoll_ctl(cx, epfd, EPOLL_CTL_ADD, chosen, ev_addr).unwrap();
+            (epfd, chosen)
+        });
+
+        // 1. With an unrelated epoll watching an unrelated eventfd, both fast pipe I/O and fast
+        //    TTY write/writev stay BKL-free (FastOutcome::InGuest).
+        assert_eq!(f.io(64, 1, addr, 4), Some(4));
+        assert_eq!(f.io(63, 0, addr + PAGE_SIZE, 4), Some(4));
+        assert_eq!(f.io(64, slave_fd, addr, 4), Some(4));
+        assert_eq!(
+            crate::terminal::take_output(&f.shared.lock(), console_id, 64).unwrap(),
+            Some(b"pipe".to_vec())
+        );
+        // Fast TTY writev also stays BKL-free with unrelated epoll active.
+        f.locked(|cx, _| {
+            let mut iov = [0u8; 16];
+            iov[..8].copy_from_slice(&addr.to_le_bytes());
+            iov[8..].copy_from_slice(&4u64.to_le_bytes());
+            put(cx, addr + 256, iov).unwrap();
+        });
+        assert_eq!(
+            run_fast_outcome(
+                &f.fast,
+                &f.shared,
+                &f.task,
+                &mut f.cpu,
+                66,
+                [slave_fd as u64, addr + 256, 1, 0, 0, 0],
+            ),
+            FastOutcome::InGuest
+        );
+        assert_eq!(f.cpu.state().x[0], 4);
+        assert_eq!(
+            crate::terminal::take_output(&f.shared.lock(), console_id, 64).unwrap(),
+            Some(b"pipe".to_vec())
+        );
+        f.locked(|cx, _| {
+            assert!(!cx.kr().has_object_watchers(pipe_obj));
+            assert!(!cx.kr().has_object_watchers(tty_obj));
+            assert!(!cx.kr().has_edge_pipe_watchers());
+        });
+
+        let ctl = |f: &mut PipeFixture, op: u32, fd: i32, events: u32, data: u64| {
+            f.locked(|cx, _| {
+                if op != EPOLL_CTL_DEL {
+                    let mut ev = [0u8; 16];
+                    ev[..4].copy_from_slice(&events.to_le_bytes());
+                    ev[8..].copy_from_slice(&data.to_le_bytes());
+                    put(cx, ev_addr, ev).unwrap();
+                }
+                poll::epoll_ctl(cx, epfd, op, fd, ev_addr).unwrap();
+            });
+        };
+        let wait_now = |f: &mut PipeFixture| -> Vec<(u32, u64)> {
+            f.locked(|cx, _| {
+                let n =
+                    poll::epoll_pwait(cx, epfd, out_addr, 4, Some(std::time::Instant::now()), 0, 0)
+                        .unwrap() as usize;
+                (0..n)
+                    .map(|i| {
+                        let b = super::super::get::<16>(cx, out_addr + i as u64 * 16).unwrap();
+                        (
+                            u32::from_le_bytes(b[..4].try_into().unwrap()),
+                            u64::from_le_bytes(b[8..].try_into().unwrap()),
+                        )
+                    })
+                    .collect()
+            })
+        };
+
+        // 2. Level-triggered EPOLLIN on pipe: falls back, BKL write wakes epoll and reports data.
+        ctl(&mut f, EPOLL_CTL_ADD, 0, EPOLLIN, 0x2222);
+        assert_eq!(wait_now(&mut f), vec![]);
+        assert_eq!(f.io(64, 1, addr, 4), None);
+        f.locked(|cx, _| {
+            assert!(cx.kr().has_object_watchers(pipe_obj));
+            assert_eq!(fs::write(cx, 1, addr, 4), Ok(4));
+        });
+        assert_eq!(wait_now(&mut f), vec![(EPOLLIN, 0x2222)]);
+        f.locked(|cx, _| assert_eq!(fs::read(cx, 0, addr + PAGE_SIZE, 4), Ok(4)));
+        ctl(&mut f, EPOLL_CTL_DEL, 0, 0, 0);
+        assert_eq!(f.io(64, 1, addr, 4), Some(4));
+        assert_eq!(f.io(63, 0, addr + PAGE_SIZE, 4), Some(4));
+
+        // 3. EPOLLET | EPOLLIN on pipe: falls back, BKL write on empty pipe reports, and a second
+        //    BKL write on the non-empty pipe fires poll::arrived and re-reports.
+        ctl(&mut f, EPOLL_CTL_ADD, 0, EPOLLIN | EPOLLET, 0x3333);
+        assert_eq!(wait_now(&mut f), vec![]);
+        assert_eq!(f.io(64, 1, addr, 2), None);
+        f.locked(|cx, _| {
+            assert!(cx.kr().has_edge_pipe_watchers());
+            assert_eq!(fs::write(cx, 1, addr, 2), Ok(2));
+        });
+        assert_eq!(wait_now(&mut f), vec![(EPOLLIN, 0x3333)]);
+        assert_eq!(wait_now(&mut f), vec![]);
+        // Second write while pipe is still non-empty must still fall back and trigger ET arrival.
+        assert_eq!(f.io(64, 1, addr + 2, 2), None);
+        f.locked(|cx, _| assert_eq!(fs::write(cx, 1, addr + 2, 2), Ok(2)));
+        assert_eq!(wait_now(&mut f), vec![(EPOLLIN, 0x3333)]);
+        f.locked(|cx, _| assert_eq!(fs::read(cx, 0, addr + PAGE_SIZE, 4), Ok(4)));
+        ctl(&mut f, EPOLL_CTL_DEL, 0, 0, 0);
+        f.locked(|cx, _| assert!(!cx.kr().has_edge_pipe_watchers()));
+
+        // 4. EPOLLEXCLUSIVE | EPOLLIN on pipe: even before sleeping on ExGate, fast pipe I/O falls
+        //    back and BKL write delivers the event.
+        ctl(&mut f, EPOLL_CTL_ADD, 0, EPOLLIN | EPOLLEXCLUSIVE, 0x4444);
+        assert_eq!(wait_now(&mut f), vec![]);
+        f.locked(|cx, _| assert!(cx.kr().has_object_watchers(pipe_obj)));
+        assert_eq!(f.io(64, 1, addr, 4), None);
+        f.locked(|cx, _| assert_eq!(fs::write(cx, 1, addr, 4), Ok(4)));
+        assert_eq!(wait_now(&mut f), vec![(EPOLLIN, 0x4444)]);
+        f.locked(|cx, _| assert_eq!(fs::read(cx, 0, addr + PAGE_SIZE, 4), Ok(4)));
+        ctl(&mut f, EPOLL_CTL_DEL, 0, 0, 0);
+        assert_eq!(f.io(64, 1, addr, 4), Some(4));
+        assert_eq!(f.io(63, 0, addr + PAGE_SIZE, 4), Some(4));
+
+        // 5. Watching the PTY master (LT, EPOLLET, EPOLLEXCLUSIVE) causes fast TTY writes to fall
+        //    back and BKL writes to notify epoll; deleting restores fast TTY writes.
+        for (flags, tag) in [
+            (EPOLLIN, 0x5555u64),
+            (EPOLLIN | EPOLLET, 0x6666),
+            (EPOLLIN | EPOLLEXCLUSIVE, 0x7777),
+        ] {
+            ctl(&mut f, EPOLL_CTL_ADD, tty_master_fd, flags, tag);
+            assert_eq!(wait_now(&mut f), vec![]);
+            assert_eq!(f.io(64, slave_fd, addr, 4), None);
+            f.locked(|cx, _| {
+                assert!(cx.kr().has_object_watchers(tty_obj));
+                assert_eq!(fs::write(cx, slave_fd, addr, 4), Ok(4));
+            });
+            assert_eq!(wait_now(&mut f), vec![(EPOLLIN, tag)]);
+            assert_eq!(
+                crate::terminal::take_output(&f.shared.lock(), console_id, 64).unwrap(),
+                Some(b"pipe".to_vec())
+            );
+            ctl(&mut f, EPOLL_CTL_DEL, tty_master_fd, 0, 0);
+            assert_eq!(f.io(64, slave_fd, addr, 4), Some(4));
+            assert_eq!(
+                crate::terminal::take_output(&f.shared.lock(), console_id, 64).unwrap(),
+                Some(b"pipe".to_vec())
+            );
+        }
+
+        f.locked(|cx, _| {
+            fs::close(cx, unrelated_efd).unwrap();
+            fs::close(cx, epfd).unwrap();
+        });
     }
 }

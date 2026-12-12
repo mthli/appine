@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (15 adversarial claims across import, backup export/validation, browse, lib.rs wrappers, and split boundary: 15 confirmed, 0 partial, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: ExportReport::entries counts only written non-PAX archive entries separately from progress.done)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: prefetch store.xattr_inos() once in export_tar_gz snapshot to skip collect_xattrs on xattr-free inodes)
 
 ## Responsibilities
 
@@ -100,8 +100,10 @@ callers (`android/native`, `android/setup`, `android/documents`, `android/file-i
 
 - `export_rootfs` runs in `bug::host_call`, opens `Store::open_short`, and calls `export_tar_gz`
   inside one `store.snapshot` (zero SQLite writes, preserving clean-shutdown marks):
-  - Estimates `total_entries = store.dentry_count()?.saturating_add(1)` and chains `tar::Builder`
-    over `GzEncoder` (level 3) over `CountingWriter`. Emits `./` (`ROOT`) first, then walks reachable
+  - Estimates `total_entries = store.dentry_count()?.saturating_add(1)`, prefetches
+    `store.xattr_inos()?` (`SELECT DISTINCT ino FROM xattrs`) once into `Exporter::xattr_inos` so
+    `xattrs_for` skips `collect_xattrs` for xattr-free inodes, and chains `tar::Builder` over
+    `GzEncoder` (level 3) over `CountingWriter`. Emits `./` (`ROOT`) first, then walks reachable
     persistent `dentries` depth-first (`store.readdir`, `ORDER BY name`).
   - **Exclusions**: skips `/etc/appine/browser` (when `S_IFREG`) and all `S_IFSOCK` nodes (still
     calling `advance_entry` without incrementing `written_entries`). Emits directory nodes without
@@ -221,7 +223,7 @@ callers (`android/native`, `android/setup`, `android/documents`, `android/file-i
 ### Outbound
 
 - `kernel/store` (`Store::{create, open_short, transaction, snapshot, commit, dentry_count,
-  open_object, open_object_readonly, open_provider_object, truncate_host_object, host_opened,
+  xattr_inos, open_object, open_object_readonly, open_provider_object, truncate_host_object, host_opened,
   host_closed, create_detached_dir, remove_detached_dir, cache_object_stat, retire_document,
   has_retired_documents, document_generation}`, namespace/metadata/xattr ops).
 - `kernel/vfs` (`dev::ensure_dev_nodes`, `write_file_owned`, `read_file`, `open_config_file`),

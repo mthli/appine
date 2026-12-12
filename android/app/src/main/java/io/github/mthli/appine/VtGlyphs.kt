@@ -146,10 +146,10 @@ internal class VtGlyphs {
             in 0x2589..0x258F -> leftPart(0x2590 - cp)
             0x2590 -> rect(c, mx, y, r, b)
             in 0x2591..0x2593 -> {
-                val alpha = (cp - 0x2590) * 64
-                fill.alpha = alpha
+                val baseAlpha = fill.alpha
+                fill.alpha = (baseAlpha * (cp - 0x2590) * 64 + 127) / 255
                 rect(c, x, y, r, b)
-                fill.alpha = 255
+                fill.alpha = baseAlpha
             }
             0x2594 -> rect(c, x, y, r, y + h / 8)
             0x2595 -> rect(c, r - w / 8, y, r, b)

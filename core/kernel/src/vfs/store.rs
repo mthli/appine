@@ -286,6 +286,78 @@ pub struct DirEntry {
     pub mode: u32,
 }
 
+/// Shared, sorted directory listing returned by [`Store::readdir`].
+///
+/// Backed by `Arc<[DirEntry]>` so cache hits, misses, `.len()` checks, and `getdents64`
+/// directory snapshots share the cached slice without cloning every entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirListing(Arc<[DirEntry]>);
+
+impl DirListing {
+    /// Unwraps the underlying shared entry slice.
+    pub fn into_arc(self) -> Arc<[DirEntry]> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for DirListing {
+    type Target = [DirEntry];
+
+    fn deref(&self) -> &[DirEntry] {
+        &self.0
+    }
+}
+
+impl AsRef<[DirEntry]> for DirListing {
+    fn as_ref(&self) -> &[DirEntry] {
+        &self.0
+    }
+}
+
+/// Owning iterator over a [`DirListing`], cloning entries lazily without allocating a `Vec`.
+pub struct DirListingIter {
+    list: Arc<[DirEntry]>,
+    idx: usize,
+}
+
+impl Iterator for DirListingIter {
+    type Item = DirEntry;
+
+    fn next(&mut self) -> Option<DirEntry> {
+        let entry = self.list.get(self.idx)?.clone();
+        self.idx += 1;
+        Some(entry)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.list.len().saturating_sub(self.idx);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for DirListingIter {}
+
+impl IntoIterator for DirListing {
+    type Item = DirEntry;
+    type IntoIter = DirListingIter;
+
+    fn into_iter(self) -> DirListingIter {
+        DirListingIter {
+            list: self.0,
+            idx: 0,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a DirListing {
+    type Item = &'a DirEntry;
+    type IntoIter = std::slice::Iter<'a, DirEntry>;
+
+    fn into_iter(self) -> std::slice::Iter<'a, DirEntry> {
+        self.0.iter()
+    }
+}
+
 /// A held file getting an object of its own while others still share its old one
 /// ([`Store::unshare`]): the caller copies `len` bytes of `from` into `to` (holes kept,
 /// [`copy_object`]), with the BKL released if it likes, and then calls [`Store::finish_unshare`],
@@ -868,6 +940,8 @@ impl Store {
             accessed_stats: AtomicU64::new(0),
             #[cfg(test)]
             host_stats: AtomicU64::new(0),
+            #[cfg(test)]
+            open_stats: AtomicU64::new(0),
         });
         if with_reaper {
             // SAFETY: conn is dropped before the Arc which owns the hook context.
@@ -1153,7 +1227,7 @@ impl Store {
     }
 
     fn remove_contents(&self, dir: Ino) -> Result<(), Errno> {
-        for e in self.readdir(dir)? {
+        for e in self.readdir(dir)?.iter() {
             if e.mode & mode::S_IFMT == mode::S_IFDIR {
                 self.remove_contents(e.ino)?;
                 self.rmdir(dir, &e.name)?;
@@ -1479,10 +1553,23 @@ impl Store {
         });
     }
 
-    /// Metadata of an open regular file: size and mtime are taken from the open object, which also
-    /// works after the file is deleted.
+    /// Metadata of an open regular file: serves clean persisted `obj_stat` when this connection
+    /// is the sole user and `ino` is a live, unheld, private persistent file whose backing object
+    /// is still `ino`; otherwise falls back to `fstat` on `file` (which also works after unlink).
     pub fn stat_open(&self, ino: Ino, file: &File) -> Result<Stat, Errno> {
         let (mut st, data) = self.row(ino)?;
+        if !self.is_ephemeral(ino)
+            && st.nlink > 0
+            && data.held.is_none()
+            && data.object == ino
+            && let Some(obj) =
+                persisted_object_stat(&st, data, self.meta.sole_users_state().is_some())
+        {
+            apply_object_stat(&mut st, obj, data);
+            return Ok(st);
+        }
+        #[cfg(test)]
+        self.meta.open_stats.fetch_add(1, Ordering::Relaxed);
         let host = appine_hal::fstat(file.as_raw_fd()).map_err(Errno)?;
         apply_object_stat(&mut st, ObjectStat::from_host(&host), data);
         Ok(st)
@@ -1565,6 +1652,12 @@ impl Store {
         self.with_row(ino, |st, _| st.flags)
     }
 
+    /// Runs `f` on the cached or queried database row of `ino` without cloning [`Stat`] or its
+    /// ACLs (used to fuse directory type and search checks in `Vfs::walk_in`).
+    pub(crate) fn with_stat<R>(&self, ino: Ino, f: impl Fn(&Stat) -> R) -> Result<R, Errno> {
+        self.with_row(ino, |st, _| f(st))
+    }
+
     /// Metadata in the database (a regular file's size and mtime are not filled in yet).
     fn stat_row(&self, ino: Ino) -> Result<Stat, Errno> {
         self.with_row(ino, |st, _| st.clone())
@@ -1597,7 +1690,7 @@ impl Store {
             return Ok(hit);
         }
         self.begin_read()?;
-        let (st, data, target) = if let Some(g) = generation
+        let (st, data, target, parent) = if let Some(g) = generation
             && self.ensure_row_join_sets(g)?
             && self.cached(|c| !c.has_row_join(ino))
         {
@@ -1607,7 +1700,7 @@ impl Store {
         };
         let out = f(&st, &data);
         if generation.is_some_and(|g| self.may_fill(g)) {
-            self.update(|c| c.insert_row_with_target(ino, (st, data), target));
+            self.update(|c| c.insert_row_with_target(ino, (st, data), target, parent));
         }
         Ok(out)
     }
@@ -1666,19 +1759,21 @@ impl Store {
             .map_err(db_err)
     }
 
-    fn query_plain_row(&self, ino: Ino) -> Result<(Stat, Data, Option<Vec<u8>>), Errno> {
+    fn query_plain_row(&self, ino: Ino) -> Result<QueriedRow, Errno> {
         self.materialize_savepoint()?;
         let row = self
             .db()
             .prepare_cached(
                 "SELECT mode, nlink, uid, gid, rdev, mtime_ns, ctime_ns,
-                        target, atime_ns, flags, btime_ns, obj_size, obj_blocks
+                        target, atime_ns, flags, btime_ns, obj_size, obj_blocks, parent
                  FROM inodes WHERE ino = ?1",
             )
             .and_then(|mut st| {
                 st.query_row(params![ino], |r| {
                     let mode: u32 = r.get(0)?;
-                    plain_inode_from_row(ino, mode, r, 1)
+                    let (st, data, target) = plain_inode_from_row(ino, mode, r, 1)?;
+                    let parent = st.is_dir().then(|| r.get::<_, Ino>(13)).transpose()?;
+                    Ok((st, data, target, parent))
                 })
             })
             .optional()
@@ -1689,17 +1784,17 @@ impl Store {
 
     fn query_row(&self, ino: Ino) -> Result<(Stat, Data), Errno> {
         self.query_row_with_target(ino)
-            .map(|(st, data, _)| (st, data))
+            .map(|(st, data, _, _)| (st, data))
     }
 
-    fn query_row_with_target(&self, ino: Ino) -> Result<(Stat, Data, Option<Vec<u8>>), Errno> {
+    fn query_row_with_target(&self, ino: Ino) -> Result<QueriedRow, Errno> {
         self.materialize_savepoint()?;
         let row = self
             .db()
             .prepare_cached(
                 "SELECT i.mode, i.nlink, i.uid, i.gid, i.rdev, i.mtime_ns, i.ctime_ns,
                         i.target, s.object, s.atime_ns, i.atime_ns, a.value, d.value,
-                        i.flags, i.btime_ns, i.obj_size, i.obj_blocks
+                        i.flags, i.btime_ns, i.obj_size, i.obj_blocks, i.parent
                  FROM inodes i LEFT JOIN shared s ON s.ino = i.ino
                  LEFT JOIN xattrs a ON a.ino = i.ino AND a.name = ?2
                  LEFT JOIN xattrs d ON d.ino = i.ino AND d.name = ?3
@@ -1727,6 +1822,7 @@ impl Store {
                             r.get::<_, i64>(6)?,
                             r.get::<_, Option<Vec<u8>>>(7)?,
                             r.get::<_, Option<i64>>(14)?,
+                            r.get::<_, Ino>(17)?,
                         ),
                         Data {
                             object: r.get::<_, Option<Ino>>(8)?.unwrap_or(ino),
@@ -1746,7 +1842,7 @@ impl Store {
             .ok_or(Errno::ENOENT)?;
         let (
             (mode, nlink, uid, gid, rdev, flags),
-            (mtime_ns, ctime_ns, target, btime_ns),
+            (mtime_ns, ctime_ns, target, btime_ns, parent),
             data,
             (access, default),
         ) = row;
@@ -1775,7 +1871,8 @@ impl Store {
             }),
             default_acl: default.map(|raw| decode_acl(&raw).into()),
         };
-        Ok((st, data, target))
+        let parent = st.is_dir().then_some(parent);
+        Ok((st, data, target, parent))
     }
 
     /// Reads a symlink's target.
@@ -1888,10 +1985,10 @@ impl Store {
     }
 
     /// Lists a directory's contents, sorted by name, without `.` and `..`.
-    pub fn readdir(&self, dir: Ino) -> Result<Vec<DirEntry>, Errno> {
+    pub fn readdir(&self, dir: Ino) -> Result<DirListing, Errno> {
         if self.is_ephemeral(dir) {
             let tree = self.ephemeral.borrow();
-            return tree
+            let list: Vec<DirEntry> = tree
                 .inode(dir)?
                 .dentries
                 .iter()
@@ -1902,12 +1999,13 @@ impl Store {
                         mode: tree.inode(ino)?.stat.mode,
                     })
                 })
-                .collect();
+                .collect::<Result<_, Errno>>()?;
+            return Ok(DirListing(Arc::from(list)));
         }
 
         let generation = self.cache_generation()?;
         if let Some(hit) = self.cached(|c| c.listing(dir).cloned()) {
-            return Ok(hit);
+            return Ok(DirListing(hit));
         }
         self.begin_read()?;
         if let Some(g) = generation
@@ -1941,10 +2039,12 @@ impl Store {
                 }
             }
             drop(rows);
+            let list: Arc<[DirEntry]> = Arc::from(list);
             if self.may_fill(g) {
-                self.update(|c| c.insert_listing_with_rows(dir, list.clone(), prefill));
+                let cached = Arc::clone(&list);
+                self.update(|c| c.insert_listing_with_rows(dir, cached, prefill));
             }
-            return Ok(list);
+            return Ok(DirListing(list));
         }
         let mut stmt = self
             .db()
@@ -1962,11 +2062,12 @@ impl Store {
                 })
             })
             .map_err(db_err)?;
-        let list: Vec<DirEntry> = rows.collect::<Result<_, _>>().map_err(db_err)?;
+        let list: Arc<[DirEntry]> = Arc::from(rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?);
         if generation.is_some_and(|g| self.may_fill(g)) {
-            self.update(|c| c.insert_listing(dir, list.clone()));
+            let cached = Arc::clone(&list);
+            self.update(|c| c.insert_listing(dir, cached));
         }
-        Ok(list)
+        Ok(DirListing(list))
     }
 
     /// Total number of persistent directory entries in the store (used as a progress denominator
@@ -1978,6 +2079,18 @@ impl Store {
             .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)))
             .map(|n| n.max(0) as u64)
             .map_err(db_err)
+    }
+
+    /// Persistent inodes that have at least one extended attribute row (used to avoid per-inode
+    /// `xattrs` queries when streaming a backup archive).
+    pub fn xattr_inos(&self) -> Result<HashSet<Ino>, Errno> {
+        self.begin_read()?;
+        let mut stmt = self
+            .db()
+            .prepare_cached("SELECT DISTINCT ino FROM xattrs")
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], |r| r.get::<_, Ino>(0)).map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
     /// The capacity of the host filesystem the store is on (reported to the guest by statfs).
@@ -3467,15 +3580,23 @@ impl Store {
     }
 
     /// Returns `(atime_ns, mtime_ns, ctime_ns)` for `ino` without cloning [`Stat`] or stat-ing
-    /// the host object for directories and held regular files whose timestamps live in SQLite.
+    /// the host object for directories, held regular files, and clean persisted regular files
+    /// whose timestamps live in SQLite.
     fn inode_times(&self, ino: Ino, file: Option<&File>) -> Result<(i64, i64, i64), Errno> {
-        let (kind, row_times, data) = self.with_row(ino, |st, data| {
-            (st.kind(), (st.atime_ns, st.mtime_ns, st.ctime_ns), *data)
+        let (kind, nlink, row_times, data) = self.with_row(ino, |st, data| {
+            (
+                st.kind(),
+                st.nlink,
+                (st.atime_ns, st.mtime_ns, st.ctime_ns),
+                *data,
+            )
         })?;
         if kind != mode::S_IFREG || data.held.is_some() {
             return Ok(row_times);
         }
-        if file.is_none()
+        if !self.is_ephemeral(ino)
+            && nlink > 0
+            && data.object == ino
             && let Some(atime) = data.atime
             && data.obj_stat.is_some()
             && self.meta.sole_users_state().is_some()
@@ -3836,6 +3957,19 @@ impl Store {
                 *dirs = Some(Default::default());
                 Vec::new()
             }
+        }
+    }
+
+    /// Enables or disables changed-directory tracking. Disabling clears any buffered directories
+    /// so VFS mutations avoid recording directory changes while host file access is turned off.
+    pub fn set_track_changed_dirs(&self, track: bool) {
+        let mut dirs = self.changed_dirs.borrow_mut();
+        if track {
+            if dirs.is_none() {
+                *dirs = Some(Default::default());
+            }
+        } else {
+            *dirs = None;
         }
     }
 
@@ -5621,6 +5755,9 @@ pub(crate) struct Meta {
     /// Host object `fstatat` calls made from [`Store::stat`] and [`Reader::stat`] (for tests).
     #[cfg(test)]
     host_stats: AtomicU64,
+    /// Host object `fstat` calls made from [`Store::stat_open`] (for tests).
+    #[cfg(test)]
+    open_stats: AtomicU64,
 }
 
 struct CachedWal {
@@ -6112,10 +6249,11 @@ fn map_insert<K: Eq + std::hash::Hash, V>(
 }
 
 type EvictedDir = (
-    [Option<Vec<DirEntry>>; 2],
+    [Option<Arc<[DirEntry]>>; 2],
     [Option<Map<Ino, Option<Vec<u8>>>>; 2],
 );
 
+type QueriedRow = (Stat, Data, Option<Vec<u8>>, Option<Ino>);
 type PrefillRow = (Ino, (Stat, Data), Option<Vec<u8>>);
 
 /// One generation of positive metadata cache tables. When `hot` reaches [`Cache::GEN_MAX_ENTRIES`],
@@ -6132,8 +6270,8 @@ struct CacheGen {
     /// Directory → inode → one name in the directory pointing at it ([`Store::name_of`]; None
     /// means there is none).
     names: Map<Ino, Map<Ino, Option<Vec<u8>>>>,
-    /// Complete listings of directories (readdir).
-    listings: Map<Ino, Vec<DirEntry>>,
+    /// Complete listings of directories (readdir), shared via `Arc`.
+    listings: Map<Ino, Arc<[DirEntry]>>,
     /// Cached host metadata for unheld regular files valid at `Cache::object_stat_state`.
     object_stats: Map<Ino, ObjectStat>,
     /// Cached host `(size, blocks)` for held regular files (immutable while held).
@@ -6309,10 +6447,14 @@ impl Cache {
         ino: Ino,
         row: (Stat, Data),
         target: Option<Vec<u8>>,
+        parent: Option<Ino>,
     ) -> Option<CacheGen> {
         map_insert(&mut self.hot.entries, &mut self.hot.rows, ino, row);
         if let Some(target) = target {
             map_insert(&mut self.hot.entries, &mut self.hot.targets, ino, target);
+        }
+        if let Some(parent) = parent {
+            map_insert(&mut self.hot.entries, &mut self.hot.parents, ino, parent);
         }
         self.rotate_if_needed()
     }
@@ -6330,8 +6472,8 @@ impl Cache {
     fn insert_listing(
         &mut self,
         dir: Ino,
-        list: Vec<DirEntry>,
-    ) -> (Option<Vec<DirEntry>>, Option<CacheGen>) {
+        list: Arc<[DirEntry]>,
+    ) -> (Option<Arc<[DirEntry]>>, Option<CacheGen>) {
         self.insert_listing_with_rows(dir, list, Vec::new())
     }
 
@@ -6358,9 +6500,9 @@ impl Cache {
     fn insert_listing_with_rows(
         &mut self,
         dir: Ino,
-        list: Vec<DirEntry>,
+        list: Arc<[DirEntry]>,
         rows: Vec<PrefillRow>,
-    ) -> (Option<Vec<DirEntry>>, Option<CacheGen>) {
+    ) -> (Option<Arc<[DirEntry]>>, Option<CacheGen>) {
         debug_assert!(list.is_sorted_by(|a, b| a.name <= b.name));
         self.prefill_dir_links(dir, &list);
         let weight = list.len() + 1;
@@ -6514,7 +6656,7 @@ impl Cache {
             .or_else(|| self.cold.names.get(&parent).and_then(|m| m.get(&ino)))
     }
 
-    fn listing(&self, dir: Ino) -> Option<&Vec<DirEntry>> {
+    fn listing(&self, dir: Ino) -> Option<&Arc<[DirEntry]>> {
         self.hot
             .listings
             .get(&dir)
@@ -10884,6 +11026,175 @@ mod tests {
         );
         assert_eq!(s.stat(f).unwrap().size, 7);
         assert_eq!(s.meta.host_stats.load(Ordering::Relaxed), 1);
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn row_query_populates_dir_parents_and_readdir_shares_arc() {
+        let (s, dir) = temp_store("row-parents-and-arc-readdir");
+        let a = s.mkdir(ROOT, b"a", 0o755, 0, 0).unwrap();
+        let b = s.mkdir(a, b"b", 0o755, 0, 0).unwrap();
+        let c = s.mkdir(b, b"c", 0o755, 0, 0).unwrap();
+        let acl_dir = s.mkdir(b, b"acl_dir", 0o755, 0, 0).unwrap();
+        let acl_val = acl::acl_encode(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 5, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 5, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ]);
+        s.set_xattr(acl_dir, ACL_ACCESS, &acl_val, false, false)
+            .unwrap();
+        let (f, _) = s.create_file(b, b"f", 0o644, 0, 0).unwrap();
+        s.commit().unwrap();
+        drop(s);
+
+        // Cold reopen: query_plain_row (`c`) and query_row_with_target (`acl_dir`) both populate
+        // `Cache::parents` for directories, while non-directories (`f`) do not.
+        let s = Store::open(&dir, &[]).unwrap();
+        assert_eq!(s.cached(|cache| cache.parent(c)), None);
+        assert_eq!(s.cached(|cache| cache.parent(acl_dir)), None);
+        assert!(s.attrs(c).unwrap().is_dir());
+        assert_eq!(s.cached(|cache| cache.parent(c)), Some(b));
+        assert_eq!(s.parent(c), Ok(b));
+
+        assert!(s.attrs(acl_dir).unwrap().is_dir());
+        assert_eq!(s.cached(|cache| cache.parent(acl_dir)), Some(b));
+        assert_eq!(s.parent(acl_dir), Ok(b));
+
+        assert!(!s.attrs(f).unwrap().is_dir());
+        assert_eq!(s.cached(|cache| cache.parent(f)), None);
+
+        // Store::readdir shares the cached `Arc<[DirEntry]>` without deep cloning on hits.
+        let list1 = s.readdir(b).unwrap();
+        let list2 = s.readdir(b).unwrap();
+        assert!(Arc::ptr_eq(&list1.clone().into_arc(), &list2.into_arc()));
+        assert_eq!(list1.len(), 3);
+
+        // Mutating the directory invalidates the cached listing so a fresh Arc is built.
+        s.unlink(b, b"f").unwrap();
+        let list3 = s.readdir(b).unwrap();
+        assert!(!Arc::ptr_eq(&list1.into_arc(), &list3.clone().into_arc()));
+        assert_eq!(list3.len(), 2);
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_open_and_inode_times_use_persisted_obj_stat_and_fallback_on_dirty_unlink_clone() {
+        let (s, dir) = temp_store("stat-open-persisted");
+        let make = |s: &Store, name: &[u8], body: &[u8]| -> Ino {
+            let (ino, mut f) = s.create_file(ROOT, name, 0o644, 0, 0).unwrap();
+            f.write_all(body).unwrap();
+            s.cache_object_stat(ino, &f).unwrap();
+            ino
+        };
+        let clean = make(&s, b"clean", b"hello world");
+        let dirty = make(&s, b"dirty", b"12345");
+        let unlinked = make(&s, b"unlinked", b"abcdef");
+        let share_src = make(&s, b"share_src", b"shared-body");
+        let share_dst = make(&s, b"share_dst", b"old");
+        s.commit().unwrap();
+        drop(s);
+
+        let s = Store::open(&dir, &[]).unwrap();
+        let open_stats = |s: &Store| s.meta.open_stats.load(Ordering::Relaxed);
+        let accessed_stats = |s: &Store| s.meta.accessed_stats.load(Ordering::Relaxed);
+
+        // 1. Clean persisted file: stat_open and accessed(Some(&file)) skip host fstat.
+        let clean_fd = s.open_object_readonly(clean).unwrap();
+        let expected_host = appine_hal::fstat(clean_fd.as_raw_fd()).unwrap();
+        let st = s.stat_open(clean, &clean_fd).unwrap();
+        assert_eq!(
+            open_stats(&s),
+            0,
+            "clean stat_open must serve persisted obj_stat"
+        );
+        assert_eq!(st.size, expected_host.st_size as u64);
+        assert_eq!(st.blocks, Some(expected_host.st_blocks as u64));
+
+        let before_acc = accessed_stats(&s);
+        s.accessed(clean, Some(&clean_fd), true).unwrap();
+        assert_eq!(
+            accessed_stats(&s),
+            before_acc,
+            "clean inode_times(Some(&file)) must serve persisted timestamps without fstat"
+        );
+
+        // Commit deferred atime transaction before opening a peer connection on the same thread.
+        s.commit().unwrap();
+
+        // 2. Peer connection disables persisted obj_stat fast path in stat_open.
+        {
+            let peer = Store::open(&dir, &[]).unwrap();
+            let before = open_stats(&s);
+            let st_peer = s.stat_open(clean, &clean_fd).unwrap();
+            assert_eq!(open_stats(&s), before + 1);
+            assert_eq!(st_peer.size, 11);
+            drop(peer);
+        }
+
+        // 3. Writable open clears persisted obj_stat so stat_open reflects new host size.
+        let mut dirty_fd = s.open_object(dirty, true).unwrap();
+        dirty_fd.write_all(b"1234567890").unwrap();
+        let before = open_stats(&s);
+        let st_dirty = s.stat_open(dirty, &dirty_fd).unwrap();
+        assert_eq!(open_stats(&s), before + 1);
+        assert_eq!(st_dirty.size, 10);
+
+        // 4. Unlinking while open clears nlink and persisted obj_stat; stat_open falls back.
+        let unlinked_fd = s.open_object_readonly(unlinked).unwrap();
+        s.unlink(ROOT, b"unlinked").unwrap();
+        let before = open_stats(&s);
+        let st_unlinked = s.stat_open(unlinked, &unlinked_fd).unwrap();
+        assert_eq!(open_stats(&s), before + 1);
+        assert_eq!(st_unlinked.nlink, 0);
+        assert_eq!(st_unlinked.size, 6);
+
+        // 5. Cloning/sharing marks both files held and clears persisted obj_stat.
+        assert!(s.try_share(share_src, share_dst).unwrap());
+        let dst_fd = s.open_object_readonly(share_dst).unwrap();
+        let before = open_stats(&s);
+        let st_shared = s.stat_open(share_dst, &dst_fd).unwrap();
+        assert_eq!(open_stats(&s), before + 1);
+        assert_eq!(st_shared.size, b"shared-body".len() as u64);
+
+        // 6. Ephemeral tmpfs regular file always stats host fd.
+        let tmp_root = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let (eph, mut eph_fd) = s.create_file(tmp_root, b"eph", 0o644, 0, 0).unwrap();
+        eph_fd.write_all(b"tmpdata").unwrap();
+        let before = open_stats(&s);
+        let st_eph = s.stat_open(eph, &eph_fd).unwrap();
+        assert_eq!(open_stats(&s), before + 1);
+        assert_eq!(st_eph.size, 7);
+
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xattr_inos_lists_distinct_persistent_inodes_only() {
+        let (s, dir) = temp_store("xattr-inos");
+        assert!(s.xattr_inos().unwrap().is_empty());
+
+        let (a, _) = s.create_file(ROOT, b"a", 0o644, 0, 0).unwrap();
+        let (b, _) = s.create_file(ROOT, b"b", 0o644, 0, 0).unwrap();
+        let (_c, _) = s.create_file(ROOT, b"c", 0o644, 0, 0).unwrap();
+        s.set_xattr(a, b"user.one", b"1", false, false).unwrap();
+        s.set_xattr(a, b"user.two", b"2", false, false).unwrap();
+        s.set_xattr(b, b"user.only", b"3", false, false).unwrap();
+
+        // Ephemeral tmpfs xattrs must not appear in persistent xattr_inos.
+        let tmp = s.create_ephemeral_dir(0o755, 0, 0).unwrap();
+        let (eph, _) = s.create_file(tmp, b"e", 0o644, 0, 0).unwrap();
+        s.set_xattr(eph, b"user.tmp", b"x", false, false).unwrap();
+
+        assert_eq!(s.xattr_inos().unwrap(), HashSet::from([a, b]));
+        s.remove_xattr(b, b"user.only").unwrap();
+        assert_eq!(s.xattr_inos().unwrap(), HashSet::from([a]));
 
         drop(s);
         let _ = fs::remove_dir_all(&dir);

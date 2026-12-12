@@ -253,8 +253,8 @@ struct table {
 
 _Static_assert(TRACE_MAX_INSNS <= MAX_BLOCK_INSNS, "trace fits in grouped_bits");
 _Static_assert((TRACE_PROF_SLOTS & (TRACE_PROF_SLOTS - 1)) == 0 &&
-                   TRACE_PROF_SLOTS >= TRACE_PROF_ASSOC,
-               "trace profiling table size must be a power of two >= associativity");
+                   TRACE_PROF_SLOTS >= TRACE_PROF_ASSOC && TRACE_PROF_SLOTS % 64 == 0,
+               "trace profiling table size must be a power of two >= associativity and multiple of 64");
 _Static_assert((TRACE_PREWARM_SLOTS & (TRACE_PREWARM_SLOTS - 1)) == 0,
                "prewarm trace counter count must be a power of two");
 _Static_assert(TRACE_PREWARM_OFF + TRACE_PREWARM_SLOTS * sizeof(uint16_t) <= APPINE_PAGE_SIZE,
@@ -545,9 +545,9 @@ struct appine_dbt {
     _Atomic unsigned trace_live;
     unsigned trace_high; /* high-water mark of used d->traces[] indices */
     struct trace_prof *prof;
-    unsigned prof_evict;        /* round-robin eviction selector within 4-way prof sets */
-    bool prof_dirty;            /* any d->prof slot touched since last clear */
-    bool reject_dirty;          /* any d->trace_reject slot touched since last clear */
+    unsigned prof_evict;                        /* round-robin eviction selector within 4-way prof sets */
+    uint64_t prof_used[TRACE_PROF_SLOTS / 64];  /* bitmap of touched d->prof[] slots */
+    bool reject_dirty;                          /* any d->trace_reject slot touched since last clear */
     uint16_t prewarm_next_slot; /* sequential prewarm counter slot allocator (0..TRACE_PREWARM_SLOTS) */
     uint64_t trace_reject[TRACE_REJECT_CAP];
     unsigned trace_reject_next;
@@ -915,8 +915,8 @@ static inline uint32_t *rw(const struct appine_dbt *d, const uint32_t *p)
  * count are atomic; recording one page too many or too few only affects when dropping happens.
  */
 struct written {
-    unsigned pages; /* number of pages set in bits (atomic) */
-    bool dropping;  /* a thread is dropping them (atomic) */
+    int32_t pages; /* number of pages set in bits (atomic; signed to tolerate transient reorder) */
+    bool dropping; /* a thread is dropping them (atomic) */
     /* Host pages written in the writable view and not dropped yet */
     uint64_t bits[CODE_CACHE_BYTES / 4096 / 64];
 };
@@ -1882,7 +1882,50 @@ static inline uint64_t dbt_words_hash(const void *words, uint32_t nguest)
     return h;
 }
 
+/* Cached executable page or 2 MiB superpage span from appine_mmu_lookup_super(). */
+struct exec_span_view {
+    uint64_t base;       /* guest start of cached span (4 KiB or 2 MiB aligned); 1 = invalid */
+    uint64_t end;        /* guest exclusive end of cached span */
+    const uint8_t *host; /* host base corresponding to `base`, or NULL if unmapped/non-exec */
+};
+
+#define EXEC_SPAN_VIEW_INIT ((struct exec_span_view){.base = 1, .end = 0, .host = NULL})
+
+static inline const uint8_t *dbt_exec_span_at(const struct appine_mmu *mmu, uint64_t pc,
+                                              struct exec_span_view *view, size_t *avail)
+{
+    if (UNLIKELY(pc < view->base || pc >= view->end)) {
+        bool is_super = false;
+        uintptr_t pte = appine_mmu_lookup_super(mmu, pc, &is_super);
+        if (is_super) {
+            view->base = pc & ~(uint64_t)MMU_SUPER_MASK;
+            view->end = view->base + MMU_SUPER_SIZE;
+        } else {
+            view->base = pc & ~(uint64_t)PAGE_MASK;
+            view->end = view->base + APPINE_PAGE_SIZE;
+        }
+        view->host =
+            (pte & APPINE_PROT_EXEC) ? (const uint8_t *)(pte & ~(uintptr_t)PAGE_MASK) : NULL;
+    }
+    if (!view->host) {
+        if (avail)
+            *avail = 0;
+        return NULL;
+    }
+    if (avail)
+        *avail = (size_t)(view->end - pc);
+    return view->host + (pc - view->base);
+}
+
+/* cpu.c: populate TLB/STLB directly from an already-validated PTE without walking the radix tree. */
+void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t access,
+                               uintptr_t pte, bool is_super);
+
 extern const struct regs dbt_reg_sets[];
+bool dbt_templates_empty(void);
+bool dbt_template_bucket_nonempty(uint64_t pc);
+pthread_mutex_t *dbt_template_lock_shard(uint64_t pc);
+void dbt_template_unlock_shard(pthread_mutex_t *lock);
 void dbt_template_lock_all(void);
 void dbt_template_unlock_all(void);
 const struct template *dbt_disk_template(uint64_t pc, const uint32_t *guest, uint32_t nguest,

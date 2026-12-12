@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 4 research concerns, 14 adversarial verification claims — 14 confirmed, 0 partial, 0 refuted, 2 new confirmed bugs)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: bulk `IntArray` unpack in `VtFrame.takeRows`, NBSP blank skipping in `VtRenderer`, and collinear single-arm merging in `VtGlyphs`)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: FLAG_SKIP_ROWS on header bit 3, skipping image/search work while held, vectorized appine_vt_image, and faint-alpha modulation in VtGlyphs.block)
 
 ## Responsibilities
 
@@ -71,7 +71,7 @@ responsibilities remain in their owning modules.
   `Tab.term` on locked `ARGB_8888` bitmap pixels from `VtNative.image`).
 - `VtFrame`: header property accessors (`cols`, `rows`, `dirty`, `cursorShown`, `cursorStyle`,
   `cursorBlinking`, `cursorX`, `cursorY`, `defaultFg`, `defaultBg`, `cursorColor`, `rowCount`,
-  `atBottom`, `mouseTracking`, `altScreen`, `altScroll`, `selection`, `rectangle`,
+  `atBottom`, `mouseTracking`, `altScreen`, `altScroll`, `skipRows`, `selection`, `rectangle`,
   `searchPending`, `outputPending`, `selStartX/Y`, `selEndX/Y`, `scrollTotal`, `scrollOffset`,
   `scrollLen`, `searchTotal`, `searchSelected`, `imageCount`, `overscan`, `pointerShape`,
   `animationMs`), `placement`, `takeRows`, and `DIRTY_NONE` / `DIRTY_FULL`.
@@ -88,16 +88,20 @@ responsibilities remain in their owning modules.
 ### Frame format and two-phase capture
 
 - `VtView.onDraw` captures one frame per draw on the main thread via `VtNative.frame(tab, full)`.
-  `vt.rs` clears `Tab.dirty`, acquires `Tab.render` then `Tab.term` for `appine_vt_frame_begin`,
+  `vt.rs` returns `null` lock-free when `full == false` and `Tab.frame_dirty` is clean; otherwise
+  it clears `Tab.dirty`, acquires `Tab.render` then `Tab.term` for `appine_vt_frame_begin`,
   releases `Tab.term` so console output (`vt-pump`) can continue concurrently, runs
-  `appine_vt_frame_end` under `Tab.render` alone, drops `Tab.render`, and wraps `render->frame.ptr`
+  `appine_vt_frame_end` under `Tab.render` alone (re-arming `frame_dirty` if header flags bits 6–7
+  or `animation_ms` are nonzero), drops `Tab.render`, and wraps `render->frame.ptr`
   in a direct `ByteBuffer` valid until the next `VtNative.frame` call.
 - Phase 1 (`appine_vt_frame_begin`): enforces the mode 2026 timeout and resize quiet-period check,
   either freezes `render->state` (when held) or runs `tick_animations` and
-  `ghostty_render_state_begin_update`, refreshes `render->placed` via `images_changed` unless
-  `skip_rows` (promoting `full = true` if placements changed while images were or are shown),
-  advances any active search via `search_catch_up` (4 ms budget), fills `render->marks` via
-  `mark_matches` unless `skip_rows`, and snapshots live terminal-owned metadata into `render->snap`
+  `ghostty_render_state_begin_update`; when `!vt->held`, refreshes `render->placed` via
+  `images_changed` unless `skip_rows` (promoting `full = true` if placements changed while images
+  were or are shown), advances any active search via `search_catch_up` (4 ms budget), and fills
+  `render->marks` via `mark_matches` unless `skip_rows` (skipping all three while `vt->held` so
+  placements and search marks stay consistent with the frozen `render->state`). Then snapshots live
+  terminal-owned metadata into `render->snap`
   (grid dimensions, `password_input`, `viewport_bottom`, mode/selection/search/pending flags,
   viewport selection endpoints via `read_viewport`, scrollbar triple, search counts, OSC 22
   pointer shape and `animation_ms`).
@@ -109,7 +113,8 @@ responsibilities remain in their owning modules.
     `cursor_style` (`0` bar, `1` block, `2` underline, `3` hollow, `4` lock), `cursor_blinking`,
     `cursor_x/y`, `foreground`, `background`, `cursor_color` (`0xAARRGGBB`; 0 if no OSC 12),
     `row_count`, `viewport_bottom`, `flags` (bit 0 mouse tracking, 1 alt screen, 2 alt scroll 1007,
-    3 focus events 1004, 4 selection exists, 5 rectangular, 6 search pending, 7 output pending),
+    3 `FLAG_SKIP_ROWS` for held mismatched dimensions, 4 selection exists, 5 rectangular, 6 search
+    pending, 7 output pending),
     `selection_start_x/y` and `selection_end_x/y` (`0xffff` when absent or outside viewport),
     `scroll_total/offset/len`, `search_total/selected` (1-based from newest, 0 for none),
     `image_count` (clamped to `UINT16_MAX`), `overscan` (1 when `captured.below > 0`, else 0),
@@ -153,14 +158,17 @@ responsibilities remain in their owning modules.
   `appine_vt_reset`, or forcibly in `appine_vt_frame_begin` once more than 1 s (`HOLD_LIMIT_NS`)
   has elapsed since `held_since` (turning off `GHOSTTY_MODE_SYNCHRONIZED_OUTPUT` on `vt->term`).
   Neither `appine_vt_resize` nor `on_reset` (the program RIS callback) clears `vt->held`.
-- While `vt->held` is true, `appine_vt_frame_begin` skips `tick_animations` and
-  `ghostty_render_state_begin_update`, keeping `render->state` frozen and preserving terminal
-  dirty flags so the first frame after `CSI ? 2026 l` updates incrementally rather than rebuilding
-  `render->state`. If `render->state`'s dimensions do not match `(vt->cols, vt->height)` (e.g.
-  after a resize or before the first frame), `skip_rows` is set: `appine_vt_frame_end` skips
-  `end_update`, `clean`, placements, overscan and rows, emits `DIRTY_FALSE` with zeroed cursor
-  (`cursorShown == false`, even under `password_input`), and preserves `render->state`'s colours
-  when `state_rows > 0` or falls back to white on black.
+- While `vt->held` is true, `appine_vt_frame_begin` skips `tick_animations`,
+  `ghostty_render_state_begin_update`, `images_changed`, `search_catch_up`, and `mark_matches`,
+  keeping `render->state`, placements and search marks frozen at pre-hold content and preserving
+  terminal dirty flags so the first frame after `CSI ? 2026 l` updates incrementally rather than
+  rebuilding `render->state`. If `render->state`'s dimensions do not match `(vt->cols, vt->height)`
+  (e.g. after a resize or before the first frame), `skip_rows` is set (and written as
+  `FLAG_SKIP_ROWS` in header flags bit 3): `appine_vt_frame_end` skips `end_update`, `clean`,
+  placements, overscan and rows, emits `DIRTY_FALSE` with zeroed cursor (`cursorShown == false`,
+  even under `password_input`), and preserves `render->state`'s colours when `state_rows > 0` or
+  falls back to white on black; `VtView.apply` sees `frame.skipRows`, retains prior `VtImages`,
+  cursor and `hasFrame`, and requests `full = true` for when the hold ends.
 - Resize settling (`FLAG_OUTPUT_PENDING`, header flags bit 7): `appine_vt_resize` sets
   `vt->resize_pending = true` and `vt->resize_output_at = 0` when `cols` or `rows` changes; each
   non-empty `appine_vt_feed` timestamps `resize_output_at`; `appine_vt_frame_begin` clears
@@ -212,8 +220,10 @@ responsibilities remain in their owning modules.
   `(id, generation)` is not cached in `pictures`, `copy` allocates a fresh mutable `ARGB_8888`
   bitmap (never mutating a bitmap that could already be recorded into a `RenderNode` on
   `RenderThread`) and calls `VtNative.image` -> `appine_vt_image`. `appine_vt_image` verifies id,
-  generation, dimensions, `stride >= width * 4` and complete pixel data, widens `RGB`/`GRAY_ALPHA`/
-  `GRAY` and premultiplies non-opaque alpha `(c * a + 127) / 255` into locked bitmap pixels. If
+  generation, dimensions, `stride >= width * 4` and complete pixel data, then dispatches to a
+  per-format loop (`RGBA`, `RGB`, `GRAY_ALPHA`, `GRAY`) with an opaque-row `memcpy` fast path for
+  `RGBA` and exact branchless bit-shift premultiplication (`premul8`, matching `(v * a + 127) / 255`)
+  for SIMD vectorization into locked bitmap pixels. If
   copying fails (image evicted, incomplete or newer generation), `VtImages` immediately recycles
   only that unrecorded bitmap and removes any stale map entry. Unreferenced ids are removed from
   `pictures` without `recycle()` so GC reclaims them after `RenderThread` finishes. If any new
@@ -277,7 +287,8 @@ responsibilities remain in their owning modules.
      - Single codepoints covered by `VtGlyphs` draw pixel-aligned shapes across `span * cellWidth`
        (box-drawing arms via `emitLineRects` merging equal-weight collinear single arms into one
        full-cell bar, dashes, anti-aliased rounded corners and diagonals; block halves,
-       eighths, quadrants and 64/128/192-alpha shades; filled and stroked Powerline triangles).
+       eighths, quadrants and 64/128/192-alpha shades modulated against the paint's existing alpha
+       for SGR 2 faint; filled and stroked Powerline triangles).
      - Remaining single codepoints encode into a reusable `CharArray(2)` (`encodeCodepoint`) and
        query `GlyphWidthCache`; multi-codepoint clusters measure and draw their `String`.
      - `computeGlyphScale` scales wide cells by `wideScale` and shrinks any glyph exceeding
@@ -359,8 +370,7 @@ responsibilities remain in their owning modules.
   `VtNative.frame` call (read after unlocking). `VtRenderer`'s row scratch fields (`runStart`,
   `runChars`, `glyphChars`, `activeScale`, etc.) assume single-threaded UI-thread drawing.
 - **Wire-format coupling**: `vt.c` and `VtFrame.kt` share exact byte offsets, bit positions and
-  little-endian layout and must change together. `vt.c` writes `FLAG_FOCUS_EVENTS` (bit 3), which
-  `VtFrame.kt` does not decode.
+  little-endian layout and must change together.
 - **`overscan.above == 0` assumption**: `appine_vt_frame_end` maps `row_iterator_next_dirty`'s
   `out_y` directly to viewport row `y` (with `y == height` for the overscan row below). Enabling
   above-viewport overscan would shift every `out_y` and break row indexing and mark lookup.
@@ -404,14 +414,6 @@ responsibilities remain in their owning modules.
   because libghostty-vt's C API exposes neither an inactive-screen shape setter nor per-screen
   default ownership, and reapplying defaults on exit could overwrite a program-selected primary
   shape.
-- **Shade blocks ignore SGR 2 (`FAINT`) alpha**: `VtGlyphs.block` sets `fill.alpha = (cp - 0x2590) * 64`
-  for `U+2591–U+2593`, overwriting the `0x80` alpha set by `VtRenderer.fgOf` for faint cells rather
-  than modulating it.
-- **Live search marks during a mode 2026 hold**: When `vt->held` is true and `!skip_rows`,
-  `appine_vt_frame_begin` freezes `render->state` at pre-hold content while still running
-  `search_catch_up` and `mark_matches` against live `vt->term`/`vt->search`. If the held output
-  shifted matches, `appine_vt_frame_end` can re-encode frozen pre-hold rows stamped with post-hold
-  search mark positions.
 - **Unused libghostty-vt drawing features**: default palette customization (colour scheme reply is
   fixed to dark), above-viewport overscan, and colour utilities (`palette_generate`, contrast and
   luminance).
@@ -419,12 +421,6 @@ responsibilities remain in their owning modules.
 ## Open questions
 
 - Should a Nerd Font or a CJK fallback font be bundled?
-- When `vt->held && skip_rows` occurs without an active `resizePreview` (e.g. a widening resize or
-  a new tab entering mode 2026 before its first frame), `VtView.apply` accepts the zero-row,
-  zero-image, hidden-cursor frame (`hasFrame = true`), drops cached `VtImages` until the hold ends,
-  and leaves a subsequent height-shrink during the same hold able to capture a blank
-  `resizePreview` — is that intended or should `VtView` retain prior images/cursor on `skip_rows`
-  frames?
 
 ## To verify
 

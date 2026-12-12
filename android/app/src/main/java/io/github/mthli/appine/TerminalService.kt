@@ -39,6 +39,7 @@ import java.text.DecimalFormat
 import java.util.Date
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.concurrent.write
 
@@ -235,6 +236,19 @@ internal class ConsoleTracker(
     /** Takes pending kills together with the epoch at which they were observed. */
     fun take(): Pair<Array<String>?, Long> = synchronized(this) {
         takeKills() to epoch
+    }
+
+    /** Runs [block] under the tracker monitor and returns its result paired with the current epoch. */
+    fun <T> withEpoch(block: () -> T): Pair<T, Long> = synchronized(this) {
+        block() to epoch
+    }
+
+    /**
+     * Runs [query] under the tracker monitor only if [isOwned] holds for the current epoch, so a
+     * console closed and reused concurrently cannot be queried on behalf of the older tab.
+     */
+    fun <T> queryIfOwned(isOwned: (Long) -> Boolean, query: () -> T): T? = synchronized(this) {
+        if (!isOwned(epoch)) null else query()
     }
 }
 
@@ -483,7 +497,28 @@ class TerminalService : Service() {
     private val binder = LocalBinder()
     private val main = Handler(Looper.getMainLooper())
     private val notifications = Notifications(this)
-    private val privacyChanged: () -> Unit = { settingsChanged() }
+    private val privacyChanged: () -> Unit = {
+        val m = machine
+        if (m != 0L && !Settings.fileAccess(this)) {
+            runCatching { worker.execute { Native.setTrackChangedDirs(m, false) } }
+        }
+        settingsChanged()
+    }
+
+    /** Prevents queueing duplicate poll closures on [worker] while a prior poll is stalled. */
+    private val pollInFlight = AtomicBoolean(false)
+
+    /**
+     * Native VT handle of [current] (0 when none or unstarted), updated on main and rechecked on
+     * [worker] so queued trims never drop images in or synchronously compress a tab the user
+     * returned to while the worker was backed up.
+     */
+    @Volatile
+    private var activeTabHandle = 0L
+
+    /** Mirrors `!listeners.isEmpty()` for [worker] compression checks when UI returns during trim. */
+    @Volatile
+    private var uiVisible = false
 
     /**
      * Releasing caches and stopping the kernel are done in order on this thread: both take the BKL,
@@ -543,35 +578,65 @@ class TerminalService : Service() {
             val rules = loginRules
             val roots = autoRoots
             Native.bklStall(m)?.let { notifications.stall(m, it) }
-            runCatching {
-                worker.execute {
-                    val lines = Native.takeListens(m)
-                    val (kills, killsEpoch) = tracker?.take() ?: (Native.takeKills(m) to 0L)
-                    val power = Native.takePower(m)
-                    val processes = Native.processes(m)
-                    val changedDirs = Native.takeChangedDirs(m)
-                    changedDirs?.let {
-                        Documents.dirsChanged(this@TerminalService, it)
-                    }
-                    roots?.poll(this@TerminalService, changedDirs)
-                    rules?.poll(this@TerminalService)
-                    val cpu = Native.guestCpuTime(m)
-                    val sampledAt = SystemClock.elapsedRealtime()
-                    main.post {
-                        if (machine != m) return@post
-                        guestActivity.sample(cpu, sampledAt, SystemClock.elapsedRealtime())
-                        updateWakeLock()
-                        lines?.forEach(notifications::listen)
-                        kills?.forEach { reportKill(it, killsEpoch) }
-                        when (power) {
-                            Native.POWER_REBOOT -> restart()
-                            Native.POWER_HALT, Native.POWER_OFF -> exitAll()
-                            // Tabs whose shell has ended do not count (restored ones not shown yet
-                            // do: their shell has not started)
-                            else -> if (sessions.none { it.isRunning } && listeners.isEmpty() && processes == 0) exitAll()
+            if (pollInFlight.compareAndSet(false, true)) {
+                val submitted = runCatching {
+                    worker.execute {
+                        try {
+                            val trackDirs = Settings.fileAccess(this@TerminalService)
+                            val needAutoRoots = roots != null && trackDirs &&
+                                Settings.login(this@TerminalService) == ConsolePty.LOGIN_AUTO &&
+                                Rootfs.isReady(this@TerminalService)
+                            val needLoginRules = rules != null && !rules.isRefreshing
+                            val sampleInputs = needAutoRoots || needLoginRules
+                            val (batch, killsEpoch) = tracker?.withEpoch {
+                                Native.poll(m, trackDirs, sampleInputs)
+                            } ?: (Native.poll(m, trackDirs, sampleInputs) to 0L)
+                            val sampledAt = SystemClock.elapsedRealtime()
+                            if (batch != null) {
+                                if (trackDirs) {
+                                    batch.changedDirs?.let {
+                                        Documents.dirsChanged(this@TerminalService, it)
+                                    }
+                                }
+                                roots?.poll(
+                                    this@TerminalService,
+                                    changedDirs = if (trackDirs) batch.changedDirs else null,
+                                    sampledInputs = batch.loginRuleInputs,
+                                    hasSampledInputs = sampleInputs,
+                                )
+                                if (needLoginRules) {
+                                    rules.poll(
+                                        this@TerminalService,
+                                        sampledInputs = batch.loginRuleInputs,
+                                        hasSampledInputs = true,
+                                    )
+                                }
+                            }
+                            val cpu = batch?.cpuTime ?: -1L
+                            val lines = batch?.listens
+                            val kills = batch?.kills
+                            val power = batch?.power ?: Native.POWER_NONE
+                            val processes = batch?.processes ?: -1
+                            main.post {
+                                if (machine != m) return@post
+                                guestActivity.sample(cpu, sampledAt, SystemClock.elapsedRealtime())
+                                updateWakeLock()
+                                lines?.forEach(notifications::listen)
+                                kills?.forEach { reportKill(it, killsEpoch) }
+                                when (power) {
+                                    Native.POWER_REBOOT -> restart()
+                                    Native.POWER_HALT, Native.POWER_OFF -> exitAll()
+                                    // Tabs whose shell has ended do not count (restored ones not shown yet
+                                    // do: their shell has not started)
+                                    else -> if (sessions.none { it.isRunning } && listeners.isEmpty() && processes == 0) exitAll()
+                                }
+                            }
+                        } finally {
+                            pollInFlight.set(false)
                         }
                     }
-                }
+                }.isSuccess
+                if (!submitted) pollInFlight.set(false)
             }
             main.postDelayed(this, POLL_MS)
         }
@@ -675,6 +740,7 @@ class TerminalService : Service() {
         set(value) {
             val previous = field
             field = value
+            activeTabHandle = value?.tab ?: 0L
             value?.let(notifications::cancelTab)
             value?.takeIf(::inFront)?.statusSeen()
             if (previous !== value) {
@@ -689,6 +755,10 @@ class TerminalService : Service() {
      * screens go to their views directly.
      */
     private val sessionEvents = object : VtSession.Events {
+        override fun onStarted(session: VtSession) {
+            if (session === current) activeTabHandle = session.tab
+        }
+
         override fun onTitleChanged(session: VtSession) {
             each { it.onSessionsChanged() }
         }
@@ -1186,11 +1256,13 @@ class TerminalService : Service() {
 
     fun addListener(l: Listener) {
         if (l !in listeners) listeners.add(l)
+        uiVisible = listeners.isNotEmpty()
         main.removeCallbacks(trimWhenHidden)
     }
 
     fun removeListener(l: Listener) {
         listeners.remove(l)
+        uiVisible = listeners.isNotEmpty()
         if (listeners.isEmpty()) {
             main.removeCallbacks(trimWhenHidden)
             main.postDelayed(trimWhenHidden, TRIM_DELAY_MS)
@@ -1223,7 +1295,12 @@ class TerminalService : Service() {
      */
     internal fun createSession(account: String = login, cwd: String? = null): VtSession {
         val pty = ConsolePty(machine, ConsolePty.script(this), account, cwd, consoleTracker)
-        val session = VtSession(nextSessionId++, pty, machine, sessionEvents)
+        val resolveAuto: (() -> String)? = if (account == ConsolePty.LOGIN_AUTO) {
+            { Rootfs.loginAccount(this, ConsolePty.LOGIN_AUTO).name }
+        } else {
+            null
+        }
+        val session = VtSession(nextSessionId++, pty, machine, sessionEvents, resolveAuto)
         session.setCursor(cursorStyle, cursorBlink)
         session.setTheme(lightTheme())
         sessions.add(session)
@@ -1298,21 +1375,41 @@ class TerminalService : Service() {
             val old = if (s.tab == 0L) unshown[s] else null.also { unshown.remove(s) }
             s to old
         }
+        val tracker = consoleTracker
         val index = live.indexOf(current).coerceAtLeast(0)
         runCatching {
             worker.execute {
                 val tabs = taken.map { (session, old) ->
                     val transcript = session.takeTranscript() ?: old?.transcript.orEmpty()
-                    val console = session.console
-                    val cwd = if (console >= 0) Native.consoleCwd(m, console) else old?.cwd
-                    val snapshot = if (console >= 0) snapshotOf(session) else old?.snapshot
-                    // An "auto" tab is saved as the account it logged in as: the setting would be
-                    // resolved again at restore and might name another user by then
+                    val started = session.tab != 0L
+                    val cwd = if (session.consoleOpen) {
+                        val console = session.console
+                        if (tracker != null) {
+                            tracker.queryIfOwned(
+                                isOwned = { epoch -> session.consoleOpen && session.ownedConsoleAt(console, epoch) },
+                                query = { Native.consoleCwd(m, console) },
+                            )
+                        } else if (console >= 0) {
+                            Native.consoleCwd(m, console)
+                        } else {
+                            null
+                        }
+                    } else if (!started) {
+                        old?.cwd
+                    } else {
+                        null
+                    }
+                    val snapshot = if (started) snapshotOf(session) else old?.snapshot
+                    // An "auto" tab resolves its account when the console starts so later account
+                    // changes cannot rewrite what this tab logged in as.
                     val login = if (session.login != ConsolePty.LOGIN_AUTO) {
                         session.login
                     } else {
-                        session.resolvedLogin
-                            ?: Rootfs.loginAccount(this, ConsolePty.LOGIN_AUTO).name.also { session.resolvedLogin = it }
+                        session.resolvedLogin ?: if (!started) {
+                            old?.login ?: ConsolePty.LOGIN_AUTO
+                        } else {
+                            Rootfs.loginAccount(this, ConsolePty.LOGIN_AUTO).name.also { session.resolvedLogin = it }
+                        }
                     }
                     Tabs.Tab(login, cwd, transcript, snapshot)
                 }
@@ -1409,13 +1506,15 @@ class TerminalService : Service() {
         val active = current?.takeIf { it in sessions }
         val started = sessions.filter { it.tab != 0L }
         val others = started.filter { it !== active }.map { it.tab }
-        val excludeCompression = if (includeCurrent) 0L else active?.tab ?: 0L
         backgroundImages.markAllTrimmed(active?.id, started.map { it.id })
         main.removeCallbacks(trimBackgroundImages)
         runCatching {
             worker.execute {
                 Native.trimMemory(m)
-                others.forEach(VtNative::dropImages)
+                for (tab in others) {
+                    if (tab != activeTabHandle) VtNative.dropImages(tab)
+                }
+                val excludeCompression = if (includeCurrent && !uiVisible) 0L else activeTabHandle
                 VtNative.compressAll(excludeCompression)
             }
         }
@@ -1435,7 +1534,11 @@ class TerminalService : Service() {
         val tabs = sessions.filter { it !== active && it.tab != 0L && it.id in ids }.map { it.tab }
         if (tabs.isEmpty()) return
         runCatching {
-            worker.execute { tabs.forEach(VtNative::dropImages) }
+            worker.execute {
+                for (tab in tabs) {
+                    if (tab != activeTabHandle) VtNative.dropImages(tab)
+                }
+            }
         }
     }
 
@@ -1468,7 +1571,11 @@ class TerminalService : Service() {
     fun setFileAccess(on: Boolean) {
         if (on && Settings.privacyMode(this)) return
         Settings.setFileAccess(this, on)
-        if (!on) Documents.revokeAccess(this)
+        if (!on) {
+            Documents.revokeAccess(this)
+            val m = machine
+            if (m != 0L) runCatching { worker.execute { Native.setTrackChangedDirs(m, false) } }
+        }
         Documents.rootsChanged(this)
         settingsChanged()
     }
@@ -1848,11 +1955,25 @@ class TerminalService : Service() {
         preparing(getString(R.string.preparing, distro.label))
         worker.execute {
             if (m != 0L) Native.stop(m)
-            Rootfs.reset(this)
+            val resetResult = runCatching { Rootfs.reset(this) }
             // Revoke again after deletion in case a grant was issued while stopping the old kernel.
             Documents.revokeAccess(this)
             Documents.rootsChanged(this)
-            main.post { lifecycle.completeTransition(distro, ::start, ::finishExit) }
+            main.post {
+                val error = resetResult.exceptionOrNull()
+                if (error != null) {
+                    lifecycle.transitioning = false
+                    if (lifecycle.destroyed) {
+                        updateWakeLock()
+                    } else if (lifecycle.exiting) {
+                        finishExit(0)
+                    } else {
+                        startFailed(distro, error)
+                    }
+                } else {
+                    lifecycle.completeTransition(distro, ::start, ::finishExit)
+                }
+            }
         }
     }
 
@@ -1889,6 +2010,7 @@ class TerminalService : Service() {
         cancelBackup()
         each { it.onExitAll() }
         listeners.clear()
+        uiVisible = false
         val m = detach()
         updateNotification()
         // A start, restart or replacement in progress finishes exiting itself once its kernel is up

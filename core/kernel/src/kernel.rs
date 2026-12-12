@@ -145,10 +145,66 @@ thread_local! {
 
 // ---- Global state ----
 
+/// Objects a [`Waiter`] listens for on [`wake::FILE`]: any object, up to two objects stored inline
+/// without heap allocation or sorting, or a sorted heap slice for 3+ objects.
+enum Wanted {
+    Any,
+    Inline([wake::Object; 2], u8),
+    Many(Box<[wake::Object]>),
+}
+
+impl Wanted {
+    fn from_slice(objects: Option<&[wake::Object]>) -> Self {
+        match objects {
+            None => Self::Any,
+            Some([]) => Self::Inline([0, 0], 0),
+            Some(&[a]) => Self::Inline([a, 0], 1),
+            Some(&[a, b]) => Self::Inline([a, b], 2),
+            Some(slice) => {
+                let mut boxed = Box::<[wake::Object]>::from(slice);
+                boxed.sort_unstable();
+                Self::Many(boxed)
+            }
+        }
+    }
+
+    fn as_slice(&self) -> Option<&[wake::Object]> {
+        match self {
+            Self::Any => None,
+            Self::Inline(arr, n) => Some(&arr[..usize::from(*n)]),
+            Self::Many(boxed) => Some(boxed),
+        }
+    }
+
+    fn contains(&self, obj: wake::Object) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Inline(_, 0) => false,
+            Self::Inline([a, _], 1) => *a == obj,
+            Self::Inline([a, b], _) => *a == obj || *b == obj,
+            Self::Many(boxed) => boxed.binary_search(&obj).is_ok(),
+        }
+    }
+
+    fn contains_any(&self, objects: &[wake::Object]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Inline(_, 0) => false,
+            Self::Inline([a, _], 1) => objects.contains(a),
+            Self::Inline([a, b], _) => objects.iter().any(|o| *o == *a || *o == *b),
+            Self::Many(boxed) => objects.iter().any(|o| boxed.binary_search(o).is_ok()),
+        }
+    }
+
+    fn affects_pipe_watch_mask(&self) -> bool {
+        !matches!(self, Self::Inline(_, 0))
+    }
+}
+
 /// A waiting thread: its event, the channels it is interested in ([`wake`]) and the objects it
-/// waits on (sorted; with None, a change on any object wakes it). One epoll may watch thousands
-/// of files, and the list is searched every time an object changes, hence binary search.
-type Waiter = (Arc<Event>, u32, Option<Box<[wake::Object]>>);
+/// waits on ([`Wanted`]). One poll may watch thousands of files, so 3+ objects stay sorted for
+/// binary search while 0–2 objects stay inline without heap allocation.
+type Waiter = (Arc<Event>, u32, Wanted);
 /// Pid 1 of a pid namespace waiting for the processes in the namespace to be reaped: the
 /// namespace, the process, and the process groups that may become orphaned.
 type HeldReaper = (Rc<crate::pidns::PidNs>, Rc<RefCell<ThreadGroup>>, Vec<Tid>);
@@ -298,6 +354,10 @@ pub(crate) struct Kernel {
     pub ex_gates: Vec<crate::syscall::ExGate>,
     /// Object-to-epoll subscriptions for event-driven epoll readiness tracking (`syscall::poll`).
     pub epoll_watches: Rc<RefCell<crate::syscall::EpollWatches>>,
+    /// Cached Bloom filter of `waiters` and `epoll_watches` objects for [`Kernel::pipe_watch_mask`].
+    pipe_watch_cache: Cell<u64>,
+    /// Shared with [`Kernel::epoll_watches`]; set whenever `waiters` or watched epoll objects change.
+    pipe_watch_dirty: Rc<Cell<bool>>,
     /// Open files with `O_ASYNC` set (the fasync of `syscall::poll`).
     pub fasync: Vec<crate::syscall::Fasync>,
     /// AIO contexts with a pending poll that signals an eventfd, completed by the timer thread
@@ -385,6 +445,7 @@ impl Kernel {
         // Record the host's CPUs before any guest thread changes the host affinity
         appine_hal::host_cpus();
         let init_ns = crate::nsproxy::NsProxy::init();
+        let pipe_watch_dirty = Rc::new(Cell::new(false));
         Kernel {
             tasks: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -458,7 +519,11 @@ impl Kernel {
             waiters: Vec::new(),
             edge_waiters: Vec::new(),
             ex_gates: Vec::new(),
-            epoll_watches: Rc::default(),
+            epoll_watches: Rc::new(RefCell::new(crate::syscall::EpollWatches::new(
+                pipe_watch_dirty.clone(),
+            ))),
+            pipe_watch_cache: Cell::new(0),
+            pipe_watch_dirty,
             fasync: Vec::new(),
             aio_polls: Vec::new(),
             icmp_taps: Vec::new(),
@@ -824,41 +889,62 @@ impl Kernel {
     }
 
     pub(crate) fn has_object_watchers(&self, obj: wake::Object) -> bool {
-        Rc::weak_count(&self.epoll_watches) != 0
-            || self.waiters.iter().any(|(_, interest, wanted)| {
-                interest & wake::FILE != 0
-                    && wanted
-                        .as_ref()
-                        .is_none_or(|w| w.binary_search(&obj).is_ok())
-            })
+        let epoll_watching = self
+            .epoll_watches
+            .try_borrow()
+            .map_or(true, |w| w.has_object(obj));
+        epoll_watching
+            || !self.ex_gates.is_empty()
+            || self
+                .waiters
+                .iter()
+                .any(|(_, interest, wanted)| interest & wake::FILE != 0 && wanted.contains(obj))
     }
 
     pub(crate) fn has_edge_pipe_watchers(&self) -> bool {
-        !self.edge_waiters.is_empty() || Rc::weak_count(&self.epoll_watches) != 0
+        !self.edge_waiters.is_empty()
+            || !self.ex_gates.is_empty()
+            || !self.fasync.is_empty()
+            || self
+                .epoll_watches
+                .try_borrow()
+                .map_or(true, |w| w.has_et_pipes())
     }
 
-    /// A 64-bit Bloom filter for object-specific FILE waits. Collisions send I/O
-    /// through the BKL. Global watchers, including O_ASYNC, cover every pipe.
+    /// A 64-bit Bloom filter for object-specific FILE waits and tracked epoll objects. Collisions
+    /// send I/O through the BKL. Global watchers (edge waiters, exclusive gates, O_ASYNC, AIO
+    /// polls, and wildcard FILE waiters) cover every pipe and PTY.
     fn pipe_watch_mask(&self) -> u64 {
-        if self.has_edge_pipe_watchers()
+        if !self.edge_waiters.is_empty()
             || !self.ex_gates.is_empty()
             || !self.fasync.is_empty()
             || !self.aio_polls.is_empty()
         {
             return u64::MAX;
         }
-        let mut mask = 0;
+        if !self.pipe_watch_dirty.get() {
+            return self.pipe_watch_cache.get();
+        }
+        let Ok(watches) = self.epoll_watches.try_borrow() else {
+            return u64::MAX;
+        };
+        let mut mask = watches.watch_mask();
+        drop(watches);
         for (_, interest, wanted) in &self.waiters {
             if interest & wake::FILE == 0 {
                 continue;
             }
-            let Some(objects) = wanted else {
+            let Some(objects) = wanted.as_slice() else {
+                self.pipe_watch_cache.set(u64::MAX);
+                self.pipe_watch_dirty.set(false);
                 return u64::MAX;
             };
             for &obj in objects {
                 mask |= pipe_watch_bit(obj);
             }
         }
+        self.pipe_watch_cache.set(mask);
+        self.pipe_watch_dirty.set(false);
         mask
     }
 
@@ -883,9 +969,7 @@ impl Kernel {
             let hit = interest & channels & wake::ALL != 0
                 || interest & wake::FILE != 0
                     && !objects.is_empty()
-                    && wanted
-                        .as_ref()
-                        .is_none_or(|w| objects.iter().any(|o| w.binary_search(o).is_ok()));
+                    && wanted.contains_any(&objects);
             if hit {
                 signal_later(event);
             }
@@ -1938,13 +2022,14 @@ pub(crate) fn block_for<'a>(
 ) -> (Bkl<'a>, Result<(), Errno>) {
     crate::cell::assert_none_held();
     let listed = interest != 0;
+    let mut dirty_watch = false;
     if listed {
-        let objects = objects.map(|o| {
-            let mut o = Box::<[wake::Object]>::from(o);
-            o.sort_unstable();
-            o
-        });
-        k.waiters.push((event.clone(), interest, objects));
+        let wanted = Wanted::from_slice(objects);
+        dirty_watch = interest & wake::FILE != 0 && wanted.affects_pipe_watch_mask();
+        k.waiters.push((event.clone(), interest, wanted));
+        if dirty_watch {
+            k.pipe_watch_dirty.set(true);
+        }
     }
     drop(k);
     let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -1966,6 +2051,9 @@ pub(crate) fn block_for<'a>(
     }
     if listed {
         k.waiters.retain(|(e, ..)| !Arc::ptr_eq(e, event));
+        if dirty_watch {
+            k.pipe_watch_dirty.set(true);
+        }
     }
     (k, r)
 }
@@ -2066,7 +2154,9 @@ pub(crate) mod tests {
         let a = Shared::new(Kernel::new(Tier::Interpreter));
         let b = Shared::new(Kernel::new(Tier::Interpreter));
         let event = Arc::new(Event::new().unwrap());
-        a.lock().waiters.push((event.clone(), wake::LOCK, None));
+        a.lock()
+            .waiters
+            .push((event.clone(), wake::LOCK, Wanted::Any));
         // Requests made without holding the BKL are ignored rather than leaking into a later
         // kernel's lock release
         request_wake_on(wake::LOCK);
@@ -2404,5 +2494,144 @@ pub(crate) mod tests {
             o.capacity()
         });
         assert_eq!(cap_after_second, cap_after_first);
+    }
+
+    #[test]
+    fn wanted_inline_and_many_matching() {
+        let any = Wanted::from_slice(None);
+        assert!(matches!(any, Wanted::Any));
+        assert!(any.as_slice().is_none());
+        assert!(any.contains(0x100));
+        assert!(any.contains_any(&[0x100]));
+        assert!(any.affects_pipe_watch_mask());
+
+        let empty = Wanted::from_slice(Some(&[]));
+        assert!(matches!(empty, Wanted::Inline(_, 0)));
+        assert_eq!(empty.as_slice(), Some(&[][..]));
+        assert!(!empty.contains(0x100));
+        assert!(!empty.contains_any(&[0x100]));
+        assert!(!empty.affects_pipe_watch_mask());
+
+        let one = Wanted::from_slice(Some(&[0x200]));
+        assert!(matches!(one, Wanted::Inline(_, 1)));
+        assert_eq!(one.as_slice(), Some(&[0x200][..]));
+        assert!(one.contains(0x200));
+        assert!(!one.contains(0x300));
+        assert!(one.contains_any(&[0x100, 0x200]));
+        assert!(!one.contains_any(&[0x100, 0x300]));
+        assert!(one.affects_pipe_watch_mask());
+
+        // 2 objects stay inline without sorting.
+        let two = Wanted::from_slice(Some(&[0x400, 0x200]));
+        assert!(matches!(two, Wanted::Inline(_, 2)));
+        assert_eq!(two.as_slice(), Some(&[0x400, 0x200][..]));
+        assert!(two.contains(0x200));
+        assert!(two.contains(0x400));
+        assert!(!two.contains(0x300));
+        assert!(two.contains_any(&[0x100, 0x200]));
+        assert!(two.contains_any(&[0x400]));
+        assert!(!two.contains_any(&[0x100, 0x300]));
+        assert!(two.affects_pipe_watch_mask());
+
+        // 3+ objects spill to a sorted boxed slice for binary search.
+        let many = Wanted::from_slice(Some(&[0x500, 0x100, 0x300, 0x200]));
+        assert!(matches!(many, Wanted::Many(_)));
+        assert_eq!(many.as_slice(), Some(&[0x100, 0x200, 0x300, 0x500][..]));
+        for obj in [0x100, 0x200, 0x300, 0x500] {
+            assert!(many.contains(obj));
+            assert!(many.contains_any(&[0x999, obj]));
+        }
+        assert!(!many.contains(0x400));
+        assert!(!many.contains_any(&[0x050, 0x400, 0x600]));
+        assert!(many.affects_pipe_watch_mask());
+    }
+
+    #[test]
+    fn pipe_watch_mask_cache_invalidation() {
+        let shared = Arc::new(Shared::new(Kernel::new(Tier::Interpreter)));
+        {
+            let k = shared.lock();
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_mask(), 0);
+        }
+
+        // Helper that runs one block_for wait on a background thread and lets `check` inspect
+        // `Kernel` while the waiter is parked.
+        let run_wait =
+            |interest: u32, objects: Option<Vec<wake::Object>>, check: &dyn Fn(&Kernel)| {
+                let event = Arc::new(Event::new().unwrap());
+                let wake_ev = event.clone();
+                let s = shared.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let k = s.lock();
+                    tx.send(()).unwrap();
+                    let (_k, r) = block_for(
+                        &s,
+                        k,
+                        &event,
+                        Some(Instant::now() + std::time::Duration::from_secs(5)),
+                        &mut [],
+                        interest,
+                        objects.as_deref(),
+                    );
+                    r.unwrap();
+                });
+                rx.recv().unwrap();
+                {
+                    let k = shared.lock();
+                    check(&k);
+                }
+                wake_ev.signal();
+                handle.join().unwrap();
+            };
+
+        // Non-FILE waiters and 0-object FILE waiters leave the cache clean at 0.
+        run_wait(wake::CHILD, None, &|k| {
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_mask(), 0);
+        });
+        run_wait(wake::FILE, Some(Vec::new()), &|k| {
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_mask(), 0);
+        });
+
+        // Object-specific FILE waiter dirties the cache on push, Bkl::drop recomputes and clears
+        // dirty, and waiter exit dirties and restores the mask to 0.
+        let obj1: wake::Object = 0x1234_5000;
+        let obj2: wake::Object = 0x5678_9000;
+        run_wait(wake::FILE, Some(vec![obj1, obj2]), &|k| {
+            let expected = pipe_watch_bit(obj1) | pipe_watch_bit(obj2);
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_cache.get(), expected);
+            assert_eq!(
+                shared.fast_pipe.watch_mask.load(Ordering::Relaxed),
+                expected
+            );
+            assert_eq!(k.pipe_watch_mask(), expected);
+        });
+        {
+            let k = shared.lock();
+            assert!(!k.pipe_watch_dirty.get());
+            assert_eq!(k.pipe_watch_cache.get(), 0);
+            assert_eq!(shared.fast_pipe.watch_mask.load(Ordering::Relaxed), 0);
+            assert_eq!(k.pipe_watch_mask(), 0);
+        }
+
+        // Wildcard FILE waiter forces u64::MAX and clears on exit.
+        run_wait(wake::FILE, None, &|k| {
+            assert_eq!(k.pipe_watch_mask(), u64::MAX);
+        });
+        assert_eq!(shared.lock().pipe_watch_mask(), 0);
+
+        // Global watchers (edge_waiters) override cached mask to u64::MAX and restore cleanly.
+        {
+            let mut k = shared.lock();
+            let ev = Arc::new(Event::new().unwrap());
+            k.edge_waiters.push(ev);
+            assert_eq!(k.pipe_watch_mask(), u64::MAX);
+            k.edge_waiters.clear();
+            assert_eq!(k.pipe_watch_mask(), 0);
+        }
     }
 }

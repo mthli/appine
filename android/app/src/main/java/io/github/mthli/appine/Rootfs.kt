@@ -431,6 +431,10 @@ internal object Rootfs {
     ) {
         recoverSwap(store)
         if (isReady(store)) return
+        awaitCleanup()
+        store.parentFile?.let { parent ->
+            for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
+        }
         // The next launch resumes this distro if the app is killed before the store is in place,
         // and once the store is there, the record is its own. Only the app's own store has one (the
         // instrumentation tests import into others)
@@ -1541,8 +1545,8 @@ netns = "host"
         return String(passwd).lines().mapNotNull { line ->
             val f = line.split(':')
             if (f.size < 7) return@mapNotNull null
-            val uid = f[2].toIntOrNull() ?: return@mapNotNull null
-            val gid = f[3].toIntOrNull() ?: return@mapNotNull null
+            val uid = f[2].toIntOrNull()?.takeIf { it >= 0 } ?: return@mapNotNull null
+            val gid = f[3].toIntOrNull()?.takeIf { it >= 0 } ?: return@mapNotNull null
             Account(f[0], uid, gid, f[5]) to f[6]
         }
     }
@@ -1556,9 +1560,15 @@ netns = "host"
         private var appliedInputs: LongArray? = null
         private var pendingRefresh: Thread? = null
 
-        fun poll(context: Context): Thread? {
-            if (pendingRefresh?.isAlive == true) return null
-            val inputs = Native.loginRuleInputs(machine)
+        internal val isRefreshing: Boolean get() = pendingRefresh?.isAlive == true
+
+        fun poll(
+            context: Context,
+            sampledInputs: LongArray? = null,
+            hasSampledInputs: Boolean = false,
+        ): Thread? {
+            if (isRefreshing) return null
+            val inputs = if (hasSampledInputs) sampledInputs else Native.loginRuleInputs(machine)
             if (inputs != null && inputs.contentEquals(appliedInputs)) return null
             appliedInputs = null
             val pid = try {
@@ -1720,18 +1730,35 @@ netns = "host"
 
     private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
 
-    /** Deletes the app's store (distro switch, rootfs reset). The kernel must be stopped first. */
+    /**
+     * Retires the app's store (distro switch, rootfs reset). The kernel must be stopped first.
+     * Stages the store and any leftover trees aside under [access] and deletes them asynchronously
+     * so replacement does not block on synchronous directory removal. Throws [IOException] if the
+     * store directory still exists afterward.
+     */
+    @Throws(IOException::class)
     fun reset(context: Context) {
-        awaitCleanup()
-        access.write {
+        val dir = store(context)
+        val parent = dir.parentFile ?: throw IOException("store has no parent directory")
+        val toRetire = access.write {
             generation++
-            val dir = store(context)
-            File(context.filesDir, "rootfs.tmp").deleteRecursively()
-            File(context.filesDir, "rootfs.old").deleteRecursively()
-            for (stale in trashDirs(context.filesDir, dir.name)) {
-                stale.deleteQuietly("stale ${stale.path}")
+            val tmp = File(parent, "${dir.name}.tmp")
+            val old = File(parent, "${dir.name}.old")
+            val staged = buildList {
+                for (stale in listOf(tmp, old)) {
+                    stageForCleanup(stale, dir.name, "stale ${stale.path}")?.let(::add)
+                }
+                stageForCleanup(dir, dir.name, "rootfs ${dir.path}")?.let(::add)
             }
-            if (!dir.deleteRecursively()) Log.w(TAG, "cannot delete all of the rootfs")
+            if (dir.exists()) throw IOException("cannot remove existing rootfs ${dir.path}")
+            syncDir(parent)
+            buildList {
+                addAll(staged)
+                for (trash in trashDirs(parent, dir.name)) {
+                    if (trash !in this) add(trash)
+                }
+            }
         }
+        for (trash in toRetire) deleteInBackground(trash, "retired ${trash.path}")
     }
 }

@@ -80,6 +80,9 @@ const MAX_NESTS: u32 = 4;
 
 // ---- ppoll and pselect6 ----
 
+/// Inline buffer size for small `ppoll` / `pselect6` calls to avoid heap allocations.
+const SMALL_POLL: usize = 8;
+
 pub(super) fn ppoll(
     cx: &mut Cx<'_>,
     fds: u64,
@@ -98,41 +101,74 @@ pub(super) fn ppoll(
             (Some(Instant::now() + t), t.is_zero())
         }
     };
-    let mut raw = vec![0u8; nfds * 8];
-    cx.mm().read(UserSlice::new(fds, raw.len()), &mut raw)?;
+    let mut raw_stack = [0u8; SMALL_POLL * 8];
+    let mut raw_heap;
+    let raw: &mut [u8] = if nfds <= SMALL_POLL {
+        &mut raw_stack[..nfds * 8]
+    } else {
+        raw_heap = vec![0u8; nfds * 8];
+        &mut raw_heap
+    };
+    cx.mm().read(UserSlice::new(fds, raw.len()), raw)?;
     // struct pollfd: fd, events, revents; negative fds are ignored
-    let items: Vec<(Option<FileRef>, i16, bool)> = raw
-        .chunks_exact(8)
-        .map(|e| {
-            let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
-            let events = i16::from_le_bytes([e[4], e[5]]);
-            (cx.fds().get(fd).ok(), events, fd < 0)
-        })
-        .collect();
-    let wanted: Vec<(Option<FileRef>, i16)> = items
-        .iter()
-        .filter(|(_, _, skip)| !skip)
-        .map(|(f, e, _)| (f.clone(), *e))
-        .collect();
+    let mut wanted_stack: [(Option<FileRef>, i16); SMALL_POLL] = [const { (None, 0) }; SMALL_POLL];
+    let mut wanted_heap;
+    let wanted: &[(Option<FileRef>, i16)] = {
+        let fds_table = cx.fds();
+        if nfds <= SMALL_POLL {
+            let mut count = 0;
+            for e in raw.chunks_exact(8) {
+                let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
+                if fd >= 0 {
+                    let events = i16::from_le_bytes([e[4], e[5]]);
+                    wanted_stack[count] = (fds_table.get(fd).ok(), events);
+                    count += 1;
+                }
+            }
+            &wanted_stack[..count]
+        } else {
+            wanted_heap = Vec::with_capacity(nfds);
+            for e in raw.chunks_exact(8) {
+                let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
+                if fd >= 0 {
+                    let events = i16::from_le_bytes([e[4], e[5]]);
+                    wanted_heap.push((fds_table.get(fd).ok(), events));
+                }
+            }
+            &wanted_heap
+        }
+    };
+    let mut ready_stack = [0i16; SMALL_POLL];
+    let mut ready_heap;
+    let ready: &mut [i16] = if wanted.len() <= SMALL_POLL {
+        &mut ready_stack[..wanted.len()]
+    } else {
+        ready_heap = vec![0i16; wanted.len()];
+        &mut ready_heap
+    };
     set_temp_mask(cx, sigmask, sigsetsize)?;
-    let r = wait_ready(cx, &wanted, deadline, false);
+    let r = wait_ready(cx, wanted, ready, deadline, false);
     restore_mask(cx, &r);
     let r = write_back_timeout(cx, timeout, deadline.filter(|_| !zero), r);
     // As Linux's do_sys_poll, revents are written back whatever the outcome: zeros when the wait
     // was interrupted
-    let mut ready = match &r {
-        Ok(ready) => ready.clone(),
-        Err(_) => vec![0; wanted.len()],
-    }
-    .into_iter();
+    let ok = r.is_ok();
+    let mut idx = 0;
     let mut n = 0;
-    for ((_, _, skip), out) in items.iter().zip(raw.chunks_exact_mut(8)) {
-        let ev = if *skip { 0 } else { ready.next().unwrap() };
+    for out in raw.chunks_exact_mut(8) {
+        let fd = i32::from_le_bytes(out[..4].try_into().unwrap());
+        let ev = if fd < 0 {
+            0
+        } else {
+            let ev = if ok { ready[idx] } else { 0 };
+            idx += 1;
+            ev
+        };
         n += (ev != 0) as u64;
         out[6..8].copy_from_slice(&ev.to_le_bytes());
     }
-    cx.mm().write(UserSlice::new(fds, raw.len()), &raw)?;
-    r.map(|_| n)
+    cx.mm().write(UserSlice::new(fds, raw.len()), raw)?;
+    r.map(|()| n)
 }
 
 pub(super) fn pselect6(
@@ -195,12 +231,20 @@ pub(super) fn pselect6(
         let len = u64::from_le_bytes(d[8..].try_into().unwrap()) as usize;
         set_temp_mask(cx, ss, len)?;
     }
-    let r = wait_ready(cx, &items, deadline, true);
+    let mut ready_stack = [0i16; SMALL_POLL];
+    let mut ready_heap;
+    let ready: &mut [i16] = if items.len() <= SMALL_POLL {
+        &mut ready_stack[..items.len()]
+    } else {
+        ready_heap = vec![0i16; items.len()];
+        &mut ready_heap
+    };
+    let r = wait_ready(cx, &items, ready, deadline, true);
     restore_mask(cx, &r);
-    let ready = write_back_timeout(cx, timeout, deadline.filter(|_| !zero), r)?;
+    write_back_timeout(cx, timeout, deadline.filter(|_| !zero), r)?;
     let mut out = [vec![0u64; words], vec![0u64; words], vec![0u64; words]];
     let mut n = 0;
-    for (&fd, &ev) in fds.iter().zip(&ready) {
+    for (&fd, &ev) in fds.iter().zip(ready.iter()) {
         for (i, mask) in masks.into_iter().enumerate() {
             if is_set(&bits[i], fd) && ev & mask != 0 {
                 out[i][fd / 64] |= 1 << (fd % 64);
@@ -246,21 +290,30 @@ fn poll_host_batch(fds: &mut [(i32, i16, i16)]) {
 }
 
 /// Waits until at least one file in `items` is ready, a timeout, or an interruption by a signal,
-/// and returns the ready events of each item. `None` means an invalid fd, reported as POLLNVAL.
+/// writing each item's ready events into `ready`. `None` means an invalid fd, reported as POLLNVAL.
 /// With `only_wanted` (select) only events in an item's mask count: POLLHUP and POLLERR outside
 /// it are returned but do not end the wait, as in Linux's `do_select`, which counts only what
 /// matches the sets.
 fn wait_ready(
     cx: &mut Cx<'_>,
     items: &[(Option<FileRef>, i16)],
+    ready: &mut [i16],
     deadline: Option<Instant>,
     only_wanted: bool,
-) -> Result<Vec<i16>, Errno> {
-    let mut hosts = vec![None; items.len()];
+) -> Result<(), Errno> {
+    debug_assert_eq!(items.len(), ready.len());
+    let mut hosts_stack = [None; SMALL_POLL];
+    let mut hosts_heap;
+    let hosts: &mut [Option<i32>] = if items.len() <= SMALL_POLL {
+        &mut hosts_stack[..items.len()]
+    } else {
+        hosts_heap = vec![None; items.len()];
+        &mut hosts_heap
+    };
     let mut host_fds = Vec::new();
     let mut host_slots = Vec::new();
     loop {
-        let mut ready = vec![0i16; items.len()];
+        ready.fill(0);
         host_fds.clear();
         host_slots.clear();
         for (i, (f, wanted)) in items.iter().enumerate() {
@@ -291,18 +344,18 @@ fn wait_ready(
             if only_wanted { e & wanted != 0 } else { e != 0 }
         };
         if ready.iter().zip(items).any(counts) || deadline.is_some_and(|d| Instant::now() >= d) {
-            for ((f, _), &e) in items.iter().zip(&ready) {
+            for ((f, _), &e) in items.iter().zip(ready.iter()) {
                 if let Some(f) = f {
                     took_change(&f.borrow(), e);
                 }
             }
-            return Ok(ready);
+            return Ok(());
         }
         if cx.interrupted() {
             return Err(Errno::ERESTARTNOHAND);
         }
         let mut waits = Waits::default();
-        for (((f, wanted), &e), &host) in items.iter().zip(&ready).zip(&hosts) {
+        for (((f, wanted), &e), &host) in items.iter().zip(ready.iter()).zip(hosts.iter()) {
             let Some(f) = f else { continue };
             let f = f.borrow();
             if e & (POLLHUP | POLLERR) != 0 {
@@ -441,11 +494,61 @@ impl EpollSub {
 #[derive(Default)]
 pub(crate) struct EpollWatches {
     by_object: HashMap<wake::Object, Vec<EpollSub>>,
+    /// Wake objects of `EPOLLEXCLUSIVE` interests (never directly woken by `notify_objects`, which
+    /// would violate single-waiter semantics, but still tracked so fast pipe/PTY I/O falls back to
+    /// the BKL even before the waiter sleeps on an `ExGate`).
+    exclusive_objects: HashMap<wake::Object, Vec<EpollSub>>,
     by_file: HashMap<usize, Vec<EpollSub>>,
     et_pipes: Vec<EpollSub>,
+    /// Cached Bloom filter over `by_object` and `exclusive_objects` keys for `Kernel::pipe_watch_mask`.
+    watch_mask: Cell<u64>,
+    watch_mask_dirty: Cell<bool>,
+    /// Shared with `Kernel::pipe_watch_dirty`; marked whenever `by_object` or `exclusive_objects`
+    /// keys change.
+    kernel_dirty: Rc<Cell<bool>>,
 }
 
 impl EpollWatches {
+    pub(crate) fn new(kernel_dirty: Rc<Cell<bool>>) -> Self {
+        Self {
+            kernel_dirty,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn has_object(&self, obj: wake::Object) -> bool {
+        self.by_object.contains_key(&obj) || self.exclusive_objects.contains_key(&obj)
+    }
+
+    pub(crate) fn has_et_pipes(&self) -> bool {
+        !self.et_pipes.is_empty()
+    }
+
+    pub(crate) fn watch_mask(&self) -> u64 {
+        if self.watch_mask_dirty.get() {
+            let mut mask = 0;
+            for &obj in self.by_object.keys().chain(self.exclusive_objects.keys()) {
+                mask |= crate::kernel::pipe_watch_bit(obj);
+            }
+            self.watch_mask.set(mask);
+            self.watch_mask_dirty.set(false);
+        }
+        self.watch_mask.get()
+    }
+
+    fn note_watch_added(&self, obj: wake::Object) {
+        if !self.watch_mask_dirty.get() {
+            let bit = crate::kernel::pipe_watch_bit(obj);
+            self.watch_mask.set(self.watch_mask.get() | bit);
+        }
+        self.kernel_dirty.set(true);
+    }
+
+    fn note_watch_removed(&self) {
+        self.watch_mask_dirty.set(true);
+        self.kernel_dirty.set(true);
+    }
+
     fn register(
         &mut self,
         ep: &Weak<RefCell<Epoll>>,
@@ -480,13 +583,50 @@ impl EpollWatches {
             epoch,
         };
         for &obj in objs {
-            self.by_object.entry(obj).or_default().push(sub.clone());
+            let list = self.by_object.entry(obj).or_default();
+            let added = list.is_empty();
+            list.push(sub.clone());
+            if added {
+                self.note_watch_added(obj);
+            }
         }
     }
 
     fn unregister_objects(&mut self, ep_ptr: usize, slot: usize, objs: &[wake::Object]) {
         for &obj in objs {
-            remove_sub_entry(&mut self.by_object, &obj, ep_ptr, slot);
+            if remove_sub_entry(&mut self.by_object, &obj, ep_ptr, slot) {
+                self.note_watch_removed();
+            }
+        }
+    }
+
+    fn register_exclusive(
+        &mut self,
+        ep: &Weak<RefCell<Epoll>>,
+        slot: usize,
+        epoch: u32,
+        objs: &[wake::Object],
+    ) {
+        let sub = EpollSub {
+            ep: ep.clone(),
+            slot,
+            epoch,
+        };
+        for &obj in objs {
+            let list = self.exclusive_objects.entry(obj).or_default();
+            let added = list.is_empty();
+            list.push(sub.clone());
+            if added {
+                self.note_watch_added(obj);
+            }
+        }
+    }
+
+    fn unregister_exclusive(&mut self, ep_ptr: usize, slot: usize, objs: &[wake::Object]) {
+        for &obj in objs {
+            if remove_sub_entry(&mut self.exclusive_objects, &obj, ep_ptr, slot) {
+                self.note_watch_removed();
+            }
         }
     }
 
@@ -523,6 +663,7 @@ impl EpollWatches {
             notify_subs(subs, 0);
             if subs.is_empty() {
                 self.by_object.remove(&obj);
+                self.note_watch_removed();
             }
         }
     }
@@ -557,13 +698,15 @@ fn remove_sub_entry<K: Eq + std::hash::Hash>(
     key: &K,
     ep_ptr: usize,
     slot: usize,
-) {
+) -> bool {
     if let Some(list) = map.get_mut(key) {
         list.retain(|s| s.keep(ep_ptr, slot));
         if list.is_empty() {
             map.remove(key);
+            return true;
         }
     }
+    false
 }
 
 fn notify_watched_files(watches: &RefCell<EpollWatches>, files: &[usize], skip_ep: usize) {
@@ -870,26 +1013,26 @@ pub(crate) struct Epoll {
 #[derive(Default)]
 struct HostPollBatch {
     fds: Vec<(i32, i16, i16)>,
-    interests: Vec<(usize, i16)>,
+    interests: Vec<(usize, i16, u64)>,
 }
 
 impl HostPollBatch {
-    fn push(&mut self, index: usize, fd: i32, wanted: i16, known: i16) {
+    fn push(&mut self, index: usize, fd: i32, wanted: i16, known: i16, data: u64) {
         self.fds.push((fd, wanted, 0));
-        self.interests.push((index, known));
+        self.interests.push((index, known, data));
     }
 
-    fn report(&mut self, out: &mut Vec<(usize, u32)>) {
+    fn report(&mut self, out: &mut Vec<(usize, u32, u64)>) {
         if self.fds.is_empty() {
             return;
         }
         poll_host_batch(&mut self.fds);
-        for ((index, known), (_, wanted, revents)) in
+        for ((index, known, data), (_, wanted, revents)) in
             self.interests.drain(..).zip(self.fds.drain(..))
         {
             let ev = (known | revents) & (wanted | ALWAYS_REPORTED);
             if ev != 0 {
-                out.push((index, ev as u16 as u32));
+                out.push((index, ev as u16 as u32, data));
             }
         }
     }
@@ -900,7 +1043,11 @@ impl Drop for Epoll {
         self.with_watches(|w, ep_ptr| {
             for (slot, entry) in self.interests.iter().enumerate() {
                 if let Some(int) = entry {
-                    w.unregister(ep_ptr, slot, &int.wake_objs, int.file_ptr, int.in_et_pipes);
+                    if int.events & EPOLLEXCLUSIVE != 0 {
+                        w.unregister_exclusive(ep_ptr, slot, &int.wake_objs);
+                    } else {
+                        w.unregister(ep_ptr, slot, &int.wake_objs, int.file_ptr, int.in_et_pipes);
+                    }
                 }
             }
         });
@@ -1036,8 +1183,13 @@ impl Epoll {
         let wake_objs = std::mem::take(&mut int.wake_objs);
         let file_ptr = int.file_ptr;
         let in_et_pipes = std::mem::replace(&mut int.in_et_pipes, false);
+        let is_exclusive = int.events & EPOLLEXCLUSIVE != 0;
         self.with_watches(|w, ep_ptr| {
-            w.unregister(ep_ptr, slot, &wake_objs, file_ptr, in_et_pipes);
+            if is_exclusive {
+                w.unregister_exclusive(ep_ptr, slot, &wake_objs);
+            } else {
+                w.unregister(ep_ptr, slot, &wake_objs, file_ptr, in_et_pipes);
+            }
         });
     }
 
@@ -1076,11 +1228,19 @@ impl Epoll {
             wake_objects(&f, &mut wake_objs);
             et_pipe = matches!(f.kind, FileKind::Pipe(_))
                 && (events & EPOLLET != 0 || self.edge_watched.get());
+        } else if events & EPOLLEXCLUSIVE != 0 {
+            wake_objects(&f, &mut wake_objs);
         }
         drop(f);
 
         if dynamic {
+            if !wake_objs.is_empty() {
+                self.with_watches(|w, _| {
+                    w.register_exclusive(&self.self_weak, slot, epoch, &wake_objs);
+                });
+            }
             let int = self.interests[slot].as_mut().unwrap();
+            int.wake_objs = wake_objs;
             int.mode = WatchMode::Dynamic;
             self.dynamic.push(slot);
             return;
@@ -1265,10 +1425,10 @@ impl Epoll {
         });
     }
 
-    /// Checks immediately which interests are ready, at most `max`: `(slot, events)`. Only checks,
-    /// without consuming edge-triggered events (they are recorded by [`Epoll::reported`] after
-    /// being reported).
-    fn ready(&mut self, depth: u32, max: usize) -> Vec<(usize, u32)> {
+    /// Checks immediately which interests are ready, at most `max`: `(slot, events, data)`. Only
+    /// checks, without consuming edge-triggered events (they are recorded by [`Epoll::reported`]
+    /// after being reported).
+    fn ready(&mut self, depth: u32, max: usize) -> Vec<(usize, u32, u64)> {
         if self.watches.is_some() {
             self.ready_tracked(depth, max)
         } else {
@@ -1327,17 +1487,17 @@ impl Epoll {
         (host_hits, truncated)
     }
 
-    fn flush_tracked_batch(&mut self, batch: &mut HostPollBatch, out: &mut Vec<(usize, u32)>) {
+    fn flush_tracked_batch(&mut self, batch: &mut HostPollBatch, out: &mut Vec<(usize, u32, u64)>) {
         let before = out.len();
         batch.report(out);
-        for &(s, _) in &out[before..] {
+        for &(s, _, _) in &out[before..] {
             self.mark_dirty(s);
         }
     }
 
     /// Event-driven ready scan for tracked epolls: polls `host_epoll` in O(ready), drains only
     /// queued entries from `ready_queue`, and checks the `dynamic` list.
-    fn ready_tracked(&mut self, depth: u32, max: usize) -> Vec<(usize, u32)> {
+    fn ready_tracked(&mut self, depth: u32, max: usize) -> Vec<(usize, u32, u64)> {
         // 1. Pull ready host-backed interests from host_epoll in a single O(ready) call.
         let (mut host_hits, host_truncated) = self.poll_host_epoll(max);
         let sorted_hits = host_hits.len() > 16;
@@ -1383,6 +1543,7 @@ impl Epoll {
             };
             let mode = int.mode;
             let events = int.events;
+            let data = int.data;
             let wanted = events as i16;
             let file_ptr = int.file_ptr;
             let f = file.borrow();
@@ -1398,7 +1559,7 @@ impl Epoll {
                                 (known & (wanted | ALWAYS_REPORTED)) as u16 as u32
                             } else if max > 1 {
                                 drop(f);
-                                batch.push(slot, fd, wanted, known);
+                                batch.push(slot, fd, wanted, known, data);
                                 if armed_fd != Some(fd) {
                                     to_sync.push(slot);
                                 }
@@ -1459,7 +1620,7 @@ impl Epoll {
                 // level-triggered round-robin).
                 self.mark_dirty(slot);
                 if out.len() < max {
-                    out.push((slot, ev));
+                    out.push((slot, ev, data));
                 } else {
                     break;
                 }
@@ -1500,7 +1661,7 @@ impl Epoll {
     }
 
     /// Full scan for untracked (`Epoll::default()`) standalone instances used in unit tests.
-    fn ready_untracked(&mut self, depth: u32, max: usize) -> Vec<(usize, u32)> {
+    fn ready_untracked(&mut self, depth: u32, max: usize) -> Vec<(usize, u32, u64)> {
         let mut out = Vec::new();
         let n = self.interests.len();
         if n == 0 {
@@ -1521,7 +1682,7 @@ impl Epoll {
         slots: &[usize],
         depth: u32,
         max: usize,
-        out: &mut Vec<(usize, u32)>,
+        out: &mut Vec<(usize, u32, u64)>,
         dead: &mut Vec<usize>,
         notify_files: &mut Vec<usize>,
     ) {
@@ -1558,7 +1719,7 @@ impl Epoll {
                 let (known, host) = readiness(&f, depth);
                 int.cached_host.set(Some(host));
                 if let Some(fd) = host {
-                    batch.push(slot, fd, wanted, known);
+                    batch.push(slot, fd, wanted, known, int.data);
                     // Even if every fd is ready, keep this scan within the caller's output limit.
                     if batch.fds.len() == max - out.len() {
                         batch.report(out);
@@ -1585,7 +1746,7 @@ impl Epoll {
                 if out.len() == max {
                     break;
                 }
-                out.push((slot, ev));
+                out.push((slot, ev, int.data));
             }
         }
         batch.report(out);
@@ -2045,20 +2206,8 @@ pub(super) fn epoll_pwait(
     // Copy each event to userspace before marking it reported (ONESHOT disarmed, edge seen,
     // exclusive claim taken), so a faulting buffer leaves unreported events available to a later
     // wait and returns the partial count already copied (Linux's ep_try_send_events)
-    let entries: Vec<(usize, u32, u64)> = {
-        let ep = ep.borrow();
-        ready
-            .iter()
-            .filter_map(|&(slot, ev)| {
-                ep.interests
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .map(|int| (slot, ev, int.data))
-            })
-            .collect()
-    };
     let mut written = 0u64;
-    for (slot, ev, data) in entries {
+    for (slot, ev, data) in ready {
         let mut entry = [0u8; 16];
         entry[..4].copy_from_slice(&ev.to_le_bytes());
         entry[8..].copy_from_slice(&data.to_le_bytes());
@@ -3108,6 +3257,9 @@ pub(super) fn arrived(cx: &mut Cx<'_>) {
         crate::kernel::signal_later(event);
     }
     cx.k().epoll_watches.borrow_mut().notify_et_pipes();
+    if !cx.kr().ex_gates.is_empty() || !cx.kr().fasync.is_empty() {
+        crate::kernel::signal_later(&cx.shared.timers);
+    }
 }
 
 // ---- eventfd ----
@@ -3355,19 +3507,22 @@ mod tests {
             let fd = ep.live_count as i32 + 3;
             push_test_interest(&mut ep, fd, file, events, 0);
         }
-        for expected in [[(1, write), (2, read)], [(3, write), (4, write)]] {
+        for expected in [
+            [(1, write, 0), (2, read, 0)],
+            [(3, write, 0), (4, write, 0)],
+        ] {
             let ready = ep.ready(0, 2);
             assert_eq!(ready, expected);
-            for (i, ev) in ready {
+            for (i, ev, _) in ready {
                 ep.reported(i, ev);
             }
         }
-        assert_eq!(ep.ready(0, 4), [(3, write), (4, write)]);
+        assert_eq!(ep.ready(0, 4), [(3, write, 0), (4, write, 0)]);
         drop(peer);
         let hup = POLLHUP as u32;
         assert_eq!(
             ep.ready(0, 4),
-            [(0, read | hup), (3, write | hup), (4, write | hup)]
+            [(0, read | hup, 0), (3, write | hup, 0), (4, write | hup, 0)]
         );
     }
 
@@ -3379,34 +3534,34 @@ mod tests {
         let mut ep = Epoll::default();
         push_test_interest(&mut ep, 3, &file, both | EPOLLET, 0);
         // Writable from the start: after one report, no more reports without a change
-        assert_eq!(ep.ready(0, 8), vec![(0, POLLOUT as u32)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, POLLOUT as u32, 0)]);
         ep.reported(0, POLLOUT as u32);
         assert!(ep.ready(0, 8).is_empty());
         // Becoming readable: report all bits currently ready
         efd.borrow_mut().count = 1;
-        assert_eq!(ep.ready(0, 8), vec![(0, both)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, both, 0)]);
         // Only checking (nested epoll) does not consume the events
-        assert_eq!(ep.ready(0, 8), vec![(0, both)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, both, 0)]);
         ep.reported(0, both);
         assert!(ep.ready(0, 8).is_empty());
         // Written again after being read empty: fires again
         efd.borrow_mut().count = 0;
         assert!(ep.ready(0, 8).is_empty());
         efd.borrow_mut().count = 5;
-        assert_eq!(ep.ready(0, 8), vec![(0, both)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, both, 0)]);
         ep.reported(0, both);
         // Read empty, got EAGAIN and more data arrived, with no epoll_wait in between: must fire
         // again too
         efd.borrow_mut().count = 0;
         file.borrow_mut().drained[0] += 1;
         efd.borrow_mut().count = 2;
-        assert_eq!(ep.ready(0, 8), vec![(0, both)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, both, 0)]);
         ep.reported(0, both);
         assert!(ep.ready(0, 8).is_empty());
         // Using up the write direction re-reports only the write direction's bits; while
         // waiting, bits that were reported and are still ready are not waited for
         file.borrow_mut().drained[1] += 1;
-        assert_eq!(ep.ready(0, 8), vec![(0, both)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, both, 0)]);
         ep.reported(0, both);
         assert!(ep.ready(0, 8).is_empty());
         let mut waits = Waits::default();
@@ -3426,12 +3581,12 @@ mod tests {
             e.writes += 1;
         };
         write(1);
-        assert_eq!(ep.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
         ep.reported(0, POLLIN as u32);
         assert!(ep.ready(0, 8).is_empty());
         // The count was not read away and another write came (mio's waker): report once more
         write(1);
-        assert_eq!(ep.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
         ep.reported(0, POLLIN as u32);
         assert!(ep.ready(0, 8).is_empty());
         // While waiting, still-ready bits are not waited for, but the waiter must be woken (an
@@ -3441,7 +3596,7 @@ mod tests {
         assert!(waits.edge);
         // Writing zero counts too (Linux wakes as usual)
         write(0);
-        assert_eq!(ep.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
     }
 
     #[test]
@@ -3503,12 +3658,12 @@ mod tests {
         };
         assert!(outer.ready(0, 8).is_empty());
         write();
-        assert_eq!(outer.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(outer.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
         outer.reported(0, POLLIN as u32);
         assert!(outer.ready(0, 8).is_empty());
         // The inner one is still ready and another event came: the outer one reports again
         write();
-        assert_eq!(outer.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(outer.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
         outer.reported(0, POLLIN as u32);
         // Removing an interest from the inner one does not count as a new event
         if let FileKind::Epoll(ep) = &inner.borrow().kind {
@@ -3533,12 +3688,12 @@ mod tests {
             e.writes += 1;
         };
         write();
-        assert_eq!(a.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(a.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
         a.reported(0, POLLIN as u32);
         // Level-triggered: the epoll that reported keeps reporting while it is still ready, and
         // other epolls wait for the next edge
         assert!(b.ready(0, 8).is_empty());
-        assert_eq!(a.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(a.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
         // While waiting, the file of an exclusive interest is not waited on directly but
         // registered on its exclusive gate (the timer thread wakes only one)
         let mut waits = Waits::default();
@@ -3547,7 +3702,7 @@ mod tests {
         assert!(waits.host.is_empty() && !waits.files);
         // More data arrived: it goes to the one that checks first
         write();
-        assert_eq!(b.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(b.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
         b.reported(0, POLLIN as u32);
         assert!(a.ready(0, 8).is_empty());
         // More arrives after being read empty: still reported to only one
@@ -3555,7 +3710,7 @@ mod tests {
         file.borrow_mut().drained[0] += 1;
         assert!(a.ready(0, 8).is_empty() && b.ready(0, 8).is_empty());
         write();
-        assert_eq!(a.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(a.ready(0, 8), vec![(0, POLLIN as u32, 0)]);
         a.reported(0, POLLIN as u32);
         assert!(b.ready(0, 8).is_empty());
     }
@@ -3731,7 +3886,7 @@ mod tests {
         watches.borrow_mut().notify_objects(&[wake::of(&efds[37])]);
         assert_eq!(ep.borrow().ready_queue.len(), 1);
         let got = ep.borrow_mut().ready(0, 8);
-        assert_eq!(got, vec![(37, POLLIN as u32)]);
+        assert_eq!(got, vec![(37, POLLIN as u32, 37)]);
         // Still queued before reported() so EFAULT preserves the event
         assert_eq!(ep.borrow().ready_queue.len(), 1);
         ep.borrow_mut().reported(37, POLLIN as u32);
@@ -3954,7 +4109,7 @@ mod tests {
         push_test_interest(&mut ep, 3, &file, (POLLIN as u32) | EPOLLONESHOT, 7);
         assert!(ep.ready(0, 8).is_empty());
         efd.borrow_mut().count = 2;
-        assert_eq!(ep.ready(0, 8), vec![(0, POLLIN as u32)]);
+        assert_eq!(ep.ready(0, 8), vec![(0, POLLIN as u32, 7)]);
         ep.reported(0, POLLIN as u32);
         assert!(ep.ready(0, 8).is_empty());
         // After the file is closed, the interest becomes void automatically

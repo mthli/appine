@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 3 research concerns; 9 claims checked by 2 independent verifiers — 9 confirmed; bugs and debts recorded)
 >
-> Maintained: 2026-12-01 (targeted verification only since the full mapping; latest change: `VtSession.setTheme` applies theme defaults on start and immediately writes mode 2031 replies on live switch)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: eager auto login resolution via resolveAutoLogin in VtSession.start and Events.onStarted callback)
 
 ## Responsibilities
 
@@ -34,11 +34,11 @@ login script and prompt-mark producers (`android/setup`).
 ## Key types
 
 - `VtSession` — per-tab session owned by `TerminalService`: holds `id`, `ConsolePty`, `machine`,
-  `Events`, `@Volatile tab` (`0L` until created; never reset on `release`), `@Volatile view` (read
+  `Events`, optional `resolveAutoLogin: (() -> String)?`, `@Volatile tab` (`0L` until created; never reset on `release`), `@Volatile view` (read
   on `vt-pump`), `console` (`pty.console`), `consoleOpen` (`pty.console >= 0 && !hungUp`),
   `isRunning` (`exit == null`, true before start as well), `busy` (`isRunning && tab != 0L &&
   VtNative.busy(tab)`), restore staging (`restoredSnapshot`, `restoredText`, `pending`),
-  worker-only `@Volatile` save metadata (`lastTranscript` capped to `Tabs.MAX_TRANSCRIPT` = 256 K
+  `@Volatile` save metadata (`lastTranscript` capped to `Tabs.MAX_TRANSCRIPT` = 256 K
   chars, `resolvedLogin`, `savedSnapshot`), cursor defaults (`cursorStyle`, `cursorBlink`), theme
   state (`lightTheme`), grid cache, main-thread `progress` (`Progress?`, 15 s `dropProgress` timer) and `status`
   (`Status?` selected from `LinkedHashMap<String, Status> records`, LRU-ordered, max 64),
@@ -48,8 +48,8 @@ login script and prompt-mark producers (`android/setup`).
   and active preview). Each reply carries a `Token` with the local queue generation and the
   native generation applied to that batch. The latest observed native generation is atomic.
 - `VtSession.Events` — main-thread callback interface implemented by `TerminalService`:
-  `onTitleChanged`, `onBell`, `onClipboard`, `onNotification`, `onClipboardRead`,
-  `onStatusChanged`, `onCommandFinished`, `onTmuxDetached`, `onFinished`.
+  `onStarted` (default no-op), `onTitleChanged`, `onBell`, `onClipboard`, `onNotification`,
+  `onClipboardRead`, `onStatusChanged`, `onCommandFinished`, `onTmuxDetached`, `onFinished`.
 - `VtSession.Progress(state, percent)` & `VtSession.Status(id, state, kind, percent, title,
   message)` — value types for OSC 9;4 progress and OSC 7501 status; companion defines protocol
   constants (`PROGRESS_*`, `STATUS_*`, `KIND_*`) and localized `describe(context, status)`.
@@ -82,7 +82,9 @@ login script and prompt-mark producers (`android/setup`).
   lines to `pending`.
 - `VtSession.start(cols, rows, cellWidth, cellHeight)` runs once on the main thread when a view
   first reports its grid (`Host.onGrid`):
-  1. Calls `ConsolePty.start(cols, rows)` -> `Native.openConsole(machine, rows, cols)` and
+  1. When `login == ConsolePty.LOGIN_AUTO && resolvedLogin == null`, invokes `resolveAutoLogin`
+     to capture `resolvedLogin` eagerly before starting the console, then calls
+     `ConsolePty.start(cols, rows)` -> `Native.openConsole(machine, rows, cols)` and
      `Native.spawn(machine, console, "/bin/sh", argv, ENVIRONMENT)` (passing `HOME=/root`, `PATH`,
      `TERM=xterm-256color`, `LANG=C.UTF-8`, `SHELL=/bin/sh`, `USER=root`, `LOGNAME=root`,
      `BROWSER=/usr/local/bin/xdg-open`, `NMAP_UNPRIVILEGED=1`), catching `IOException` into `error`.
@@ -91,8 +93,9 @@ login script and prompt-mark producers (`android/setup`).
      `VtNative.create` and prints `restoredText` if present; JNI `IOException` yields `0L`.
   3. **Terminal-creation failure (`t == 0L`)**: calls `hangUp()` and `exited(127)` (silent — no
      completion line, no `view?.onStarted()`, no threads, and later `showMessage` returns `false`).
-  4. **Terminal initialized (`t != 0L`)**: sets `tab = t`, applies `VtNative.setTheme` and
-     `VtNative.setCursor` before printing and clearing `pending`, and caches grid dimensions.
+  4. **Terminal initialized (`t != 0L`)**: sets `tab = t`, notifies `events.onStarted(this)`,
+     applies `VtNative.setTheme` and `VtNative.setCursor` before printing and clearing `pending`,
+     and caches grid dimensions.
   5. **Console/spawn failure (`error != null`)**: prints `"\r\n[$error]\r\n"`, calls `hangUp()`,
      sets `exit = 127` directly (no `"[Process completed ...]"` line, no `writer`), calls
      `view?.onStarted()` and `events.onFinished(this)`, and returns without starting threads.
@@ -160,7 +163,9 @@ login script and prompt-mark producers (`android/setup`).
 - `takeSnapshot()` (service worker): returns `null` if `tab == 0L`, else forwards
   `VtNative.snapshot(t)`'s three-way result (`null` = unchanged -> keep `savedSnapshot`; empty
   `ByteArray` = failed / >16 MiB -> clear `savedSnapshot`; non-empty bytes -> write new snapshot).
-  `resolvedLogin` caches `Rootfs.loginAccount(LOGIN_AUTO)` on the service worker on first save.
+  `resolvedLogin` is captured eagerly in `VtSession.start` (via `resolveAutoLogin`) before launching
+  the shell, with `saveTabs` falling back to `Rootfs.loginAccount(LOGIN_AUTO)` only if a started
+  `auto` tab still lacks it.
 - `showMessage(text)` queues yellow ANSI lines in `pending` before `start()`, returns `false` if
   `started && tab == 0L`, or calls `VtNative.message` + `view?.invalidate()` (refused on alternate
   screen). `setCursor` updates defaults and applies via `VtNative.setCursor` + `view?.invalidate()`

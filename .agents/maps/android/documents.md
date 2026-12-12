@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 3 research concerns; 9 claims checked by 2 independent verifiers — 8 confirmed and 1 partial, corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-12-12 (targeted verification since full mapping: repointed host browse/readFile dependencies from kernel/store to kernel/store-host)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: AutoRootsWatcher.poll accepts pre-sampled loginRuleInputs and changed-dir tracking is gated by Settings.fileAccess)
 
 ## Responsibilities
 
@@ -43,9 +43,10 @@ numbering and ownership (`kernel/store-host`); the 2 s poll that delivers guest 
 - `Documents.Home(account, uid, gid, path)` — resolved login account and non-`/` canonical home
   document ID, cached 5 s per `(cacheGeneration, Settings.login)` value (`HomeCache`).
 - `Documents.AutoRootsWatcher(machine)` — per-kernel watcher polled on `TerminalService`'s worker
-  that samples `/etc/passwd` metadata via `Native.loginRuleInputs` (elements 4..7) and checks the
-  auto account's home parent in `changedDirs`, calling `rootsChanged` only when `fileAccess` is on,
-  `login` is `"auto"`, and the resolved `Home` actually changes.
+  that checks `/etc/passwd` metadata (reusing pre-sampled `loginRuleInputs` elements 4..7 when
+  supplied by the batched poll, else calling `Native.loginRuleInputs`) and the auto account's home
+  parent in `changedDirs`, calling `rootsChanged` only when `fileAccess` is on, `login` is
+  `"auto"`, and the resolved `Home` actually changes.
 - `Documents.FileLink` — sealed interface returned by `fileLink`: `Found(uri, mime)`,
   `Remote(host)`, `Hidden`, `Missing`.
 
@@ -173,13 +174,15 @@ numbering and ownership (`kernel/store-host`); the 2 s poll that delivers guest 
   emitting inotify events).
 - **Provider -> Files app**: `createDocument`, `deleteDocument`, `renameDocument` and
   `moveDocument` call `childrenChanged` on affected parent directory URI(s).
-- **Kernel/lifecycle -> Files app**: `TerminalService`'s 2 s poll drains `Native.takeChangedDirs`
-  (lazy recording, capped at 256 dirs per window) and passes encoded IDs to `Documents.dirsChanged`,
-  which issues one batched `contentResolver.notifyChange(uris, null, 0)` call, and polls
-  `Documents.AutoRootsWatcher` to call `rootsChanged` when `login` is `"auto"`, `fileAccess` is on,
-  and `/etc/passwd` (or the auto account's home parent directory) changes the resolved `Home`.
-  `rootsChanged` is also called on kernel start, login change, file-access toggle and privacy-mode
-  toggle.
+- **Kernel/lifecycle -> Files app**: `TerminalService`'s 2 s batched `Native.poll` enables and
+  drains changed store directories (capped at 256 dirs per window) only while `Settings.fileAccess`
+  is on, disabling and discarding tracking when off (and eagerly calling `Native.setTrackChangedDirs(m,
+  false)` on `setFileAccess(false)` or privacy-mode enable). Encoded IDs go to `Documents.dirsChanged`,
+  which issues one batched `contentResolver.notifyChange(uris, null, 0)` call. The same tick polls
+  `Documents.AutoRootsWatcher` (reusing the batch's `loginRuleInputs` sample) to call `rootsChanged`
+  when `login` is `"auto"`, `fileAccess` is on, and `/etc/passwd` (or the auto account's home parent
+  directory) changes the resolved `Home`. `rootsChanged` is also called on kernel start, login
+  change, file-access toggle and privacy-mode toggle.
 
 ## Dependencies (inbound / outbound)
 

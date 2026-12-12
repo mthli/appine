@@ -80,6 +80,17 @@ pub enum Stdio {
     Console(u32),
 }
 
+/// Periodic host-poll events and kernel statistics sampled under one BKL hold by [`Machine::poll`].
+pub struct HostPoll {
+    pub listens: Vec<crate::ListenEvent>,
+    pub kills: Vec<crate::KillReport>,
+    pub power: Option<crate::Power>,
+    pub processes: usize,
+    pub cpu_time_ns: u64,
+    pub changed_dirs: Vec<Vec<u8>>,
+    pub stats: Option<Vec<Option<crate::vfs::store::Stat>>>,
+}
+
 /// Running kernels that use a store: when the host opens a store separately and changes something
 /// ([`crate::browse_changing`]), they are found to report inotify events ([`store_changed`]). Store
 /// directories are compared by canonical path; when a kernel stops its weak reference expires and
@@ -894,7 +905,10 @@ impl Machine {
     /// after the last tab is closed the app uses it to decide whether to stay in the background or
     /// exit (the android/service map).
     pub fn processes(&self) -> usize {
-        let k = self.shared.lock();
+        Self::live_processes(&self.shared.lock())
+    }
+
+    fn live_processes(k: &Kernel) -> usize {
         k.groups
             .values()
             .filter(|g| {
@@ -908,7 +922,10 @@ impl Machine {
     /// and timer threads are excluded, so the host can detect guest activity without keeping
     /// itself awake through its own sampling. Takes the BKL.
     pub fn cpu_time_ns(&self) -> u64 {
-        let k = self.shared.lock();
+        Self::guest_cpu_time_ns(&self.shared.lock())
+    }
+
+    fn guest_cpu_time_ns(k: &Kernel) -> u64 {
         k.tasks.values().fold(k.cpu.total_ns, |sum, task| {
             sum.saturating_add(task.cpu_ns())
         })
@@ -941,6 +958,20 @@ impl Machine {
         .unwrap_or_default()
     }
 
+    /// Restores previously drained kill reports to the front of the queue so a failed JNI
+    /// conversion does not drop a kill batch permanently.
+    pub fn restore_kills(&self, mut kills: Vec<crate::KillReport>) {
+        if kills.is_empty() {
+            return;
+        }
+        crate::bug::host_call("Machine::restore_kills", || {
+            let k = self.shared.lock();
+            let mut q = k.kills.borrow_mut();
+            kills.append(&mut *q);
+            *q = kills;
+        });
+    }
+
     /// Samples paths in the root filesystem seen by host-spawned programs under one BKL hold.
     /// Missing paths have no metadata. Nodes requiring a guest syscall cannot be sampled here.
     pub fn rootfs_stats(
@@ -949,30 +980,48 @@ impl Machine {
     ) -> Result<Vec<Option<crate::vfs::store::Stat>>, Errno> {
         crate::bug::host_call("Machine::rootfs_stats", || {
             let k = self.shared.lock();
-            let vfs = k.vfs.as_ref().ok_or(Errno::ENOENT)?;
-            let root = Cred::root();
-            let mut stats = Vec::with_capacity(paths.len());
-            for &path in paths {
-                let node = vfs.resolve_mountpoint(
-                    &crate::pseudo::Offline::HostStat,
-                    &root,
-                    &Node::ROOT,
-                    &Node::ROOT,
-                    path,
-                    true,
-                );
-                let stat = match node {
-                    Ok(Node::Store(_, ino)) => Some(vfs.store().stat(ino)?),
-                    Ok(Node::Overlay(_, node)) => Some(vfs.overlay_stat(node)?),
-                    Ok(_) => return Err(Errno::EOPNOTSUPP),
-                    Err(Errno::ENOENT | Errno::ENOTDIR) => None,
-                    Err(err) => return Err(err),
-                };
-                stats.push(stat);
-            }
-            Ok(stats)
+            Self::sample_rootfs_stats(&k, paths)
         })
         .unwrap_or(Err(Errno::EIO))
+    }
+
+    fn sample_rootfs_stats(
+        k: &Kernel,
+        paths: &[&[u8]],
+    ) -> Result<Vec<Option<crate::vfs::store::Stat>>, Errno> {
+        let vfs = k.vfs.as_ref().ok_or(Errno::ENOENT)?;
+        let root = Cred::root();
+        let mut stats = Vec::with_capacity(paths.len());
+        for &path in paths {
+            let node = vfs.resolve_mountpoint(
+                &crate::pseudo::Offline::HostStat,
+                &root,
+                &Node::ROOT,
+                &Node::ROOT,
+                path,
+                true,
+            );
+            let stat = match node {
+                Ok(Node::Store(_, ino)) => Some(vfs.store().stat(ino)?),
+                Ok(Node::Overlay(_, node)) => Some(vfs.overlay_stat(node)?),
+                Ok(_) => return Err(Errno::EOPNOTSUPP),
+                Err(Errno::ENOENT | Errno::ENOTDIR) => None,
+                Err(err) => return Err(err),
+            };
+            stats.push(stat);
+        }
+        Ok(stats)
+    }
+
+    /// Enables or disables changed-directory tracking in the store; disabling clears buffered
+    /// entries so VFS mutations avoid recording directory changes while file access is off.
+    pub fn set_track_changed_dirs(&self, track: bool) {
+        crate::bug::host_call("Machine::set_track_changed_dirs", || {
+            let k = self.shared.lock();
+            if let Some(vfs) = &k.vfs {
+                vfs.store().set_track_changed_dirs(track);
+            }
+        });
     }
 
     /// Takes the store paths of directories whose entries the guest changed (created, deleted,
@@ -980,18 +1029,57 @@ impl Machine {
     /// starts only at the first call; deleted directories and those in tmpfs are not reported.
     pub fn take_changed_dirs(&self) -> Vec<Vec<u8>> {
         crate::bug::host_call("Machine::take_changed_dirs", || {
-            let k = self.shared.lock();
-            let Some(vfs) = &k.vfs else {
-                return Vec::new();
-            };
-            let store = vfs.store();
-            store
-                .take_changed_dirs()
-                .into_iter()
-                .filter_map(|d| crate::vfs::browse::dir_path(store, d).ok())
-                .collect()
+            Self::take_changed_dir_paths(&self.shared.lock())
         })
         .unwrap_or_default()
+    }
+
+    fn take_changed_dir_paths(k: &Kernel) -> Vec<Vec<u8>> {
+        let Some(vfs) = &k.vfs else {
+            return Vec::new();
+        };
+        let store = vfs.store();
+        store
+            .take_changed_dirs()
+            .into_iter()
+            .filter_map(|d| crate::vfs::browse::dir_path(store, d).ok())
+            .collect()
+    }
+
+    /// Drains periodic host-poll events and samples kernel statistics under one BKL hold.
+    /// When `track_changed_dirs` is false, changed-directory tracking in the store is disabled and
+    /// cleared; when `stat_paths` is non-empty, those rootfs paths are sampled under the same hold.
+    pub fn poll(&self, track_changed_dirs: bool, stat_paths: &[&[u8]]) -> Option<HostPoll> {
+        crate::bug::host_call("Machine::poll", || {
+            let mut k = self.shared.lock();
+            let changed_dirs = if track_changed_dirs {
+                Self::take_changed_dir_paths(&k)
+            } else {
+                if let Some(vfs) = &k.vfs {
+                    vfs.store().set_track_changed_dirs(false);
+                }
+                Vec::new()
+            };
+            let stats = (!stat_paths.is_empty())
+                .then(|| Self::sample_rootfs_stats(&k, stat_paths).ok())
+                .flatten();
+            let processes = Self::live_processes(&k);
+            let cpu_time_ns = Self::guest_cpu_time_ns(&k);
+            // Drain destructive event queues last so a contained panic in VFS/store work above
+            // does not drop listens, kills, or power requests.
+            let listens = k.portmap.borrow_mut().take_listens();
+            let kills = std::mem::take(&mut *k.kills.borrow_mut());
+            let power = k.power.take();
+            HostPoll {
+                listens,
+                kills,
+                power,
+                processes,
+                cpu_time_ns,
+                changed_dirs,
+                stats,
+            }
+        })
     }
 
     /// The latest hold of the BKL that lasted longer than the watchdog's threshold

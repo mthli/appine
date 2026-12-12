@@ -736,25 +736,30 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             }
             clearResizePreview()
         }
-        val oldCursorX = screen.cursorX
-        val oldCursorY = screen.cursorY
-        screen.cursorShown = frame.cursorShown
-        screen.cursorStyle = frame.cursorStyle
-        screen.cursorBlinking = frame.cursorBlinking
-        val lock = screen.cursorStyle == VtNative.CURSOR_LOCK
-        if (lock && !checkingPassword && windowVisibility == VISIBLE) {
-            checkingPassword = true
-            postDelayed(passwordCheck, PASSWORD_CHECK_MS)
+        val skipRows = frame.skipRows
+        var cursorMoved = false
+        if (!skipRows) {
+            val oldCursorX = screen.cursorX
+            val oldCursorY = screen.cursorY
+            screen.cursorShown = frame.cursorShown
+            screen.cursorStyle = frame.cursorStyle
+            screen.cursorBlinking = frame.cursorBlinking
+            val lock = screen.cursorStyle == VtNative.CURSOR_LOCK
+            if (lock && !checkingPassword && windowVisibility == VISIBLE) {
+                checkingPassword = true
+                postDelayed(passwordCheck, PASSWORD_CHECK_MS)
+            }
+            // The input method takes what is typed at a password prompt as a password: no suggestions,
+            // nothing learnt. Posted, as restarting the input calls into the input method's service
+            if (lock != imePassword) {
+                imePassword = !imePassword
+                post(::restartInput)
+            }
+            screen.cursorX = frame.cursorX
+            screen.cursorY = frame.cursorY
+            screen.cursorColor = frame.cursorColor
+            cursorMoved = screen.cursorX != oldCursorX || screen.cursorY != oldCursorY
         }
-        // The input method takes what is typed at a password prompt as a password: no suggestions,
-        // nothing learnt. Posted, as restarting the input calls into the input method's service
-        if (lock != imePassword) {
-            imePassword = !imePassword
-            post(::restartInput)
-        }
-        screen.cursorX = frame.cursorX
-        screen.cursorY = frame.cursorY
-        screen.cursorColor = frame.cursorColor
         atBottom = frame.atBottom
         mouseTracking = frame.mouseTracking
         val oldAltScreen = altScreen
@@ -802,7 +807,6 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             }
         }
         lastScrollTotal = scrollTotal
-        val cursorMoved = screen.cursorX != oldCursorX || screen.cursorY != oldCursorY
         if (monitorCursor && cursorMoved) scheduleCursorAnchor()
         updateBlink()
         if (cursorMoved) restartBlink()
@@ -811,6 +815,12 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             screen.defaultFg = frame.defaultFg
             screen.defaultBg = frame.defaultBg
             renderer.invalidateRows()
+        }
+        if (skipRows) {
+            // Preserve existing VtImages, cursor, and hasFrame while synchronized output holds
+            // mismatched dimensions; request a full capture once the hold ends.
+            full = true
+            return
         }
         // Pixels that came later than the frame that placed the images (or after visibility
         // restored dropped images): re-record every painted row on this frame
@@ -987,6 +997,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             cancelCursorAnchor()
             dropImages()
         } else {
+            full = true
             invalidate()
         }
     }
@@ -1554,7 +1565,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         fun canPaste(dialog: DialogInterface) =
             pasteQuestion === dialog && session === target && target.tab != 0L && !Privacy.locked(context)
 
-        val preview = if (text.length > PASTE_PREVIEW) text.take(PASTE_PREVIEW) + "…" else text
+        val preview = truncatePreview(text, PASTE_PREVIEW)
         val dialog = MaterialAlertDialogBuilder(context)
             .setOnDismissListener { if (pasteQuestion === it) pasteQuestion = null }
             .setTitle(R.string.paste_unsafe_title)
@@ -1756,14 +1767,19 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
      * drag from there would otherwise start.
      */
     private fun drawHandles(c: Canvas) {
-        val excluded = mutableListOf<Rect>()
-        if (selected && !pointerSelection) {
-            for (start in booleanArrayOf(true, false)) {
-                val (d, b) = handle(start) ?: continue
-                d.bounds = b
-                d.draw(c)
-                excluded += Rect(b).apply { inset(-handleSlop, -handleSlop) }
+        if (!selected || pointerSelection) {
+            if (handleExclusion.isNotEmpty()) {
+                handleExclusion = emptyList()
+                systemGestureExclusionRects = emptyList()
             }
+            return
+        }
+        val excluded = mutableListOf<Rect>()
+        for (start in booleanArrayOf(true, false)) {
+            val (d, b) = handle(start) ?: continue
+            d.bounds = b
+            d.draw(c)
+            excluded += Rect(b).apply { inset(-handleSlop, -handleSlop) }
         }
         if (excluded != handleExclusion) {
             handleExclusion = excluded
@@ -2595,4 +2611,15 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         /** Minimum interval between non-composing IME CursorAnchorInfo IPC updates during output. */
         const val CURSOR_ANCHOR_MS = 100L
     }
+}
+
+/**
+ * Truncates [text] to at most [maxChars] UTF-16 code units without splitting a surrogate pair,
+ * appending an ellipsis when truncated.
+ */
+internal fun truncatePreview(text: String, maxChars: Int): String {
+    if (text.length <= maxChars) return text
+    var end = maxChars
+    if (end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+    return text.substring(0, end) + "…"
 }

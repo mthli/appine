@@ -447,6 +447,62 @@ fn table_bytes_tracks_allocated_tables_and_superpages() {
     assert_eq!(mmu.table_bytes(), 6 * table_size);
 }
 
+#[test]
+fn move_entries_caches_destination_span_across_superpage_boundaries() {
+    let mut mem = pages(16);
+    let mut mmu = Mmu::new();
+    // Source straddles a 2 MiB leaf boundary with a hole and a PROT_NONE page; destination
+    // starts inside another 2 MiB leaf span and crosses into the next 2 MiB leaf span.
+    let from = LEAF - 3 * PAGE_SIZE;
+    let to = 3 * LEAF - 2 * PAGE_SIZE;
+    unsafe {
+        mmu.map(from, host(&mut mem, 0), 2 * PAGE_SIZE, RW).unwrap();
+        // Page +2 is left unmapped; page +3 is PROT_NONE; pages +4..+8 are RW.
+        mmu.map(from + 3 * PAGE_SIZE, host(&mut mem, 3), PAGE_SIZE, 0)
+            .unwrap();
+        mmu.map(from + 4 * PAGE_SIZE, host(&mut mem, 4), 4 * PAGE_SIZE, RW)
+            .unwrap();
+    }
+    mmu.move_entries(from, to, 8 * PAGE_SIZE).unwrap();
+    assert_eq!(
+        mmu.next_present(from, from + 8 * PAGE_SIZE),
+        from + 8 * PAGE_SIZE
+    );
+    assert_eq!(mmu.translate(to, RW), Some(host(&mut mem, 0)));
+    assert_eq!(mmu.translate(to + PAGE_SIZE, RW), Some(host(&mut mem, 1)));
+    assert_eq!(
+        mmu.next_present(to + 2 * PAGE_SIZE, to + 4 * PAGE_SIZE),
+        to + 3 * PAGE_SIZE
+    );
+    assert!(mmu.translate(to + 3 * PAGE_SIZE, 0).is_none());
+    for i in 4..8 {
+        assert_eq!(
+            mmu.translate(to + i as u64 * PAGE_SIZE, RW),
+            Some(host(&mut mem, i))
+        );
+    }
+
+    // Move within the same 2 MiB leaf span into a disjoint higher slice (reuses same L3 table).
+    let same_leaf_from = 5 * LEAF + PAGE_SIZE;
+    let same_leaf_to = 5 * LEAF + 10 * PAGE_SIZE;
+    unsafe {
+        mmu.map(same_leaf_from, host(&mut mem, 8), 4 * PAGE_SIZE, prot::READ)
+            .unwrap();
+    }
+    mmu.move_entries(same_leaf_from, same_leaf_to, 4 * PAGE_SIZE)
+        .unwrap();
+    assert_eq!(
+        mmu.next_present(same_leaf_from, same_leaf_from + 4 * PAGE_SIZE),
+        same_leaf_from + 4 * PAGE_SIZE
+    );
+    for i in 0..4 {
+        assert_eq!(
+            mmu.translate(same_leaf_to + i as u64 * PAGE_SIZE, prot::READ),
+            Some(host(&mut mem, 8 + i))
+        );
+    }
+}
+
 fn pages(n: usize) -> Box<[Page]> {
     (0..n).map(|_| Page([0; 4096])).collect()
 }

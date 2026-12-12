@@ -43,6 +43,8 @@ internal value class VtFrame(private val b: ByteBuffer) {
     val mouseTracking: Boolean get() = flags and FLAG_MOUSE != 0
     val altScreen: Boolean get() = flags and FLAG_ALT_SCREEN != 0
     val altScroll: Boolean get() = flags and FLAG_ALT_SCROLL != 0
+    /** Synchronized output hold skipped rows/images/cursor due to mismatched render dimensions. */
+    val skipRows: Boolean get() = flags and FLAG_SKIP_ROWS != 0
     val selection: Boolean get() = flags and FLAG_SELECTION != 0
     val rectangle: Boolean get() = flags and FLAG_RECTANGLE != 0
 
@@ -201,6 +203,7 @@ internal value class VtFrame(private val b: ByteBuffer) {
         private const val FLAG_MOUSE = 1
         private const val FLAG_ALT_SCREEN = 1 shl 1
         private const val FLAG_ALT_SCROLL = 1 shl 2
+        private const val FLAG_SKIP_ROWS = 1 shl 3
         private const val FLAG_SELECTION = 1 shl 4
         private const val FLAG_RECTANGLE = 1 shl 5
         private const val FLAG_SEARCH_PENDING = 1 shl 6

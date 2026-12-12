@@ -748,9 +748,13 @@ uint64_t appine_dbt_written_bytes(void)
 {
     uint64_t pages = 0;
     pthread_mutex_lock(&pool.lock);
-    for (struct appine_dbt *d = pool.all; d; d = d->next_instance)
-        if (d->written)
-            pages += __atomic_load_n(&d->written->pages, __ATOMIC_RELAXED);
+    for (struct appine_dbt *d = pool.all; d; d = d->next_instance) {
+        if (d->written) {
+            int32_t p = __atomic_load_n(&d->written->pages, __ATOMIC_RELAXED);
+            if (p > 0)
+                pages += (uint64_t)p;
+        }
+    }
     pthread_mutex_unlock(&pool.lock);
     return pages * dbt_host_page_size();
 }
@@ -881,7 +885,8 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
             release_thread(t);
             return NULL;
         }
-        appine_cpu_init(t->probe, NULL);
+        /* t->probe is freshly dbt_zalloc'd (demand-zero with mmu == NULL and TLB_INVALID == 0),
+         * so it already matches appine_cpu_init(t->probe, NULL) without faulting unused pages. */
     }
     t->d = d;
     t->tag = tag;
@@ -1037,22 +1042,27 @@ void appine_dbt_set_memops(struct appine_dbt *d, const struct appine_dbt_memop *
 
 #define MEMOP_MAX_BYTES (UINT64_C(64) << 20)
 
-static uint8_t *memop_translate_span(const struct appine_mmu *mmu, uint64_t addr, uint32_t prot,
-                                     uint64_t *span_out)
+struct memop_span {
+    uint8_t *hp;
+    uint64_t len;
+    uintptr_t pte;
+    bool is_super;
+};
+
+static bool memop_translate_span(const struct appine_mmu *mmu, uint64_t addr, uint32_t prot,
+                                 struct memop_span *out)
 {
     bool is_super = false;
     uintptr_t pte = appine_mmu_lookup_super(mmu, addr, &is_super);
     if (!(pte & PTE_PROT_MASK) || (pte & prot) != prot)
-        return NULL;
+        return false;
     uintptr_t base = pte & ~(uintptr_t)PAGE_MASK;
-    if (is_super) {
-        uint64_t off = addr & MMU_SUPER_MASK;
-        *span_out = MMU_SUPER_SIZE - off;
-        return (uint8_t *)(base + off);
-    }
-    uint64_t off = addr & PAGE_MASK;
-    *span_out = APPINE_PAGE_SIZE - off;
-    return (uint8_t *)(base + off);
+    uint64_t off = is_super ? (addr & MMU_SUPER_MASK) : (addr & PAGE_MASK);
+    out->hp = (uint8_t *)(base + off);
+    out->len = (is_super ? MMU_SUPER_SIZE : APPINE_PAGE_SIZE) - off;
+    out->pte = pte;
+    out->is_super = is_super;
+    return true;
 }
 
 static uint8_t *memop_translate_span_back(const struct appine_mmu *mmu, uint64_t end_addr,
@@ -1082,23 +1092,24 @@ static bool memop_check_range(const struct appine_mmu *mmu, uint64_t addr, uint6
         return false;
     uint64_t cur = addr, rem = n;
     while (rem > 0) {
-        uint64_t span = 0;
-        if (!memop_translate_span(mmu, cur, prot, &span))
+        struct memop_span sp;
+        if (!memop_translate_span(mmu, cur, prot, &sp))
             return false;
-        if (span >= rem)
+        if (sp.len >= rem)
             return true;
-        cur += span;
-        rem -= span;
+        cur += sp.len;
+        rem -= sp.len;
     }
     return true;
 }
 
-static inline void memop_warm_tlb(struct appine_cpu *c, uint64_t raw_va, uint32_t access)
+static inline void memop_warm_tlb_pte(struct appine_cpu *c, uint64_t raw_va, uint32_t access,
+                                      uintptr_t pte, bool is_super)
 {
     /* Only warm untagged 48-bit VAs so the TLB tag matches inline checks (emit_refill stores
      * top-byte tags in the TLB tag and folds them into the addend). */
-    if ((raw_va >> APPINE_VA_BITS) == 0)
-        appine_tlb_fill(c, raw_va, access);
+    if ((raw_va >> APPINE_VA_BITS) == 0 && pte)
+        appine_tlb_fill_from_pte(c, raw_va, access, pte, is_super);
 }
 
 static bool exec_memop(struct appine_cpu *c, uint32_t kind)
@@ -1110,22 +1121,34 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
     case APPINE_MEMOP_MEMSET: {
         uint64_t raw_dst = c->x[0], dst = untag(raw_dst), n = c->x[2];
         int val = (int)(c->x[1] & 0xff);
-        if (n > MEMOP_MAX_BYTES || !memop_check_range(mmu, dst, n, APPINE_PROT_WRITE))
+        if (n > MEMOP_MAX_BYTES)
             return false;
-        uint64_t cur = dst, rem = n;
+        if (n == 0)
+            return true;
+        if (dst + n < dst)
+            return false;
+        struct memop_span first;
+        if (!memop_translate_span(mmu, dst, APPINE_PROT_WRITE, &first))
+            return false;
+        if (LIKELY(first.len >= n)) {
+            memset(first.hp, val, n);
+            memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, first.pte, first.is_super);
+            return true;
+        }
+        if (!memop_check_range(mmu, dst + first.len, n - first.len, APPINE_PROT_WRITE))
+            return false;
+        memset(first.hp, val, first.len);
+        uint64_t cur = dst + first.len, rem = n - first.len;
         while (rem > 0) {
-            uint64_t chunk = 0;
-            uint8_t *hp = memop_translate_span(mmu, cur, APPINE_PROT_WRITE, &chunk);
-            if (UNLIKELY(!hp))
+            struct memop_span sp;
+            if (UNLIKELY(!memop_translate_span(mmu, cur, APPINE_PROT_WRITE, &sp)))
                 return false;
-            if (chunk > rem)
-                chunk = rem;
-            memset(hp, val, chunk);
+            uint64_t chunk = sp.len < rem ? sp.len : rem;
+            memset(sp.hp, val, chunk);
             cur += chunk;
             rem -= chunk;
         }
-        if (n > 0)
-            memop_warm_tlb(c, raw_dst, APPINE_ACCESS_WRITE);
+        memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, first.pte, first.is_super);
         return true;
     }
     case APPINE_MEMOP_MEMCPY:
@@ -1136,11 +1159,25 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
             return false;
         if (n == 0)
             return true;
-        if (!memop_check_range(mmu, dst, n, APPINE_PROT_WRITE) ||
-            !memop_check_range(mmu, src, n, APPINE_PROT_READ))
+        if (dst + n < dst || src + n < src)
+            return false;
+        struct memop_span d0, s0;
+        if (!memop_translate_span(mmu, dst, APPINE_PROT_WRITE, &d0) ||
+            !memop_translate_span(mmu, src, APPINE_PROT_READ, &s0))
+            return false;
+        if (LIKELY(d0.len >= n && s0.len >= n)) {
+            if (dst != src)
+                memmove(d0.hp, s0.hp, n);
+            memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, d0.pte, d0.is_super);
+            if (dst != src)
+                memop_warm_tlb_pte(c, raw_src, APPINE_ACCESS_READ, s0.pte, s0.is_super);
+            return true;
+        }
+        if ((d0.len < n && !memop_check_range(mmu, dst + d0.len, n - d0.len, APPINE_PROT_WRITE)) ||
+            (s0.len < n && !memop_check_range(mmu, src + s0.len, n - s0.len, APPINE_PROT_READ)))
             return false;
         if (dst == src) {
-            memop_warm_tlb(c, raw_dst, APPINE_ACCESS_WRITE);
+            memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, d0.pte, d0.is_super);
             return true;
         }
         if (dst > src && dst < src + n) {
@@ -1158,24 +1195,43 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
                 rem -= chunk;
             }
         } else {
-            uint64_t d_cur = dst, s_cur = src, rem = n;
+            uint64_t chunk0 = d0.len < s0.len ? d0.len : s0.len;
+            if (chunk0 > n)
+                chunk0 = n;
+            memmove(d0.hp, s0.hp, chunk0);
+            uint64_t d_cur = dst + chunk0, s_cur = src + chunk0, rem = n - chunk0;
+            uint8_t *dh = d0.hp + chunk0, *sh = s0.hp + chunk0;
+            uint64_t d_rem = d0.len - chunk0, s_rem = s0.len - chunk0;
             while (rem > 0) {
-                uint64_t d_span = 0, s_span = 0;
-                uint8_t *dh = memop_translate_span(mmu, d_cur, APPINE_PROT_WRITE, &d_span);
-                uint8_t *sh = memop_translate_span(mmu, s_cur, APPINE_PROT_READ, &s_span);
-                if (UNLIKELY(!dh || !sh))
-                    return false;
-                uint64_t chunk = d_span < s_span ? d_span : s_span;
+                if (d_rem == 0) {
+                    struct memop_span ds;
+                    if (UNLIKELY(!memop_translate_span(mmu, d_cur, APPINE_PROT_WRITE, &ds)))
+                        return false;
+                    dh = ds.hp;
+                    d_rem = ds.len;
+                }
+                if (s_rem == 0) {
+                    struct memop_span ss;
+                    if (UNLIKELY(!memop_translate_span(mmu, s_cur, APPINE_PROT_READ, &ss)))
+                        return false;
+                    sh = ss.hp;
+                    s_rem = ss.len;
+                }
+                uint64_t chunk = d_rem < s_rem ? d_rem : s_rem;
                 if (chunk > rem)
                     chunk = rem;
                 memmove(dh, sh, chunk);
+                dh += chunk;
+                sh += chunk;
+                d_rem -= chunk;
+                s_rem -= chunk;
                 d_cur += chunk;
                 s_cur += chunk;
                 rem -= chunk;
             }
         }
-        memop_warm_tlb(c, raw_dst, APPINE_ACCESS_WRITE);
-        memop_warm_tlb(c, raw_src, APPINE_ACCESS_READ);
+        memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, d0.pte, d0.is_super);
+        memop_warm_tlb_pte(c, raw_src, APPINE_ACCESS_READ, s0.pte, s0.is_super);
         return true;
     }
     case APPINE_MEMOP_MEMCMP: {
@@ -1183,30 +1239,53 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
         uint64_t a_cur = untag(raw_a), b_cur = untag(raw_b), rem = c->x[2];
         if (rem > MEMOP_MAX_BYTES)
             return false;
+        uintptr_t a0_pte = 0, b0_pte = 0;
+        bool a0_super = false, b0_super = false;
+        uint8_t *ah = NULL, *bh = NULL;
+        uint64_t a_rem = 0, b_rem = 0;
         while (rem > 0) {
-            uint64_t a_span = 0, b_span = 0;
-            uint8_t *ah = memop_translate_span(mmu, a_cur, APPINE_PROT_READ, &a_span);
-            uint8_t *bh = memop_translate_span(mmu, b_cur, APPINE_PROT_READ, &b_span);
-            if (UNLIKELY(!ah || !bh))
-                return false;
-            uint64_t chunk = a_span < b_span ? a_span : b_span;
+            if (a_rem == 0) {
+                struct memop_span as;
+                if (UNLIKELY(!memop_translate_span(mmu, a_cur, APPINE_PROT_READ, &as)))
+                    return false;
+                if (!a0_pte) {
+                    a0_pte = as.pte;
+                    a0_super = as.is_super;
+                }
+                ah = as.hp;
+                a_rem = as.len;
+            }
+            if (b_rem == 0) {
+                struct memop_span bs;
+                if (UNLIKELY(!memop_translate_span(mmu, b_cur, APPINE_PROT_READ, &bs)))
+                    return false;
+                if (!b0_pte) {
+                    b0_pte = bs.pte;
+                    b0_super = bs.is_super;
+                }
+                bh = bs.hp;
+                b_rem = bs.len;
+            }
+            uint64_t chunk = a_rem < b_rem ? a_rem : b_rem;
             if (chunk > rem)
                 chunk = rem;
             int r = memcmp(ah, bh, chunk);
             if (r != 0) {
-                memop_warm_tlb(c, raw_a, APPINE_ACCESS_READ);
-                memop_warm_tlb(c, raw_b, APPINE_ACCESS_READ);
+                memop_warm_tlb_pte(c, raw_a, APPINE_ACCESS_READ, a0_pte, a0_super);
+                memop_warm_tlb_pte(c, raw_b, APPINE_ACCESS_READ, b0_pte, b0_super);
                 c->x[0] = (uint64_t)(int64_t)r;
                 return true;
             }
+            ah += chunk;
+            bh += chunk;
+            a_rem -= chunk;
+            b_rem -= chunk;
             a_cur += chunk;
             b_cur += chunk;
             rem -= chunk;
         }
-        if (c->x[2] > 0) {
-            memop_warm_tlb(c, raw_a, APPINE_ACCESS_READ);
-            memop_warm_tlb(c, raw_b, APPINE_ACCESS_READ);
-        }
+        memop_warm_tlb_pte(c, raw_a, APPINE_ACCESS_READ, a0_pte, a0_super);
+        memop_warm_tlb_pte(c, raw_b, APPINE_ACCESS_READ, b0_pte, b0_super);
         c->x[0] = 0;
         return true;
     }
@@ -1216,17 +1295,21 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
         /* Scan up to MEMOP_MAX_BYTES even when callers pass SIZE_MAX (e.g., musl strnlen); only
          * fall back to guest code if the budget is exhausted without finding a match. */
         uint64_t rem = total > MEMOP_MAX_BYTES ? MEMOP_MAX_BYTES : total;
+        uintptr_t pte0 = 0;
+        bool super0 = false;
         while (rem > 0) {
-            uint64_t chunk = 0;
-            uint8_t *hp = memop_translate_span(mmu, cur, APPINE_PROT_READ, &chunk);
-            if (UNLIKELY(!hp))
+            struct memop_span sp;
+            if (UNLIKELY(!memop_translate_span(mmu, cur, APPINE_PROT_READ, &sp)))
                 return false;
-            if (chunk > rem)
-                chunk = rem;
-            uint8_t *f = (uint8_t *)memchr(hp, ch, chunk);
+            if (!pte0) {
+                pte0 = sp.pte;
+                super0 = sp.is_super;
+            }
+            uint64_t chunk = sp.len < rem ? sp.len : rem;
+            uint8_t *f = (uint8_t *)memchr(sp.hp, ch, chunk);
             if (f) {
-                memop_warm_tlb(c, base, APPINE_ACCESS_READ);
-                c->x[0] = base + (cur - start) + (uint64_t)(f - hp);
+                memop_warm_tlb_pte(c, base, APPINE_ACCESS_READ, pte0, super0);
+                c->x[0] = base + (cur - start) + (uint64_t)(f - sp.hp);
                 return true;
             }
             cur += chunk;
@@ -1234,24 +1317,27 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
         }
         if (total > MEMOP_MAX_BYTES)
             return false;
-        if (total > 0)
-            memop_warm_tlb(c, base, APPINE_ACCESS_READ);
+        memop_warm_tlb_pte(c, base, APPINE_ACCESS_READ, pte0, super0);
         c->x[0] = 0;
         return true;
     }
     case APPINE_MEMOP_STRLEN: {
         uint64_t raw_s = c->x[0], start = untag(raw_s), cur = start, rem = MEMOP_MAX_BYTES;
+        uintptr_t pte0 = 0;
+        bool super0 = false;
         while (rem > 0) {
-            uint64_t chunk = 0;
-            uint8_t *hp = memop_translate_span(mmu, cur, APPINE_PROT_READ, &chunk);
-            if (UNLIKELY(!hp))
+            struct memop_span sp;
+            if (UNLIKELY(!memop_translate_span(mmu, cur, APPINE_PROT_READ, &sp)))
                 return false;
-            if (chunk > rem)
-                chunk = rem;
-            uint8_t *f = (uint8_t *)memchr(hp, 0, chunk);
+            if (!pte0) {
+                pte0 = sp.pte;
+                super0 = sp.is_super;
+            }
+            uint64_t chunk = sp.len < rem ? sp.len : rem;
+            uint8_t *f = (uint8_t *)memchr(sp.hp, 0, chunk);
             if (f) {
-                memop_warm_tlb(c, raw_s, APPINE_ACCESS_READ);
-                c->x[0] = (cur - start) + (uint64_t)(f - hp);
+                memop_warm_tlb_pte(c, raw_s, APPINE_ACCESS_READ, pte0, super0);
+                c->x[0] = (cur - start) + (uint64_t)(f - sp.hp);
                 return true;
             }
             cur += chunk;
@@ -1266,34 +1352,57 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
         uint64_t a_cur = untag(raw_a), b_cur = untag(raw_b);
         uint64_t total = bounded ? c->x[2] : MEMOP_MAX_BYTES;
         uint64_t rem = total > MEMOP_MAX_BYTES ? MEMOP_MAX_BYTES : total;
+        uintptr_t a0_pte = 0, b0_pte = 0;
+        bool a0_super = false, b0_super = false;
+        uint8_t *ah = NULL, *bh = NULL;
+        uint64_t a_rem = 0, b_rem = 0;
         while (rem > 0) {
-            uint64_t a_span = 0, b_span = 0;
-            uint8_t *ah = memop_translate_span(mmu, a_cur, APPINE_PROT_READ, &a_span);
-            uint8_t *bh = memop_translate_span(mmu, b_cur, APPINE_PROT_READ, &b_span);
-            if (UNLIKELY(!ah || !bh))
-                return false;
-            uint64_t chunk = a_span < b_span ? a_span : b_span;
+            if (a_rem == 0) {
+                struct memop_span as;
+                if (UNLIKELY(!memop_translate_span(mmu, a_cur, APPINE_PROT_READ, &as)))
+                    return false;
+                if (!a0_pte) {
+                    a0_pte = as.pte;
+                    a0_super = as.is_super;
+                }
+                ah = as.hp;
+                a_rem = as.len;
+            }
+            if (b_rem == 0) {
+                struct memop_span bs;
+                if (UNLIKELY(!memop_translate_span(mmu, b_cur, APPINE_PROT_READ, &bs)))
+                    return false;
+                if (!b0_pte) {
+                    b0_pte = bs.pte;
+                    b0_super = bs.is_super;
+                }
+                bh = bs.hp;
+                b_rem = bs.len;
+            }
+            uint64_t chunk = a_rem < b_rem ? a_rem : b_rem;
             if (chunk > rem)
                 chunk = rem;
             uint8_t *za = (uint8_t *)memchr(ah, 0, chunk);
             uint64_t span = za ? (uint64_t)(za - ah) + 1 : chunk;
             int r = memcmp(ah, bh, span);
             if (r != 0 || za) {
-                memop_warm_tlb(c, raw_a, APPINE_ACCESS_READ);
-                memop_warm_tlb(c, raw_b, APPINE_ACCESS_READ);
+                memop_warm_tlb_pte(c, raw_a, APPINE_ACCESS_READ, a0_pte, a0_super);
+                memop_warm_tlb_pte(c, raw_b, APPINE_ACCESS_READ, b0_pte, b0_super);
                 c->x[0] = r != 0 ? (uint64_t)(int64_t)r : 0;
                 return true;
             }
+            ah += chunk;
+            bh += chunk;
+            a_rem -= chunk;
+            b_rem -= chunk;
             a_cur += chunk;
             b_cur += chunk;
             rem -= chunk;
         }
         if (!bounded || total > MEMOP_MAX_BYTES)
             return false;
-        if (total > 0) {
-            memop_warm_tlb(c, raw_a, APPINE_ACCESS_READ);
-            memop_warm_tlb(c, raw_b, APPINE_ACCESS_READ);
-        }
+        memop_warm_tlb_pte(c, raw_a, APPINE_ACCESS_READ, a0_pte, a0_super);
+        memop_warm_tlb_pte(c, raw_b, APPINE_ACCESS_READ, b0_pte, b0_super);
         c->x[0] = 0;
         return true;
     }

@@ -31,7 +31,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -249,7 +249,13 @@ unsafe extern "C" {
     fn appine_vt_title(vt: *mut AppineVt, len: *mut usize) -> *const u8;
     fn appine_vt_message(vt: *mut AppineVt, text: *const u8, len: usize) -> bool;
     fn appine_vt_transcript(vt: *mut AppineVt, len: *mut usize) -> *const u8;
-    fn appine_vt_snapshot(vt: *mut AppineVt, out: *mut *mut u8, len: *mut usize) -> i32;
+    fn appine_vt_snapshot(
+        vt: *mut AppineVt,
+        out: *mut *mut u8,
+        len: *mut usize,
+        seq: *mut u64,
+    ) -> i32;
+    fn appine_vt_snapshot_committed(vt: *mut AppineVt, seq: u64);
     fn appine_vt_free_snapshot(data: *mut u8, len: usize);
     fn appine_vt_version(len: *mut usize) -> *const u8;
     fn appine_vt_compress_wanted(vt: *mut AppineVt) -> bool;
@@ -621,6 +627,10 @@ struct Tab {
     /// Output changed the terminal since the last frame. The pump tells the view only when it sets
     /// this, so a burst of output asks for one frame; `frame` clears it before capturing.
     dirty: AtomicBool,
+    /// Terminal or viewport state changed since the last frame capture, or a pending hold/search/
+    /// animation requires another capture. Checked lock-free by incremental `VtNative.frame` calls
+    /// so pure UI redraws (cursor blink, pixel scroll, preedit) avoid locking `render` and `term`.
+    frame_dirty: AtomicBool,
     /// Set by `frame` on the UI thread while waiting for `term`, so `vt-pump` and `vt-compress`
     /// yield instead of re-acquiring `term` ahead of the frame on an unfair mutex.
     frame_waiting: AtomicBool,
@@ -688,6 +698,11 @@ impl Tab {
         self.last_output_ms.store(monotonic_ms(), Ordering::Release);
     }
 
+    /// Marks that terminal or viewport state changed so the next incremental `frame` runs.
+    fn mark_frame_dirty(&self) {
+        self.frame_dirty.store(true, Ordering::Release);
+    }
+
     /// Whether console output arrived on this tab within the last `within_ms` milliseconds.
     fn recently_active(&self, within_ms: u64) -> bool {
         let last = self.last_output_ms.load(Ordering::Acquire);
@@ -727,6 +742,7 @@ impl Tab {
                     (off + PUMP_FEED_CHUNK).min(data.len())
                 };
                 let chunk_replies = term.feed(&data[off..end], background);
+                self.mark_frame_dirty();
                 if !chunk_replies.is_empty() {
                     if replies.is_empty() {
                         replies = chunk_replies;
@@ -910,6 +926,7 @@ fn register(machine: jlong, console: jint, raw: *mut AppineVt) -> Option<jlong> 
         term: Mutex::new(term),
         render: Mutex::new(Render(render_raw)),
         dirty: AtomicBool::new(false),
+        frame_dirty: AtomicBool::new(true),
         frame_waiting: AtomicBool::new(false),
         frame_gate: (Mutex::new(()), Condvar::new()),
         last_output_ms: AtomicU64::new(0),
@@ -933,7 +950,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_setCursor<'l>(
 ) {
     guarded!("VtNative.setCursor", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_set_cursor(tab.term().0, style, blink != 0) };
+            let term = tab.term();
+            unsafe { appine_vt_set_cursor(term.0, style, blink != 0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -956,6 +975,7 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_setTheme<'l>(
         let replies = {
             let mut term = tab.term();
             unsafe { appine_vt_set_theme(term.0, light != 0) };
+            tab.mark_frame_dirty();
             term.take_replies()
         };
         bytes_array(&mut env, &replies)
@@ -978,6 +998,7 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_print<'l>(
         };
         let mut term = tab.term();
         term.feed(&data, false);
+        tab.mark_frame_dirty();
         // The app's own text asks nothing of it
         term.take_effects();
     })
@@ -1393,6 +1414,10 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_frame<'l>(
         let Some(tab) = tab(handle) else {
             return std::ptr::null_mut();
         };
+        let was_dirty = tab.frame_dirty.swap(false, Ordering::AcqRel);
+        if full == 0 && !was_dirty {
+            return std::ptr::null_mut();
+        }
         tab.dirty.store(false, Ordering::Release);
         let render = tab.render.lock().unwrap_or_else(PoisonError::into_inner);
         let ok = {
@@ -1402,18 +1427,34 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_frame<'l>(
             unsafe { appine_vt_frame_begin(term.0, render.0, full != 0) }
         };
         if !ok {
+            tab.mark_frame_dirty();
             return std::ptr::null_mut();
         }
         let mut len = 0;
         let p = unsafe { appine_vt_frame_end(render.0, &mut len) };
+        if !p.is_null() && len >= 64 {
+            // SAFETY: vt.c writes a 64-byte frame header at `p` while `render` is held.
+            let hdr = unsafe { std::slice::from_raw_parts(p, 64) };
+            let flags = hdr[27];
+            let animation_ms = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
+            // Keep frame_dirty armed while search catch-up, resize settling, synchronized output
+            // hold, or Kitty animations require subsequent frame captures.
+            if (flags & 0xc0) != 0 || animation_ms > 0 {
+                tab.mark_frame_dirty();
+            }
+        }
         drop(render);
         if p.is_null() {
+            tab.mark_frame_dirty();
             return std::ptr::null_mut();
         }
         // SAFETY: vt.c keeps the frame until the next appine_vt_frame_end call (above)
         match unsafe { env.new_direct_byte_buffer(p as *mut u8, len) } {
             Ok(b) => b.into_raw(),
-            Err(_) => std::ptr::null_mut(),
+            Err(_) => {
+                tab.mark_frame_dirty();
+                std::ptr::null_mut()
+            }
         }
     })
 }
@@ -1489,7 +1530,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_passwordInput<'l>(
         let password = tab
             .machine()
             .is_some_and(|m| m.console_password_input(tab.console).unwrap_or(false));
-        unsafe { appine_vt_set_password_input(tab.term().0, password) };
+        let term = tab.term();
+        unsafe { appine_vt_set_password_input(term.0, password) };
+        tab.mark_frame_dirty();
         password as jboolean
     })
 }
@@ -1516,6 +1559,7 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_resize<'l>(
         let replies = {
             let mut term = tab.term();
             unsafe { appine_vt_resize(term.0, cols, rows, cw, ch) };
+            tab.mark_frame_dirty();
             term.take_replies()
         };
         if let Some(m) = tab.machine() {
@@ -1691,7 +1735,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_scroll<'l>(
 ) {
     guarded!("VtNative.scroll", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_scroll(tab.term().0, delta) };
+            let term = tab.term();
+            unsafe { appine_vt_scroll(term.0, delta) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -1707,7 +1753,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_jumpPrompt<'l>(
 ) {
     guarded!("VtNative.jumpPrompt", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_jump_prompt(tab.term().0, delta) };
+            let term = tab.term();
+            unsafe { appine_vt_jump_prompt(term.0, delta) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -1727,15 +1775,13 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_gesturePress<'l>(
     py: jfloat,
 ) -> jboolean {
     guarded!("VtNative.gesturePress", 0, {
-        tab(handle).is_some_and(|tab| unsafe {
-            appine_vt_gesture_press(
-                tab.term().0,
-                behavior,
-                cell(x),
-                cell(y),
-                px.into(),
-                py.into(),
-            )
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe {
+                appine_vt_gesture_press(term.0, behavior, cell(x), cell(y), px.into(), py.into())
+            };
+            tab.mark_frame_dirty();
+            ok
         }) as jboolean
     })
 }
@@ -1753,8 +1799,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_gestureDrag<'l>(
     py: jfloat,
 ) -> jboolean {
     guarded!("VtNative.gestureDrag", 0, {
-        tab(handle).is_some_and(|tab| unsafe {
-            appine_vt_gesture_drag(tab.term().0, cell(x), cell(y), px.into(), py.into())
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok =
+                unsafe { appine_vt_gesture_drag(term.0, cell(x), cell(y), px.into(), py.into()) };
+            tab.mark_frame_dirty();
+            ok
         }) as jboolean
     })
 }
@@ -1768,7 +1818,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_gestureEnd<'l>(
 ) {
     guarded!("VtNative.gestureEnd", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_gesture_end(tab.term().0) };
+            let term = tab.term();
+            unsafe { appine_vt_gesture_end(term.0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -1790,17 +1842,22 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_mousePress<'l>(
     output: jboolean,
 ) -> jint {
     guarded!("VtNative.mousePress", 0, {
-        tab(handle).map_or(0, |tab| unsafe {
-            appine_vt_mouse_press(
-                tab.term().0,
-                cell(x),
-                cell(y),
-                px.into(),
-                py.into(),
-                time_ns.max(0) as u64,
-                interval_ns.max(0) as u64,
-                output != 0,
-            )
+        tab(handle).map_or(0, |tab| {
+            let term = tab.term();
+            let n = unsafe {
+                appine_vt_mouse_press(
+                    term.0,
+                    cell(x),
+                    cell(y),
+                    px.into(),
+                    py.into(),
+                    time_ns.max(0) as u64,
+                    interval_ns.max(0) as u64,
+                    output != 0,
+                )
+            };
+            tab.mark_frame_dirty();
+            n
         })
     })
 }
@@ -1819,15 +1876,20 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_mouseDrag<'l>(
     rectangle: jboolean,
 ) -> jint {
     guarded!("VtNative.mouseDrag", -1, {
-        tab(handle).map_or(-1, |tab| unsafe {
-            appine_vt_mouse_drag(
-                tab.term().0,
-                cell(x),
-                cell(y),
-                px.into(),
-                py.into(),
-                rectangle != 0,
-            )
+        tab(handle).map_or(-1, |tab| {
+            let term = tab.term();
+            let n = unsafe {
+                appine_vt_mouse_drag(
+                    term.0,
+                    cell(x),
+                    cell(y),
+                    px.into(),
+                    py.into(),
+                    rectangle != 0,
+                )
+            };
+            tab.mark_frame_dirty();
+            n
         })
     })
 }
@@ -1843,8 +1905,11 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_mouseRelease<'l>(
     y: jint,
 ) -> jint {
     guarded!("VtNative.mouseRelease", 0, {
-        tab(handle).map_or(0, |tab| unsafe {
-            appine_vt_mouse_release(tab.term().0, x, y)
+        tab(handle).map_or(0, |tab| {
+            let term = tab.term();
+            let n = unsafe { appine_vt_mouse_release(term.0, x, y) };
+            tab.mark_frame_dirty();
+            n
         })
     })
 }
@@ -1860,9 +1925,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectContext<'l>(
     y: jint,
 ) -> jboolean {
     guarded!("VtNative.selectContext", 0, {
-        tab(handle)
-            .is_some_and(|tab| unsafe { appine_vt_select_context(tab.term().0, cell(x), cell(y)) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_context(term.0, cell(x), cell(y)) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1876,8 +1944,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectGrab<'l>(
     end: jboolean,
 ) -> jboolean {
     guarded!("VtNative.selectGrab", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_grab(tab.term().0, end != 0) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_grab(term.0, end != 0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1891,9 +1963,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectTo<'l>(
     y: jint,
 ) -> jboolean {
     guarded!("VtNative.selectTo", 0, {
-        tab(handle)
-            .is_some_and(|tab| unsafe { appine_vt_select_to(tab.term().0, cell(x), cell(y)) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_to(term.0, cell(x), cell(y)) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1907,8 +1982,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectAdjust<'l>(
     adjustment: jint,
 ) -> jboolean {
     guarded!("VtNative.selectAdjust", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_adjust(tab.term().0, adjustment) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_adjust(term.0, adjustment) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1927,8 +2006,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectRectangle<'l>(
     on: jboolean,
 ) -> jboolean {
     guarded!("VtNative.selectRectangle", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_rectangle(tab.term().0, on != 0) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_rectangle(term.0, on != 0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1940,7 +2023,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectAll<'l>(
     handle: jlong,
 ) -> jboolean {
     guarded!("VtNative.selectAll", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_all(tab.term().0) }) as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_all(term.0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1974,7 +2062,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectOutput<'l>(
     handle: jlong,
 ) -> jboolean {
     guarded!("VtNative.selectOutput", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_select_output(tab.term().0) }) as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_select_output(term.0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -1987,7 +2080,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_selectClear<'l>(
 ) {
     guarded!("VtNative.selectClear", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_select_clear(tab.term().0) };
+            let term = tab.term();
+            unsafe { appine_vt_select_clear(term.0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -2073,7 +2168,10 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_search<'l>(
         let (Some(tab), Some(needle)) = (tab(handle), string(&mut env, &needle)) else {
             return 0;
         };
-        (unsafe { appine_vt_search(tab.term().0, needle.as_ptr(), needle.len()) }) as jboolean
+        let term = tab.term();
+        let ok = unsafe { appine_vt_search(term.0, needle.as_ptr(), needle.len()) };
+        tab.mark_frame_dirty();
+        ok as jboolean
     })
 }
 
@@ -2087,8 +2185,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_searchSelect<'l>(
     older: jboolean,
 ) -> jboolean {
     guarded!("VtNative.searchSelect", 0, {
-        tab(handle).is_some_and(|tab| unsafe { appine_vt_search_select(tab.term().0, older != 0) })
-            as jboolean
+        tab(handle).is_some_and(|tab| {
+            let term = tab.term();
+            let ok = unsafe { appine_vt_search_select(term.0, older != 0) };
+            tab.mark_frame_dirty();
+            ok
+        }) as jboolean
     })
 }
 
@@ -2139,7 +2241,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_searchEnd<'l>(
 ) {
     guarded!("VtNative.searchEnd", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_search_end(tab.term().0) };
+            let term = tab.term();
+            unsafe { appine_vt_search_end(term.0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -2154,7 +2258,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_clear<'l>(
     handle: jlong,
 ) -> jint {
     guarded!("VtNative.clear", -1, {
-        tab(handle).map_or(-1, |tab| unsafe { appine_vt_clear(tab.term().0) })
+        tab(handle).map_or(-1, |tab| {
+            let term = tab.term();
+            let r = unsafe { appine_vt_clear(term.0) };
+            tab.mark_frame_dirty();
+            r
+        })
     })
 }
 
@@ -2173,6 +2282,7 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_reset<'l>(
         tab.title_reset_epoch.fetch_add(1, Ordering::Release);
         let mut generation = 0;
         let prompt = unsafe { appine_vt_reset(term.0, &mut generation) };
+        tab.mark_frame_dirty();
         let generation = clipboard_generation(generation).max(1);
         if prompt { generation } else { -generation }
     })
@@ -2190,7 +2300,12 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_message<'l>(
         let (Some(tab), Some(text)) = (tab(handle), string(&mut env, &text)) else {
             return 0;
         };
-        (unsafe { appine_vt_message(tab.term().0, text.as_ptr(), text.len()) }) as jboolean
+        let term = tab.term();
+        let ok = unsafe { appine_vt_message(term.0, text.as_ptr(), text.len()) };
+        if ok {
+            tab.mark_frame_dirty();
+        }
+        ok as jboolean
     })
 }
 
@@ -2231,13 +2346,17 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_snapshot<'l>(
         };
         let mut data = std::ptr::null_mut();
         let mut len = 0;
-        let taken = unsafe { appine_vt_snapshot(tab.term().0, &mut data, &mut len) };
+        let mut seq = 0;
+        let taken = unsafe { appine_vt_snapshot(tab.term().0, &mut data, &mut len, &mut seq) };
         match taken {
             0 => std::ptr::null_mut(),
             1 => {
                 // SAFETY: vt.c returned len bytes at data, ours until freed below
                 let array = bytes_array(&mut env, unsafe { std::slice::from_raw_parts(data, len) });
                 unsafe { appine_vt_free_snapshot(data, len) };
+                if !array.is_null() {
+                    unsafe { appine_vt_snapshot_committed(tab.term().0, seq) };
+                }
                 array
             }
             _ => bytes_array(&mut env, &[]),
@@ -2317,7 +2436,9 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_dropImages<'l>(
 ) {
     guarded!("VtNative.dropImages", (), {
         if let Some(tab) = tab(handle) {
-            unsafe { appine_vt_drop_images(tab.term().0) };
+            let term = tab.term();
+            unsafe { appine_vt_drop_images(term.0) };
+            tab.mark_frame_dirty();
         }
     })
 }
@@ -2348,7 +2469,7 @@ fn tab(handle: jlong) -> Option<Arc<Tab>> {
 /// Tabs with a compression pass scheduled, by handle.
 static COMPRESS: Mutex<BTreeMap<jlong, Due>> = Mutex::new(BTreeMap::new());
 static COMPRESS_WAKE: Condvar = Condvar::new();
-static COMPRESSOR: Once = Once::new();
+static COMPRESSOR: Mutex<bool> = Mutex::new(false);
 
 /// A scheduled compression pass: when [`compressor`] looks at it next, and when it was scheduled.
 #[derive(Clone, Copy)]
@@ -2357,17 +2478,22 @@ struct Due {
     since: Instant,
 }
 
-/// Schedules tab `id`'s compression pass an idle interval from now; the first call starts the
-/// `vt-compress` thread. vt.c has marked the pass scheduled, so this comes once per pass.
+/// Schedules tab `id`'s compression pass an idle interval from now; starts the `vt-compress`
+/// thread on demand and retries if a previous spawn failed. vt.c has marked the pass scheduled, so
+/// this comes once per pass.
 fn compress_later(id: jlong) {
-    COMPRESSOR.call_once(|| {
-        if let Err(e) = thread::Builder::new()
-            .name("vt-compress".into())
-            .spawn(compressor)
-        {
-            eprintln!("appine: cannot start the scrollback compressor: {e}");
+    {
+        let mut started = COMPRESSOR.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*started {
+            match thread::Builder::new()
+                .name("vt-compress".into())
+                .spawn(compressor)
+            {
+                Ok(_) => *started = true,
+                Err(e) => eprintln!("appine: cannot start the scrollback compressor: {e}"),
+            }
         }
-    });
+    }
     let now = Instant::now();
     let due = Due {
         at: now + COMPRESS_IDLE,

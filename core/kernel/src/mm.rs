@@ -2030,18 +2030,9 @@ impl Mm {
     ) {
         if let Some(cache) = &self.disk_cache
             && cache.enqueue_persist(space, self.dbt_regs, final_sources)
+            && !with_deferred(|u| u.disk_cache = Some(cache.clone()))
         {
-            let deferred = UNMAPPED.with_borrow_mut(|u| {
-                if let Some(u) = u {
-                    u.disk_cache = Some(cache.clone());
-                    true
-                } else {
-                    false
-                }
-            });
-            if !deferred {
-                cache.flush_pending();
-            }
+            cache.flush_pending();
         }
     }
 
@@ -8370,15 +8361,9 @@ impl Drop for Mm {
         // SAFETY: self.mmu is not used afterwards
         let mmu = unsafe { ManuallyDrop::take(&mut self.mmu) };
         // While holding the BKL, release it after the BKL is released (release_unmapped)
-        if let Some(mmu) = UNMAPPED.with_borrow_mut(|u| match u {
-            Some(u) => {
-                u.mmus.push(mmu);
-                None
-            }
-            None => Some(mmu),
-        }) {
-            drop(mmu);
-        }
+        let mut mmu = Some(mmu);
+        with_deferred(|u| u.mmus.push(mmu.take().unwrap()));
+        drop(mmu);
     }
 }
 
@@ -10111,11 +10096,7 @@ impl Drop for HostRegion {
         let (base, len, anonymous) = (self.base, self.len, self.anonymous);
         if let Some(reserve) = anonymous {
             let (used_start, used_end) = self.used_range();
-            let deferred = UNMAPPED.with_borrow_mut(|u| {
-                u.as_mut()
-                    .map(|u| u.anonymous.push((base, len, reserve, used_start, used_end)))
-            });
-            if deferred.is_some() {
+            if with_deferred(|u| u.anonymous.push((base, len, reserve, used_start, used_end))) {
                 UNMAPPING.fetch_add(len, Ordering::Relaxed);
             } else {
                 // SAFETY: this private anonymous host memory belongs to this HostRegion and is no
@@ -10125,11 +10106,7 @@ impl Drop for HostRegion {
             return;
         }
         if let Some(slot) = self.return_to.take().and_then(|s| s.upgrade()) {
-            let deferred = UNMAPPED.with_borrow_mut(|u| {
-                u.as_mut()
-                    .map(|u| u.file_views.push((base, len, slot.clone())))
-            });
-            if deferred.is_some() {
+            if with_deferred(|u| u.file_views.push((base, len, slot.clone()))) {
                 UNMAPPING.fetch_add(len, Ordering::Relaxed);
                 return;
             }
@@ -10137,9 +10114,7 @@ impl Drop for HostRegion {
                 return;
             }
         }
-        let deferred =
-            UNMAPPED.with_borrow_mut(|u| u.as_mut().map(|u| u.regions.push((base, len))));
-        if deferred.is_some() {
+        if with_deferred(|u| u.regions.push((base, len))) {
             UNMAPPING.fetch_add(len, Ordering::Relaxed);
         } else {
             // SAFETY: this host memory belongs to this HostRegion and is no longer used by anyone
@@ -10400,6 +10375,7 @@ type Carved = BTreeMap<u64, (Arc<HostRegion>, NonNull<u8>)>;
 /// total throughput than one.
 pub(crate) mod spare {
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
     use super::HostRegion;
@@ -10422,6 +10398,11 @@ pub(crate) mod spare {
         wanted: Vec::new(),
     });
 
+    /// Set under `SPARES` whenever `anonymous_with` consumes a piece or adds a wanted length, and
+    /// cleared under `SPARES` once `refill` sees every wanted length filled. Lets `Bkl::drop`
+    /// skip taking `SPARES` on the common path.
+    static NEED_REFILL: AtomicBool = AtomicBool::new(false);
+
     /// `len` bytes of zeroed anonymous host memory, not commit-accounted (`MAP_NORESERVE`): a piece
     /// mapped in advance if there is one, otherwise mapped on the spot.
     pub(super) fn anonymous(len: u64) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
@@ -10435,26 +10416,37 @@ pub(crate) mod spare {
 
     fn anonymous_with(len: u64, full: bool) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
         let host_len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
+        let mut evicted = Vec::new();
         let found = {
             let mut s = SPARES.lock().unwrap_or_else(PoisonError::into_inner);
             s.wanted.retain(|&l| l != host_len);
             s.wanted.push(host_len);
             if s.wanted.len() > LENS {
                 let old = s.wanted.remove(0);
-                // Also return the pieces kept for a length no longer wanted
+                // Collect pieces for the evicted length so unmapping happens outside SPARES/BKL.
                 s.maps.retain(|&(l, base)| {
                     if l == old {
-                        // SAFETY: host memory mapped in advance and never used
-                        unsafe { appine_hal::unmap(NonNull::new(base as *mut u8).unwrap(), l) };
+                        evicted.push((NonNull::new(base as *mut u8).unwrap(), l));
                     }
                     l != old
                 });
             }
-            s.maps
+            let found = s
+                .maps
                 .iter()
                 .position(|&(l, _)| l == host_len)
-                .map(|i| s.maps.swap_remove(i).1)
+                .map(|i| s.maps.swap_remove(i).1);
+            NEED_REFILL.store(true, Ordering::Release);
+            found
         };
+        for (base, l) in evicted {
+            if super::with_deferred(|u| u.regions.push((base, l))) {
+                super::UNMAPPING.fetch_add(l, Ordering::Relaxed);
+            } else {
+                // SAFETY: host memory mapped in advance and never used
+                unsafe { appine_hal::unmap(base, l) };
+            }
+        }
         let base = match found
             .and_then(|b| NonNull::new(b as *mut u8))
             .or_else(|| super::recycled::take(host_len, false))
@@ -10467,13 +10459,21 @@ pub(crate) mod spare {
 
     /// Replaces the pieces used. Called after the BKL is released.
     pub(crate) fn refill() {
+        if !NEED_REFILL.load(Ordering::Acquire) {
+            return;
+        }
         loop {
             let need = {
                 let s = SPARES.lock().unwrap_or_else(PoisonError::into_inner);
-                s.wanted
+                let need = s
+                    .wanted
                     .iter()
                     .copied()
-                    .find(|&l| s.maps.iter().filter(|m| m.0 == l).count() < PER_LEN)
+                    .find(|&l| s.maps.iter().filter(|m| m.0 == l).count() < PER_LEN);
+                if need.is_none() {
+                    NEED_REFILL.store(false, Ordering::Release);
+                }
+                need
             };
             let Some(len) = need else {
                 return;
@@ -10523,11 +10523,37 @@ struct Unmapped {
     mmus: Vec<Mmu>,
 }
 
+/// Whether the current thread is deferring host memory releases until [`release_unmapped`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferState {
+    /// Outside the BKL: releases run immediately.
+    Off,
+    /// Inside the BKL with nothing deferred yet (`UNMAPPED` untouched).
+    Empty,
+    /// Inside the BKL with at least one deferred item in `UNMAPPED`.
+    Pending,
+}
+
 thread_local! {
-    /// Host memory freed while holding the BKL, returned to the host only after the BKL is released
-    /// ([`release_unmapped`]); None when the BKL is not held, which returns it on the spot.
+    /// Cheap thread-local gate so BKL holds that free no host memory skip touching [`UNMAPPED`].
+    #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
+    static DEFERRING: std::cell::Cell<DeferState> = const { std::cell::Cell::new(DeferState::Off) };
+    /// Host memory freed while holding the BKL, lazily created on the first deferred item and
+    /// returned to the host only after the BKL is released ([`release_unmapped`]).
     #[allow(clippy::missing_const_for_thread_local)] // already const; Android clippy misfires
     static UNMAPPED: std::cell::RefCell<Option<Unmapped>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the thread-local [`Unmapped`] batch if BKL deferral is active, lazily initializing
+/// the batch on the first deferred item. Returns `false` when outside the BKL.
+fn with_deferred(f: impl FnOnce(&mut Unmapped)) -> bool {
+    match DEFERRING.get() {
+        DeferState::Off => return false,
+        DeferState::Empty => DEFERRING.set(DeferState::Pending),
+        DeferState::Pending => {}
+    }
+    UNMAPPED.with_borrow_mut(|u| f(u.get_or_insert_with(Unmapped::default)));
+    true
 }
 
 /// Bytes freed but not yet returned to the host: the OOM killer waits for them to be returned
@@ -10537,9 +10563,9 @@ pub(crate) static UNMAPPING: AtomicUsize = AtomicUsize::new(0);
 /// Starts holding the BKL: host memory freed from now on is returned after the BKL is released
 /// ([`release_unmapped`]).
 pub(crate) fn defer_unmaps() {
-    UNMAPPED.with_borrow_mut(|u| {
-        u.get_or_insert_with(Unmapped::default);
-    });
+    if DEFERRING.get() == DeferState::Off {
+        DEFERRING.set(DeferState::Empty);
+    }
 }
 
 /// The BKL was released: return the host memory freed while it was held. Process exit and execve
@@ -10548,6 +10574,9 @@ pub(crate) fn defer_unmaps() {
 /// at the other end of a pipe) need not wait for that too. Contiguous pieces are returned
 /// together, saving TLB flushes.
 pub(crate) fn release_unmapped() {
+    if DEFERRING.replace(DeferState::Off) != DeferState::Pending {
+        return;
+    }
     let Some(Unmapped {
         disk_cache,
         regions: mut list,
@@ -10560,13 +10589,17 @@ pub(crate) fn release_unmapped() {
     };
     // Free the page tables first, then return the host memory they point at
     drop(mmus);
-    let reused: usize = anonymous.iter().map(|&(_, len, _, _, _)| len).sum();
-    for (base, len, reserve, used_start, used_end) in anonymous {
-        // SAFETY: private anonymous host memory recorded when its HostRegion was dropped, and no
-        // longer used by anyone
-        unsafe { recycled::put(base, len, reserve, used_start, used_end) };
+    if !anonymous.is_empty() {
+        let reused: usize = anonymous.iter().map(|&(_, len, _, _, _)| len).sum();
+        for (base, len, reserve, used_start, used_end) in anonymous {
+            // SAFETY: private anonymous host memory recorded when its HostRegion was dropped, and
+            // no longer used by anyone
+            unsafe { recycled::put(base, len, reserve, used_start, used_end) };
+        }
+        if reused != 0 {
+            UNMAPPING.fetch_sub(reused, Ordering::Release);
+        }
     }
-    UNMAPPING.fetch_sub(reused, Ordering::Release);
     let mut returned_views = 0usize;
     for (base, len, slot) in file_views {
         if return_fork_file_view(base, len, &slot) {
@@ -12234,9 +12267,19 @@ mod tests {
         // Deferred teardown (BKL path) returns the child's view only on release_unmapped.
         let before = UNMAPPING.load(Ordering::Relaxed);
         defer_unmaps();
+        // Lazy UNMAPPED stays None until something is actually deferred.
+        assert!(UNMAPPED.with_borrow(Option::is_none));
         drop(next);
+        assert!(UNMAPPED.with_borrow(Option::is_some));
         assert!(UNMAPPING.load(Ordering::Relaxed) >= before + (2 * page) as usize);
         release_unmapped();
+        assert_eq!(UNMAPPING.load(Ordering::Relaxed), before);
+        assert!(UNMAPPED.with_borrow(Option::is_none));
+        // An empty BKL hold never initializes UNMAPPED or mutates UNMAPPING.
+        defer_unmaps();
+        assert!(UNMAPPED.with_borrow(Option::is_none));
+        release_unmapped();
+        assert!(UNMAPPED.with_borrow(Option::is_none));
         assert_eq!(UNMAPPING.load(Ordering::Relaxed), before);
         let reused = mm.fork().unwrap();
         assert_eq!(reused.borrow().vmas[&addr].host, host);

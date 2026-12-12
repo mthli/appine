@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (19 adversarial claims across schema/lock layout, ephemeral tmpfs, transactions/durability, boot cleanup, metadata cache, sharing/pinning, import, and host browse/wrappers: 16 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable; 1 confirmed bug)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: split rootfs import, backup export/validation, host browse, and lib.rs host wrappers into kernel/store-host)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Arc DirListing readdir, persisted obj_stat in stat_open/inode_times, dir parent prefill, with_stat, xattr_inos, and set_track_changed_dirs)
 
 ## Responsibilities
 
@@ -52,17 +52,18 @@ syscalls (`kernel/process`), host mapping tracking (`kernel/hostmem`), panic con
 - `Op` / `Fill` — savepoint RAII rollback guard and post-success cache fill queue (max 64).
 - `Reaper` / `Reaping` — background object-reap and WAL-checkpoint coordinator.
 - `MappingObject` (`file`, `reconcile`); `Unshare` (`ino`, `from`, `to`, `len`, object pair);
-  `Stat` (optional `btime_ns`, `blocks`, decoded ACLs); `DirEntry`; `FileTime` (`Now` | `At(i64)`);
+  `Stat` (optional `btime_ns`, `blocks`, decoded ACLs); `DirEntry` / `DirListing` (`Arc<[DirEntry]>`
+  wrapper dereferencing to `[DirEntry]` with lazy `DirListingIter`); `FileTime` (`Now` | `At(i64)`);
   `mode`; `inode_flags`; `Ino = u64`, `ROOT = 1`.
 
 ## Public entry points
 
 - **Lifecycle**: `Store::create`, `Store::open(dir, volatile)`, `Store::open_short`, `Drop`,
   `guard_with_bkl`, `dbt_cache_dir`.
-- **Reads**: `snapshot`, `lookup`, `name_of`, `stat`, `stat_open`, `attrs`, `kind`, `flags`,
-  `readlink`, `parent`, `tree_root`, `linked_dir`, `linked_name`, `readdir`, `dentry_count`,
-  `has_file_caps`, `fs_stats`, `is_ephemeral`, `ephemeral_id`, `Meta::reader` (`Reader::{lookup,
-  kind, attrs, readlink, parent, stat}`).
+- **Reads**: `snapshot`, `lookup`, `name_of`, `stat`, `stat_open`, `with_stat` (crate-internal),
+  `attrs`, `kind`, `flags`, `readlink`, `parent`, `tree_root`, `linked_dir`, `linked_name`,
+  `readdir`, `dentry_count`, `xattr_inos`, `has_file_caps`, `fs_stats`, `is_ephemeral`,
+  `ephemeral_id`, `Meta::reader` (`Reader::{lookup, kind, attrs, readlink, parent, stat}`).
 - **Objects & sharing**: `open_object`, `open_object_readonly`, `open_object_append`, `open_provider_object`,
   `mapping_object`, `truncate`, `truncate_host_object`, `copy_object`, `share`, `try_share`,
   `held`, `unshare`, `open_unshare`, `finish_unshare`, `abandon_unshare`, `make_private`,
@@ -76,8 +77,8 @@ syscalls (`kernel/process`), host mapping tracking (`kernel/hostmem`), panic con
   `list_xattr`, `remove_xattr`, `touch_ctime`, `set_mtime`, `set_times`, `set_times_open`,
   `accessed`, `object_modified`.
 - **Durability & sharing hooks**: `commit`, `commit_due`, `set_waker`, `is_metadata_durable`,
-  `Meta::sync_metadata`, `Meta::sync_all`, `take_changed_dirs`, `cache_object_stat`,
-  `retire_document`, `has_retired_documents`, `document_generation`.
+  `Meta::sync_metadata`, `Meta::sync_all`, `set_track_changed_dirs`, `take_changed_dirs`,
+  `cache_object_stat`, `retire_document`, `has_retired_documents`, `document_generation`.
 
 ## Data flow / lifecycle
 
@@ -114,7 +115,9 @@ A store directory holds `meta.db` (SQLite WAL), `objects/`, `lock`, and lazily c
   authoritative on the host object, and for clean unshared files may also be cached in SQLite
   `inodes.{obj_size, obj_blocks, mtime_ns, ctime_ns}` (trusted only when `sole_users_state()`
   holds and `atime_ns IS NOT NULL`, with negative SQLite values safely falling back to host
-  `stat_at`). Any writable open (`open_object(_, true)`, `open_object_append`, `mapping_object(_,
+  `stat_at`; `Store::stat_open` also serves `persisted_object_stat` for clean sole-user live
+  `nlink > 0`, unheld, private `data.object == ino`, non-ephemeral files before falling back to
+  `appine_hal::fstat`). Any writable open (`open_object(_, true)`, `open_object_append`, `mapping_object(_,
   true)`, `open_provider_object`, `host_opened`, `set_object_times`) marks the inode in
   `dirty_objects` and clears `obj_size`/`obj_blocks` to `NULL` (committing immediately outside an
   enclosing tx/snapshot when a cached value was cleared); SQLite metadata mutations (`set_mode`,
@@ -135,8 +138,9 @@ A store directory holds `meta.db` (SQLite WAL), `objects/`, `lock`, and lazily c
 - **Guest `atime` & `relatime`**: stored in `inodes.atime_ns` (legacy unshared regular files
   backfill from host `atime` on first `object()` open). `accessed()` skips `NOATIME` inodes. Under
   `relatime`, persistent reads check `relatime_is_fresh` (sole user, matching `generation` and
-  `users_state`, no host writers, `< 24 h`); on miss, `inode_times` avoids host `fstat` for dirs
-  and held files, rechecks in a write `statement` when due (`filesystem_now()` if an open `File` is
+  `users_state`, no host writers, `< 24 h`); on miss, `inode_times` avoids host `fstat` for dirs,
+  held files, and clean sole-user live unheld private persistent files (even when an open `&File`
+  is passed), rechecks in a write `statement` when due (`filesystem_now()` if an open `File` is
   passed, else `now_ns()`), and writes `store_atime(..., structural: false)`. When `creating` is
   false and no `Fill::Row` is pending for `ino`, `store_atime` records `Fill::Atime(ino, time)` so
   `Op::drop` updates `atime_ns`/`data.atime` in place in `Cache`, clears `relatime_fresh` for `ino`,
@@ -339,10 +343,13 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
   `neg_cold`, then binary-searches cached sorted `listings` (`ORDER BY d.name` on `BLOB`, asserted
   sorted in `insert_listing`) for both positive and negative hits.
 - Outside write transactions, `with_row` uses `acl_inos`/`shared_inos` to run a single-table
-  `query_plain_row` on `inodes` for non-ACL, non-shared inodes and caches symlink `target`
-  alongside `(Stat, Data)` in one cache update (`insert_row_with_target`) so subsequent `readlink`
-  hits memory. `Store::readdir` similarly pre-populates up to `READDIR_PREFILL_MAX` (8,192) plain
-  child rows, symlink targets, and `S_IFDIR` child `parents`/`names` entries in one batch
+  `query_plain_row` on `inodes` for non-ACL, non-shared inodes; both `query_plain_row` and
+  `query_row_with_target` select `inodes.parent` and populate `Cache::parents` for directories
+  alongside `(Stat, Data)` and symlink `target` in one cache update (`insert_row_with_target`) so
+  subsequent `readlink` and `parent` lookups hit memory. `Store::readdir` returns `DirListing`
+  backed by `Arc<[DirEntry]>` (stored in `CacheGen::listings`, sharing cached listings without
+  cloning) and similarly pre-populates up to `READDIR_PREFILL_MAX` (8,192) plain child rows,
+  symlink targets, and `S_IFDIR` child `parents`/`names` entries in one batch
   (`insert_listing_with_rows`) so follow-up cold `lstat`/`readlinkat`/`getdents64`/`getcwd` calls
   stay on memory hits without re-querying SQLite.
 - `ObjectStat` and `relatime_fresh` require `active_users <= 1`, matching `users_state`, no
@@ -367,7 +374,9 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
 - `document_generations` hooks (`retire_document`, `has_retired_documents`, `document_generation`)
   and provider object hooks (`open_provider_object`, `truncate_host_object`, `host_opened`,
   `host_closed`) serve `kernel/store-host`, which drives `browse_changing` change replay.
-- `take_changed_dirs()` enables tracking on first call and drains up to 256 persistent modified dir
+- `set_track_changed_dirs(track)` enables or disables changed-directory tracking (disabling clears
+  buffered entries so VFS mutations avoid recording while host file access is off).
+  `take_changed_dirs()` enables tracking on first call and drains up to 256 persistent modified dir
   inodes (including rolled-back ops) for `kernel/store-host`'s `browse::dir_path` (dropping
   deleted/tmpfs dirs).
 
@@ -376,12 +385,12 @@ Commits write WAL frames without syncing (`synchronous = NORMAL`). Ordering mimi
 ### Inbound
 
 - `kernel/store-host` (`Store::create`, `open_short`, `transaction`/`snapshot`, `dentry_count`,
-  `open_object_readonly`, provider/detached/generation hooks, `cache_object_stat`, namespace/xattr
-  ops).
+  `xattr_inos`, `open_object_readonly`, provider/detached/generation hooks, `cache_object_stat`,
+  namespace/xattr ops).
 - `kernel/vfs`, `kernel/files`, `kernel/fileio`, `kernel/mount` (`volatile` boot list),
   `kernel/overlay` (`ephemeral_id`, copy-up sharing), `kernel/process` (`syscall::fast`, BKL),
   `kernel/boot` & `machine` (waker, `commit_due`, `sync`, `trim_memory`, teardown, `RUNNING`,
-  `take_changed_dirs`, `dbt_cache_dir` for `kernel/dbt-cache`), `kernel/inotify` (`Ino`),
+  `set_track_changed_dirs`, `take_changed_dirs`, `dbt_cache_dir` for `kernel/dbt-cache`), `kernel/inotify` (`Ino`),
   `kernel/xattr` (`touch_ctime`, xattrs), and `hosts/android` (`Store`/`Stat` types).
 
 ### Outbound

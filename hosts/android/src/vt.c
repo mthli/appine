@@ -30,10 +30,11 @@
 //     u16 row_count        number of rows that follow
 //     u8  viewport_bottom  1 when the viewport shows the active area (not scrolled back)
 //     u8  flags            bit 0 mouse tracking on, 1 alternate screen, 2 alternate scroll
-//                          (mode 1007), 3 focus events (mode 1004), 4 a selection exists,
-//                          5 it is rectangular, 6 the search has not caught up with the
-//                          terminal yet (draw again to go on), 7 output after resize has not
-//                          settled at parser ground or synchronized output is still held
+//                          (mode 1007), 3 rows skipped (synchronized output hold with mismatched
+//                          render state dimensions: preserve prior cursor, images and hasFrame),
+//                          4 a selection exists, 5 it is rectangular, 6 the search has not caught
+//                          up with the terminal yet (draw again to go on), 7 output after resize
+//                          has not settled at parser ground or synchronized output is still held
 //     u16 selection_start_x, u16 selection_start_y
 //                          the selection's first cell (in terminal order; a rectangle's top
 //                          left corner) in the viewport, 0xffff for both when there is none or
@@ -126,7 +127,7 @@
 #define FLAG_MOUSE 0x01
 #define FLAG_ALT_SCREEN 0x02
 #define FLAG_ALT_SCROLL 0x04
-#define FLAG_FOCUS_EVENTS 0x08
+#define FLAG_SKIP_ROWS 0x08
 #define FLAG_SELECTION 0x10
 #define FLAG_RECTANGLE 0x20
 #define FLAG_SEARCH_PENDING 0x40
@@ -609,9 +610,12 @@ typedef struct AppineVt {
   uint64_t compress_seen;
   bool compress_touched;
   // The last transcript is still the screen's text, and the state of the last snapshot
-  // (SNAPSHOT_*): both go stale with output, a message, a resize, clearing or a reset (changed)
+  // (SNAPSHOT_*): both go stale with output, a message, a resize, clearing or a reset (changed).
+  // snapshot_seq increments on every change so vt.rs commits SNAPSHOT_TAKEN only after the JNI
+  // byte[] copy succeeds and only if the terminal did not mutate meanwhile.
   bool transcribed;
   int snapshot;
+  uint64_t snapshot_seq;
 } AppineVt;
 
 // ---- Effects (called inside ghostty_terminal_vt_write, under vt.rs's lock) ----
@@ -850,6 +854,8 @@ static void reset_prompt_state(AppineVt *vt) {
   vt->prompt_mode = APPINE_PROMPT_NONE;
   vt->lf_output = false;
   vt->lf_armed = false;
+  vt->command_start = 0;
+  vt->was_at_prompt = false;
   drop_resumed(vt);
 }
 
@@ -1310,6 +1316,7 @@ void appine_vt_free(AppineVt *vt) {
 static void changed(AppineVt *vt) {
   vt->transcribed = false;
   vt->snapshot = SNAPSHOT_STALE;
+  vt->snapshot_seq++;
 }
 
 static void osc_ended(AppineVt *vt);
@@ -1502,8 +1509,8 @@ void appine_vt_feed(AppineVt *vt, const uint8_t *data, size_t len, bool backgrou
 // tab), and the string's end tells the app to say so (tmux_detached). The line goes out with the
 // replies the pump writes before reading again
 static void tmux_started(AppineVt *vt) {
-  vt->tmux_control = true;
   if (!buf_reserve(&vt->replies, 1)) return;
+  vt->tmux_control = true;
   vt->replies.ptr[vt->replies.len++] = '\r';
 }
 
@@ -1917,11 +1924,12 @@ bool appine_vt_frame_begin(AppineVt *vt, AppineVtRender *render, bool full) {
       return false;
     }
   }
-  // The view paints images into its rows, so every row is repainted when they change
-  if (!skip_rows && images_changed(vt, render)) full = true;
-  bool search_pending = vt->search != NULL && !search_catch_up(vt);
+  // While synchronized output is held, render->state stays frozen at pre-hold content, so skip
+  // image placement updates and live search catch-up/marking until the hold ends.
+  if (!vt->held && !skip_rows && images_changed(vt, render)) full = true;
+  bool search_pending = !vt->held && vt->search != NULL && !search_catch_up(vt);
   // Without memory for the marks, rows go without them
-  bool marked = !skip_rows && mark_matches(vt, render);
+  bool marked = !vt->held && !skip_rows && mark_matches(vt, render);
   uint32_t search_total = 0;
   uint32_t search_selected = 0;
   if (vt->search != NULL) {
@@ -1948,7 +1956,7 @@ bool appine_vt_frame_begin(AppineVt *vt, AppineVtRender *render, bool full) {
   ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
   if (screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE) flags |= FLAG_ALT_SCREEN;
   if (mode_on(vt, GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL)) flags |= FLAG_ALT_SCROLL;
-  if (mode_on(vt, GHOSTTY_MODE_FOCUS_EVENT)) flags |= FLAG_FOCUS_EVENTS;
+  if (skip_rows) flags |= FLAG_SKIP_ROWS;
   uint16_t sel_sx = NONE16, sel_sy = NONE16, sel_ex = NONE16, sel_ey = NONE16;
   GhosttySelection sel = {0};
   GhosttySelection ordered = {0};
@@ -2294,6 +2302,13 @@ static bool images_changed(AppineVt *vt, AppineVtRender *render) {
   return had || render->placed_len > 0;
 }
 
+// Exact rounded premultiplication by alpha in [0, 255]: matches (v * a + 127) / 255 for all
+// byte pairs while allowing branchless SIMD vectorization.
+static inline uint8_t premul8(uint8_t v, uint8_t a) {
+  uint32_t t = (uint32_t)v * a + 128u;
+  return (uint8_t)((t + (t >> 8)) >> 8);
+}
+
 // Writes the pixels of Kitty image id into out (width × height RGBA with premultiplied alpha, rows
 // stride bytes apart, as an Android bitmap holds them). False when the image is gone, its pixels
 // have not all arrived, or it is not of this generation and size any more: the frame that named
@@ -2331,55 +2346,80 @@ bool appine_vt_image(AppineVt *vt, uint32_t id, uint64_t generation, uint8_t *ou
   }
   const uint8_t *pixels = data.ptr;
   size_t len = data.len;
-  size_t bpp;
   switch (format) {
-    case GHOSTTY_KITTY_IMAGE_FORMAT_RGB:
-      bpp = 3;
-      break;
-    case GHOSTTY_KITTY_IMAGE_FORMAT_RGBA:
-      bpp = 4;
-      break;
-    case GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA:
-      bpp = 2;
-      break;
-    case GHOSTTY_KITTY_IMAGE_FORMAT_GRAY:
-      bpp = 1;
-      break;
+    case GHOSTTY_KITTY_IMAGE_FORMAT_RGBA: {
+      size_t row_bytes = (size_t)width * 4;
+      if (len < (size_t)height * row_bytes) return false;
+      for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *restrict s = pixels + (size_t)y * row_bytes;
+        uint8_t *restrict d = out + (size_t)y * stride;
+        uint8_t alpha_and = 0xff;
+        for (uint32_t x = 0; x < width; x++) alpha_and &= s[(size_t)x * 4 + 3];
+        if (alpha_and == 0xff) {
+          memcpy(d, s, row_bytes);
+        } else {
+          for (uint32_t x = 0; x < width; x++, s += 4, d += 4) {
+            uint8_t a = s[3];
+            d[0] = premul8(s[0], a);
+            d[1] = premul8(s[1], a);
+            d[2] = premul8(s[2], a);
+            d[3] = a;
+          }
+        }
+      }
+      return true;
+    }
+    case GHOSTTY_KITTY_IMAGE_FORMAT_RGB: {
+      size_t row_bytes = (size_t)width * 3;
+      if (len < (size_t)height * row_bytes) return false;
+      for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *restrict s = pixels + (size_t)y * row_bytes;
+        uint8_t *restrict d = out + (size_t)y * stride;
+        for (uint32_t x = 0; x < width; x++, s += 3, d += 4) {
+          d[0] = s[0];
+          d[1] = s[1];
+          d[2] = s[2];
+          d[3] = 0xff;
+        }
+      }
+      return true;
+    }
+    case GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA: {
+      size_t row_bytes = (size_t)width * 2;
+      if (len < (size_t)height * row_bytes) return false;
+      for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *restrict s = pixels + (size_t)y * row_bytes;
+        uint8_t *restrict d = out + (size_t)y * stride;
+        for (uint32_t x = 0; x < width; x++, s += 2, d += 4) {
+          uint8_t a = s[1];
+          uint8_t v = premul8(s[0], a);
+          d[0] = v;
+          d[1] = v;
+          d[2] = v;
+          d[3] = a;
+        }
+      }
+      return true;
+    }
+    case GHOSTTY_KITTY_IMAGE_FORMAT_GRAY: {
+      size_t row_bytes = (size_t)width;
+      if (len < (size_t)height * row_bytes) return false;
+      for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *restrict s = pixels + (size_t)y * row_bytes;
+        uint8_t *restrict d = out + (size_t)y * stride;
+        for (uint32_t x = 0; x < width; x++, s++, d += 4) {
+          uint8_t v = s[0];
+          d[0] = v;
+          d[1] = v;
+          d[2] = v;
+          d[3] = 0xff;
+        }
+      }
+      return true;
+    }
     default:
       return false;
   }
-  if (len < (size_t)width * height * bpp) return false;
-  for (uint32_t y = 0; y < height; y++) {
-    const uint8_t *s = pixels + (size_t)y * width * bpp;
-    uint8_t *d = out + (size_t)y * stride;
-    for (uint32_t x = 0; x < width; x++, s += bpp, d += 4) {
-      uint8_t r, g, b, a;
-      switch (bpp) {
-        case 3:
-          r = s[0], g = s[1], b = s[2], a = 0xff;
-          break;
-        case 4:
-          r = s[0], g = s[1], b = s[2], a = s[3];
-          break;
-        case 2:
-          r = g = b = s[0], a = s[1];
-          break;
-        default:
-          r = g = b = s[0], a = 0xff;
-          break;
-      }
-      if (a != 0xff) {
-        r = (uint8_t)((r * a + 127) / 255);
-        g = (uint8_t)((g * a + 127) / 255);
-        b = (uint8_t)((b * a + 127) / 255);
-      }
-      d[0] = r;
-      d[1] = g;
-      d[2] = b;
-      d[3] = a;
-    }
-  }
-  return true;
 }
 
 // Catches the search up with the terminal: feeds it what changed and works through what it has,
@@ -3871,9 +3911,10 @@ const uint8_t *appine_vt_transcript(AppineVt *vt, size_t *len) {
 // one (the caller keeps that), -1 when there is none of the terminal as it is: libghostty-vt
 // failed (output stopped inside a sequence longer than CONTINUATION_MAX), or the snapshot is
 // larger than SNAPSHOT_MAX. Not taken again until the terminal changes.
-int appine_vt_snapshot(AppineVt *vt, uint8_t **out, size_t *len) {
+int appine_vt_snapshot(AppineVt *vt, uint8_t **out, size_t *len, uint64_t *seq) {
   *out = NULL;
   *len = 0;
+  if (seq != NULL) *seq = vt->snapshot_seq;
   if (vt->snapshot == SNAPSHOT_TAKEN) return 0;
   if (vt->snapshot == SNAPSHOT_NONE) return -1;
   // Encoding reads every page
@@ -3888,10 +3929,18 @@ int appine_vt_snapshot(AppineVt *vt, uint8_t **out, size_t *len) {
     ghostty_free(NULL, data, data_len);
     return -1;
   }
-  vt->snapshot = SNAPSHOT_TAKEN;
+  // Leave SNAPSHOT_STALE until the caller confirms the JNI byte[] copy succeeded via
+  // appine_vt_snapshot_committed.
+  vt->snapshot = SNAPSHOT_STALE;
   *out = data;
   *len = data_len;
   return 1;
+}
+
+void appine_vt_snapshot_committed(AppineVt *vt, uint64_t seq) {
+  if (vt->snapshot_seq == seq && vt->snapshot == SNAPSHOT_STALE) {
+    vt->snapshot = SNAPSHOT_TAKEN;
+  }
 }
 
 void appine_vt_free_snapshot(uint8_t *data, size_t len) {

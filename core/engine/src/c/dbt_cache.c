@@ -25,21 +25,32 @@ size_t dbt_host_page_size(void)
     return page;
 }
 
+static unsigned dbt_host_page_shift(void)
+{
+    static unsigned cached;
+    unsigned shift = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (!shift) {
+        shift = (unsigned)__builtin_ctzll(dbt_host_page_size());
+        __atomic_store_n(&cached, shift, __ATOMIC_RELAXED);
+    }
+    return shift;
+}
+
 
 /* Drop the pages recorded in the writable view */
 void dbt_drop_written(const struct appine_dbt *d)
 {
     struct written *w = d->written;
-    if (!w || !__atomic_load_n(&w->pages, __ATOMIC_RELAXED) ||
+    if (!w || __atomic_load_n(&w->pages, __ATOMIC_RELAXED) <= 0 ||
         __atomic_exchange_n(&w->dropping, true, __ATOMIC_ACQUIRE))
         return;
     size_t lo = SIZE_MAX, hi = 0;
-    unsigned n = 0;
+    int32_t n = 0;
     for (size_t i = 0; i < sizeof(w->bits) / sizeof(w->bits[0]); i++) {
         uint64_t bits = __atomic_exchange_n(&w->bits[i], 0, __ATOMIC_RELAXED);
         if (!bits)
             continue;
-        n += (unsigned)__builtin_popcountll(bits);
+        n += (int32_t)__builtin_popcountll(bits);
         if (lo == SIZE_MAX)
             lo = i * 64 + (size_t)__builtin_ctzll(bits);
         hi = i * 64 + 63 - (size_t)__builtin_clzll(bits);
@@ -58,9 +69,9 @@ static void note_written(const struct appine_dbt *d, const void *start, const vo
     struct written *w = d->written;
     if (!w || start == end)
         return;
-    size_t page = dbt_host_page_size();
-    size_t first = ((uintptr_t)start - (uintptr_t)d->cache) / page;
-    size_t last = ((uintptr_t)end - 1 - (uintptr_t)d->cache) / page;
+    unsigned shift = dbt_host_page_shift();
+    size_t first = ((uintptr_t)start - (uintptr_t)d->cache) >> shift;
+    size_t last = ((uintptr_t)end - 1 - (uintptr_t)d->cache) >> shift;
     for (size_t p = first; p <= last; p++) {
         uint64_t bit = UINT64_C(1) << (p & 63);
         if (!(__atomic_load_n(&w->bits[p / 64], __ATOMIC_RELAXED) & bit) &&
@@ -522,7 +533,7 @@ bool dbt_retire_add(struct appine_dbt *d, struct retire_batch *r, struct block *
 }
 
 static bool block_matches(const struct appine_dbt *d, const struct appine_mmu *mmu,
-                          const struct block *b, uint64_t *page, const uint32_t **host);
+                          const struct block *b, struct exec_span_view *view);
 
 /*
  * Invalidate the blocks that start in the pages covered by [start, start + len); if a forwarding
@@ -551,8 +562,7 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
      * than a full flush, and other threads need not retranslate either. Blocks do not cross pages,
      * so compare page by page */
     struct retire_batch r = {.n = 0};
-    uint64_t seen = 1; /* misaligned, never equal to any page */
-    const uint32_t *host = NULL;
+    struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     if (end < start || last - first >= INVALIDATE_MAX_PAGES) {
         for (size_t i = 0; i < d->table_count; i++) {
             struct block *b = &d->blocks[i];
@@ -565,7 +575,7 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
             if (b->parked) {
                 if (!mmu)
                     dbt_kill_parked(d, b);
-            } else if (mmu && block_matches(d, mmu, b, &seen, &host)) {
+            } else if (mmu && block_matches(d, mmu, b, &view)) {
                 continue;
             } else if (!dbt_retire_add(d, &r, b, false)) {
                 goto full;
@@ -592,7 +602,7 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
             if (b->parked) {
                 if (!mmu)
                     dbt_kill_parked(d, b);
-            } else if (mmu && block_matches(d, mmu, b, &seen, &host)) {
+            } else if (mmu && block_matches(d, mmu, b, &view)) {
                 continue;
             } else if (!dbt_retire_add(d, &r, b, false)) {
                 goto full;
@@ -614,7 +624,7 @@ void dbt_invalidate_locked(struct appine_dbt *d, const struct appine_mmu *mmu, u
             if (b->parked) {
                 if (!mmu)
                     dbt_kill_parked(d, b);
-            } else if (mmu && block_matches(d, mmu, b, &seen, &host)) {
+            } else if (mmu && block_matches(d, mmu, b, &view)) {
                 continue;
             } else if (!dbt_retire_add(d, &r, b, false)) {
                 goto full;
@@ -707,106 +717,99 @@ bool dbt_retire_pc(struct appine_dbt *d, struct retire_batch *r, uint64_t pc)
 
 
 /* Whether a block's guest instruction words at translation equal those at the same address in
- * `mmu` now; `page`/`host` remember the page looked up last time */
+ * `mmu` now; `view` caches the last 4 KiB page or 2 MiB superpage span looked up. */
 static bool block_matches(const struct appine_dbt *d, const struct appine_mmu *mmu,
-                          const struct block *b, uint64_t *page, const uint32_t **host)
+                          const struct block *b, struct exec_span_view *view)
 {
     if (UNLIKELY(b->trace))
         return d->traces && b->first < TRACE_MAX && dbt_trace_matches(d, mmu, &d->traces[b->first]);
-    uint64_t p = b->pc & ~PAGE_MASK;
-    unsigned off = (unsigned)((b->pc & PAGE_MASK) / 4);
-    unsigned n0 = (unsigned)(APPINE_PAGE_SIZE / 4) - off;
-    if (p != *page) {
-        *page = p;
-        *host = appine_mmu_translate(mmu, p, APPINE_PROT_EXEC);
-    }
-    if (!*host)
+    size_t avail = 0;
+    const uint8_t *host = dbt_exec_span_at(mmu, b->pc, view, &avail);
+    if (!host)
         return false;
-    if (LIKELY(b->nguest <= n0))
-        return memcmp(*host + off, d->words + b->words, b->nguest * 4) == 0;
-    if (memcmp(*host + off, d->words + b->words, n0 * 4) != 0)
+    size_t bytes = (size_t)b->nguest * 4;
+    if (LIKELY(bytes <= avail))
+        return memcmp(host, d->words + b->words, bytes) == 0;
+    if (memcmp(host, d->words + b->words, avail) != 0)
         return false;
-    uint64_t p1 = p + APPINE_PAGE_SIZE;
-    *page = p1;
-    *host = appine_mmu_translate(mmu, p1, APPINE_PROT_EXEC);
-    return *host && memcmp(*host, d->words + b->words + n0, (b->nguest - n0) * 4) == 0;
+    const uint8_t *host1 = dbt_exec_span_at(mmu, b->pc + avail, view, NULL);
+    return host1 && memcmp(host1, (const uint8_t *)(d->words + b->words) + avail, bytes - avail) == 0;
 }
 
 /* The block lies entirely within one of the previous user's file mappings (recorded by
  * appine_dbt_trust): while its page is not mapped yet it is worth parking, since the same content
  * will most likely be mapped back later; blocks in anonymous memory (JIT-generated code) will
  * most likely not match next time */
-static bool block_parkable(const struct appine_dbt *d, const struct block *b)
+static bool block_parkable(const struct appine_dbt *d, const struct block *b, unsigned *last)
 {
-    for (unsigned i = 0; i < d->nparkable; i++) {
-        if (b->pc >= d->parkable[i][0] && b->pc + (uint64_t)b->nguest * 4 <= d->parkable[i][1])
+    unsigned n = d->nparkable;
+    if (!n)
+        return false;
+    uint64_t end = b->pc + (uint64_t)b->nguest * 4;
+    if (*last < n && b->pc >= d->parkable[*last][0] && end <= d->parkable[*last][1])
+        return true;
+    for (unsigned i = 0; i < n; i++) {
+        if (b->pc >= d->parkable[i][0] && end <= d->parkable[i][1]) {
+            *last = i;
             return true;
+        }
     }
     return false;
 }
 
 /* The block lies entirely within a range given by appine_dbt_trust */
-static bool block_trusted(const struct appine_dbt *d, const struct block *b)
+static bool block_trusted(const struct appine_dbt *d, const struct block *b, unsigned *last)
 {
     if (UNLIKELY(b->trace))
         return false;
-    for (unsigned i = 0; i < d->ntrusted; i++) {
-        if (b->pc >= d->trusted[i][0] && b->pc + (uint64_t)b->nguest * 4 <= d->trusted[i][1])
+    unsigned n = d->ntrusted;
+    if (!n)
+        return false;
+    uint64_t end = b->pc + (uint64_t)b->nguest * 4;
+    if (*last < n && b->pc >= d->trusted[*last][0] && end <= d->trusted[*last][1])
+        return true;
+    for (unsigned i = 0; i < n; i++) {
+        if (b->pc >= d->trusted[i][0] && end <= d->trusted[i][1]) {
+            *last = i;
             return true;
+        }
     }
     return false;
 }
 
 /*
  * After an instance changes address space and before its first run: check the guest instruction
- * words block by block and invalidate those that do not match. It is the same check as when
- * copying a translation template, only done all at once, saving the per-block copying, relinking
- * and instruction-cache syncing. When most do not match (another program was exec'd), request a
- * full flush. Lock held
+ * words block by block in a single pass and invalidate or park those that do not match. It is the
+ * same check as when copying a translation template, only done all at once, saving the per-block
+ * copying, relinking and instruction-cache syncing. Blocks whose page is not mapped yet (shared
+ * libraries waiting for the dynamic linker) are parked for lazy revival on first execution. When
+ * more than half of live blocks fail to match (another program was exec'd), abandon without
+ * flushing the pending retirement batch and request a full flush. Lock held
  */
 void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c)
 {
     d->stale = false;
-    size_t live = 0, bad = 0, unmapped = 0;
-    uint64_t page = 1; /* misaligned, never equal to any page */
-    const uint32_t *host = NULL;
-    for (size_t i = 0; i < d->table_count; i++) {
-        const struct block *b = &d->blocks[i];
-        if (b->code && !b->parked) {
-            live++;
-            if (!block_trusted(d, b) && !block_matches(d, c->mmu, b, &page, &host)) {
-                bool park =
-                    !b->trace && !host && !block_cross_page(b->pc, b->nguest) && block_parkable(d, b);
-                bad += !park;
-                unmapped += park;
-            }
-        }
-    }
-    if (bad * 2 > live) {
-        d->ntrusted = d->nparkable = 0;
-        dbt_request_flush(d);
-        return;
-    }
-    /* Blocks whose page is not mapped yet (shared libraries wait for the dynamic linker to load
-     * them; at this point there are only the program and the dynamic linker) are parked and
-     * checked the first time they are executed (revive): previously they were all invalidated,
-     * and every node startup copied six or seven thousand blocks from templates again */
-    page = 1;
+    const size_t live = d->table_count - d->blocks_dead - d->nparked;
+    size_t bad = 0;
+    unsigned last_trusted = 0, last_parkable = 0;
+    struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     struct retire_batch r = {.n = 0};
-    for (size_t i = 0; (bad || unmapped) && i < d->table_count; i++) {
+    for (size_t i = 0; i < d->table_count; i++) {
         struct block *b = &d->blocks[i];
-        if (b->code && !b->parked && !block_trusted(d, b) &&
-            !block_matches(d, c->mmu, b, &page, &host)) {
-            bool park =
-                !b->trace && !host && !block_cross_page(b->pc, b->nguest) && block_parkable(d, b);
-            if (!dbt_retire_add(d, &r, b, park)) {
-                dbt_request_flush(d);
-                break;
-            }
-            if (park)
-                unmapped--;
-            else
-                bad--;
+        if (!b->code || b->parked || block_trusted(d, b, &last_trusted) ||
+            block_matches(d, c->mmu, b, &view))
+            continue;
+        bool park = !b->trace && !view.host && !block_cross_page(b->pc, b->nguest) &&
+                    block_parkable(d, b, &last_parkable);
+        if (!park && ++bad * 2 > live) {
+            d->ntrusted = d->nparkable = 0;
+            dbt_request_flush(d);
+            return;
+        }
+        if (!dbt_retire_add(d, &r, b, park)) {
+            d->ntrusted = d->nparkable = 0;
+            dbt_request_flush(d);
+            return;
         }
     }
     dbt_retire_flush(d, &r);
@@ -879,8 +882,8 @@ static void revive_flush(struct appine_dbt *d, const uint32_t *idx, unsigned n)
 
 void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
 {
-    uint64_t page = pc >> APPINE_PAGE_SHIFT, p = 1;
-    const uint32_t *host = NULL;
+    uint64_t page = pc >> APPINE_PAGE_SHIFT;
+    struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     uint32_t idx[RETIRE_BATCH];
     unsigned n = 0;
     /* The first instruction of the entry check is the same for every block (prepare), so it need
@@ -894,11 +897,11 @@ void dbt_revive(struct appine_dbt *d, const struct appine_cpu *c, uint64_t pc)
             dbt_kill_parked(d, b);
             continue;
         }
-        if (!block_matches(d, c->mmu, b, &p, &host)) {
+        if (!block_matches(d, c->mmu, b, &view)) {
             /* The page has no entry yet (large mappings fill entries on demand): keep it; when
              * the dispatcher cannot fetch the instruction, Tier 0 reports the page fault, and it
              * comes back after the kernel layer fills in the entry */
-            if (!host)
+            if (!view.host)
                 break;
             dbt_kill_parked(d, b);
             continue;
@@ -975,8 +978,18 @@ static struct template **template_bucket(uint64_t pc)
     return &templates.buckets[template_index(pc)];
 }
 
+bool dbt_templates_empty(void)
+{
+    return __atomic_load_n(&templates.used, __ATOMIC_ACQUIRE) == 0;
+}
+
+bool dbt_template_bucket_nonempty(uint64_t pc)
+{
+    return __atomic_load_n(template_bucket(pc), __ATOMIC_RELAXED) != NULL;
+}
+
 /* The lock of pc's bucket, also registered with the guard */
-static pthread_mutex_t *template_lock(uint64_t pc)
+pthread_mutex_t *dbt_template_lock_shard(uint64_t pc)
 {
     pthread_mutex_t *lock = &templates.shards[template_index(pc) % TEMPLATE_SHARDS].lock;
     pthread_mutex_lock(lock);
@@ -984,10 +997,20 @@ static pthread_mutex_t *template_lock(uint64_t pc)
     return lock;
 }
 
-static void template_unlock(pthread_mutex_t *lock)
+void dbt_template_unlock_shard(pthread_mutex_t *lock)
 {
     appine_guard_drop();
     pthread_mutex_unlock(lock);
+}
+
+static inline pthread_mutex_t *template_lock(uint64_t pc)
+{
+    return dbt_template_lock_shard(pc);
+}
+
+static inline void template_unlock(pthread_mutex_t *lock)
+{
+    dbt_template_unlock_shard(lock);
 }
 
 /*

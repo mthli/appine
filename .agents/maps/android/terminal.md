@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked independently — 17 confirmed and 1 partial corrected, plus 5 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-09 (targeted verification only since the full mapping; latest change: `MainActivity.onProgress` hides the backup Cancel button while `service.backup.finalizing` is true and localized `backup_finalizing` strings added)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: shortcutKeys HashSet cleared on pause, Escape interception while searchBar is visible, codepoint-safe SearchExtraKeys, and surrogate-safe clipboard preview)
 
 ## Responsibilities
 
@@ -49,7 +49,7 @@ The activity assigns `TerminalLayout`, updates the banners and initial bar, disa
 
 On connection it takes the service from `LocalBinder` and registers the listener. A nonzero machine or recorded start error replays `onMachineReady`, otherwise available progress replays `onProgress`. It then tries `onNotice`. Progress and start failure hide the terminal view and display status. Success reveals the terminal and selects a session. An unlocked activity takes a queued `Notice` and shows a long toast when `toast` is true or a protected dialog otherwise.
 
-Resume refreshes the permission banners and posts a clipboard retry so the lifecycle can reach `RESUMED`. Pause closes the title list. A privacy-mode pause also cancels the activity toast and denies an open clipboard question. Stop denies an open clipboard question, unregisters, unbinds and clears the service reference. Local selection and attachment survive stop. Destroy dismisses the import dialog with its dismiss listener removed and calls `layout.screen.attach(null)`.
+Resume refreshes the permission banners and posts a clipboard retry so the lifecycle can reach `RESUMED`. Pause clears `shortcutKeys` and closes the title list. A privacy-mode pause also cancels the activity toast and denies an open clipboard question. Stop denies an open clipboard question, unregisters, unbinds and clears the service reference. Local selection and attachment survive stop. Destroy dismisses the import dialog with its dismiss listener removed and calls `layout.screen.attach(null)`.
 
 ### Selecting and showing a session
 
@@ -113,13 +113,13 @@ Each edit calls `Find.search` and `VtView.search`. Frames report counts through 
 
 `Keys.key` and `Keys.text` route through `SearchExtraKeys`. A locked event returns before dispatch. Otherwise routing closes the tab list. If `SearchBarView.hasInputFocus` (visible and focused), the bar handles the event and the router calls the panel's `modifiersUsed` even for ignored keys. This clears eligible one-shots and preserves locked modifiers. When the terminal regains focus with search still open, extra keys resume calling `VtView.press` / `type`. The view reads modifiers through `Host`.
 
-In the focused bar, extra Escape closes even with Ctrl or Alt. Other Ctrl/Alt combinations and terminal-only keys are consumed. Up/down step matches. Left/right collapse or move the selection, Home/End move to the ends and Shift extends from the anchor. The edit rules support backward deletion. Extra text drops CR/LF and replaces the selection or inserts at the caret.
+In the focused bar, extra Escape closes even with Ctrl or Alt. Other Ctrl/Alt combinations and terminal-only keys are consumed. Up/down step matches. Left/right collapse the selection or step by Unicode code point (`Character.offsetByCodePoints`), Home/End move to the ends and Shift extends from the anchor. Backward deletion removes the selection or the preceding Unicode code point so surrogate pairs are never split. Extra text drops CR/LF and replaces the selection or inserts at the caret.
 
-×, Escape in the field and the enabled `closeSearchOnBack` callback call `closeSearch`. Back reaches the activity when the IME yields it. Closing cancels extra-key repeats, ends search and its marks, restores the tab bar and terminal focus, and disables the callback. Showing any tab or restarting also closes search. The field retains its text for the next search in this activity.
+×, hardware Escape (intercepted in `dispatchKeyEvent` while `searchBar.isVisible`, swallowing its matching release via `shortcutKeys`, with `SearchBarView.key` as fallback) and the enabled `closeSearchOnBack` callback call `closeSearch`. Back reaches the activity when the IME yields it. Closing cancels extra-key repeats, ends search and its marks, restores the tab bar and terminal focus, and disables the callback. Showing any tab or restarting also closes search. The field retains its text for the next search in this activity.
 
 ### Hardware shortcuts and volume keys
 
-`dispatchKeyEvent` consumes events while locked. Otherwise it handles list Escape, then checks key downs for a shortcut or volume switch. A taken down records its key code in `shortcutKey`. An up whose key code equals `shortcutKey` clears the slot and is swallowed before the view can encode a release; because `shortcutKey` uses `0` as its empty sentinel, an `ACTION_UP` with `KEYCODE_UNKNOWN` is also swallowed when no shortcut down is active. Unhandled events go to superclass dispatch, including events directed to the focused search field. Shortcuts use the event's actual modifier bits.
+`dispatchKeyEvent` consumes events while locked. Otherwise it intercepts `KEYCODE_ESCAPE` whenever `tabList.isVisible`, `searchBar.isVisible`, or `KEYCODE_ESCAPE in shortcutKeys` (closing the tab list first if visible, else closing search, adding `KEYCODE_ESCAPE` to `shortcutKeys` on down and removing it on up). Next it checks key downs for a shortcut or volume switch, adding taken key codes to `shortcutKeys` (`HashSet<Int>`, cleared in `onPause`). Any `ACTION_UP` whose key code is removed from `shortcutKeys` is swallowed before the view can encode a release, handling overlapping chords without a `0` sentinel. Unhandled events go to superclass dispatch, including events directed to the focused search field. Shortcuts use the event's actual modifier bits.
 
 | Key down | Activity behavior |
 | --- | --- |
@@ -128,7 +128,7 @@ In the focused bar, extra Escape closes even with Ctrl or Alt. Other Ctrl/Alt co
 | Ctrl+Shift+Up / Down | Ask `VtView.jumpToPrompt` to move backward / forward, including repeats. It consumes the jump on a primary native terminal even with no prompt mark. On the alternate screen or with no native terminal it returns false and normal dispatch continues. |
 | Volume up / down | Select previous / next with wraparound if the setting is enabled and there is another tab. A successful first down requests `KEYBOARD_TAP` on the terminal view. |
 
-The Ctrl shortcuts reject Alt and Meta. `Settings.volumeKeysSwitchTabs` defaults on and is read on each initial volume-key press. `switchBy` requires the current session to be in a list of at least two sessions. Volume repeats are consumed only for the remembered key and never switch again. With the setting off or no eligible switch, the initial press falls through for normal system volume handling. The system shortcut list includes the tab actions, Find and the two prompt jumps.
+The Ctrl shortcuts reject Alt and Meta. `Settings.volumeKeysSwitchTabs` defaults on and is read on each initial volume-key press. `switchBy` requires the current session to be in a list of at least two sessions. Volume repeats are consumed only while `event.keyCode in shortcutKeys` and never switch again. With the setting off or no eligible switch, the initial press falls through for normal system volume handling. The system shortcut list includes the tab actions, Find and the two prompt jumps.
 
 ### Window layout and IME animation
 
@@ -146,7 +146,7 @@ OSC 52 reads wait in a session's `ClipboardReads`. On the first waiting read the
 
 1. `onClipboardRead(sessionId)` requires both the local current ID and identity with service `current`. An existing dialog returns the session's `promptActive` without rereading. Otherwise `beginPrompt` claims a pending batch only with no active prompt, a resumed activity, window focus and an unlocked gate. Claiming cancels the waiting deadline.
 2. The activity reads only the first item with `coerceToText(this)`. No clip, no items or an empty coerced value gets an immediate `answerClipboardRead("")`. A non-text item that coerces to nonempty text goes to the question. There is no MIME filter.
-3. One `showPrivate` dialog previews the captured value, truncating beyond 300 Kotlin `Char` units and appending an ellipsis. Allow checks resumed and unlocked at the tap. On dismissal, only `clipboardQuestion === dialog` may clear the field and answer. If Allow succeeded and both checks still pass, the session gets the full captured text. Denial, cancellation or a failed check returns null, encoded as an empty reply. A matching dismissal refocuses the terminal and retries delivery.
+3. One `showPrivate` dialog previews the captured value via `truncatePreview(text, 300)` (from `VtView.kt`), truncating to at most 300 UTF-16 code units without splitting a surrogate pair before appending an ellipsis. Allow checks resumed and unlocked at the tap. On dismissal, only `clipboardQuestion === dialog` may clear the field and answer. If Allow succeeded and both checks still pass, the session gets the full captured text. Denial, cancellation or a failed check returns null, encoded as an empty reply. A matching dismissal refocuses the terminal and retries delivery.
 4. On a change of current identity, stop or privacy-mode pause, `dismissClipboardQuestion` calls the old session's `clipboardReads.denyPrompt()` only for an open question. The claim's dismiss closure clears the activity field before dismissing the window, so its queued listener cannot answer a replacement. Session reset, exit or release can clear the batch and close its preview without answering.
 5. `deliverClipboardRead` retries after showing a session, posted resume, window focus gain, privacy unlock and matching dialog dismissal. Switching away leaves an unclaimed batch subject to its session deadline.
 
@@ -200,14 +200,6 @@ Ordinary dismissal clears the retained result and refocuses the terminal. Destro
 - Window focus gates a clipboard claim. An open preview can hold focus itself. Settling its batch depends on dialog identity and authorization at dismissal.
 - Dialog-window protection and operation authorization are separate checks. Keep the privacy check at the final input, clipboard, import and intent operations. New activity toasts replace the previous one and are suppressed while locked.
 - Resume and unlock gate queued import startup and presentation. An active worker belongs to the retained model. A completed file-link lookup checks activity destruction and lock state regardless of which tab now has focus.
-
-## Confirmed bugs / technical debt
-
-- `MainActivity.confirmClose` has a stale comment claiming every running shell without prompt marks is busy. The native busy predicate can identify an idle foreground interactive shell.
-- `shortcutKey` stores only the last intercepted key code and uses `0` (`KeyEvent.KEYCODE_UNKNOWN`) as its empty sentinel: two overlapping, different intercepted downs can overwrite the first code before its up arrives (letting the earlier release through normal dispatch), and an `ACTION_UP` with `KEYCODE_UNKNOWN` is swallowed even when no shortcut down is active.
-- Hardware `KEYCODE_ESCAPE` in `SearchBarView.key` closes search on `ACTION_DOWN` and returns focus to `VtView` without recording `shortcutKey`, so the matching `ACTION_UP` dispatches to `VtView` and can emit an unmatched Escape release when keyboard release reporting is enabled.
-- Focused search's extra-key Left/Right editing uses single UTF-16 units. It can place the caret between the halves of a supplementary character, where inserting a symbol breaks the pair. The backward-delete rule also removes a single unit for an empty selection.
-- The OSC 52 clipboard-read preview slices the first 300 UTF-16 units before appending an ellipsis, which can split a supplementary character in the preview (Allow still sends the full captured text).
 
 ## Open questions
 

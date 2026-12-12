@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/hostmem.md` for the paired decision history (decisions from before the split are D2, D3, D12, D14, D15, D17, D30, D45, D47 and the host-backing parts of D4, D18, D20, D27, D33 and D38 in `.agents/decisions/kernel/mm.md`).
 >
 > Verified: 2026-12-12 (full source-verified refresh across mm.rs Host backing and mmap_gpu; 7 confirmed, 3 partial applied; 2 external residuals retained)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: lazy DEFERRING/with_deferred UNMAPPED batching, guarded UNMAPPING release, NEED_REFILL gate on spare::refill, and deferred spare eviction unmaps)
 
 ## Responsibilities
 
@@ -28,7 +30,7 @@ process:
 Root: in `core/kernel/src/mm.rs`, the `Host backing` section (`RESERVED_HOST`, `ForkFileView`,
 `HostRegion`, `SharedMemory`, `FileMaps`, `FileMap`, `content_version`, `try_enter_fast_unlink`,
 `forget_writably_shared`, `content`/`WRITABLY_SHARED`, `Carved`, `spare`, `return_fork_file_view`,
-`Unmapped`/`UNMAPPED`/`UNMAPPING`, `defer_unmaps`, `release_unmapped`, `recycled`,
+`Unmapped`/`DeferState`/`DEFERRING`/`UNMAPPED`/`with_deferred`/`UNMAPPING`, `defer_unmaps`, `release_unmapped`, `recycled`,
 `populate_write_host`, `discard_host`, `discard_file_host`, `discard_whole_host_pages`,
 `remove_host`, `copy_nonzero_pages`) plus `Mm::mmap_gpu`'s host-mapping retention contract.
 
@@ -79,13 +81,16 @@ mappings (`kernel/files`, `android/native`).
   anonymous host ranges keyed by `(len, reserve)`, capped at `MAX_BYTES = 256 MiB`, `MAX_EACH = 32`
   per key, and `MAX_DISCARD = 2 MiB` (strict upper bound on host-page-aligned discard span).
 - `spare` — pre-mapped `MAP_NORESERVE` host pieces for `kernel/cow`'s `fork`: `PER_LEN = 2` pieces
-  per length for at most `LENS = 8` LRU lengths, falling back to `recycled::take(..., false)` and
+  per length for at most `LENS = 8` LRU lengths, gated by `NEED_REFILL: AtomicBool` so `Bkl::drop`
+  skips `SPARES` when nothing needs replenishment, falling back to `recycled::take(..., false)` and
   then `appine_hal::map_anonymous(..., false)`.
 - `Carved` — `BTreeMap<u64, (Arc<HostRegion>, NonNull<u8>)>` mapping small child VMA starts to
   pieces carved from one `spare` region at fork.
-- `Unmapped` / `UNMAPPED` / `UNMAPPING` — thread-local deferral batch (`regions`, `anonymous`,
-  `file_views`, `mmus`, `disk_cache`) populated while the BKL is held, plus a global `AtomicUsize`
-  byte count (`UNMAPPING`) of pending host memory releases (excluding `mmus` and `disk_cache`).
+- `Unmapped` / `DEFERRING` / `UNMAPPED` / `UNMAPPING` — thread-local `DEFERRING: Cell<DeferState>`
+  (`Off` | `Empty` | `Pending`) gating lazy creation (via `with_deferred`) of the thread-local
+  `UNMAPPED` deferral batch (`regions`, `anonymous`, `file_views`, `mmus`, `disk_cache`) while the
+  BKL is held, plus a global `AtomicUsize` byte count (`UNMAPPING`) of pending host memory releases
+  (excluding `mmus` and `disk_cache`).
 
 ## Public entry points
 
@@ -169,20 +174,23 @@ mappings (`kernel/files`, `android/native`).
 - Dropped `HostRegion`s stay alive in `Mm::graveyard` (`kernel/mm`) until `kernel/mmu` quiesces
   other guest threads. When a `HostRegion` finally drops, `reserved`, `foreign`, and `gpu` regions
   return immediately without unmapping or recycling.
-- While the BKL is held (`defer_unmaps` active), `HostRegion::drop` pushes anonymous regions onto
-  `UNMAPPED.anonymous`, upgrades `return_to` into `UNMAPPED.file_views`, or pushes file regions onto
-  `UNMAPPED.regions`, adding `len` to `UNMAPPING` (`Relaxed`). Outside the BKL, drops run
+- While the BKL is held (`defer_unmaps` sets `DEFERRING` from `Off` to `Empty` without touching
+  `UNMAPPED`), `with_deferred` transitions `Empty -> Pending` and lazily initializes `UNMAPPED` on
+  the first deferred item: `HostRegion::drop` pushes anonymous regions onto `UNMAPPED.anonymous`,
+  upgrades `return_to` into `UNMAPPED.file_views`, or pushes file regions onto `UNMAPPED.regions`,
+  adding `len` to `UNMAPPING` (`Relaxed`). Outside the BKL (`DeferState::Off`), drops run
   `recycled::put`, `return_fork_file_view` (falling back to `unmap`), or `appine_hal::unmap` inline.
-  `Mm::drop` similarly defers `Mmu` teardown into `UNMAPPED.mmus` and `Mm::persist_after_unlock`
-  records `UNMAPPED.disk_cache`.
-- On BKL release, `release_unmapped()` takes the thread-local `Unmapped` batch and executes in
+  `Mm::drop` similarly defers `Mmu` teardown into `UNMAPPED.mmus` via `with_deferred` and
+  `Mm::persist_after_unlock` records `UNMAPPED.disk_cache`.
+- On BKL release, `release_unmapped()` swaps `DEFERRING` back to `Off` and returns immediately
+  unless it was `Pending`. Otherwise it takes the thread-local `Unmapped` batch and executes in
   strict order:
   1. drops `mmus` (freeing page tables before unmapping host ranges);
-  2. returns each `anonymous` entry via `recycled::put` (aligning `[used_start, used_end)` to host
-     pages, keeping it only when the aligned discard span is strictly `< MAX_DISCARD` (2 MiB),
-     `bytes + len <= 256 MiB`, `list.len() < 32`, and either `host_discard_len == 0` or
-     `appine_hal::discard` succeeds; otherwise `appine_hal::unmap`), then decrements `UNMAPPING`
-     (`Release`);
+  2. when `anonymous` is non-empty, returns each entry via `recycled::put` (aligning
+     `[used_start, used_end)` to host pages, keeping it only when the aligned discard span is
+     strictly `< MAX_DISCARD` (2 MiB), `bytes + len <= 256 MiB`, `list.len() < 32`, and either
+     `host_discard_len == 0` or `appine_hal::discard` succeeds; otherwise `appine_hal::unmap`),
+     then decrements `UNMAPPING` (`Release`) if `reused != 0`;
   3. runs `return_fork_file_view` on each `file_views` entry (retaining into `ForkFileView::idle`
      only when `idle.is_none()` and `appine_hal::discard` succeeds, else appending to `regions`),
      then decrements `UNMAPPING` (`Release`) for retained views;
@@ -190,10 +198,13 @@ mappings (`kernel/files`, `android/native`).
      calls, and decrements `UNMAPPING` (`Release`);
   5. flushes `disk_cache` via `DbtDiskCache::flush_pending()` last so host memory and `UNMAPPING`
      are released before any disk I/O or lock waits.
-- Immediately after `release_unmapped()`, BKL release calls `spare::refill()` to replenish missing
-  `MAP_NORESERVE` pieces for the `LENS` (8) most-recently-wanted fork sizes. Note that under the BKL
-  `spare::anonymous*` still unmaps evicted length pieces inline and falls back to host `mmap` on a
-  double miss (`spare` + `recycled`).
+- Immediately after `release_unmapped()`, BKL release calls `spare::refill()`, which fast-exits
+  when `!NEED_REFILL.load(Acquire)` and otherwise replenishes missing `MAP_NORESERVE` pieces for
+  the `LENS` (8) most-recently-wanted fork sizes (clearing `NEED_REFILL` under `SPARES` once every
+  wanted length is full). `spare::anonymous_with` sets `NEED_REFILL` under `SPARES`, collects
+  evicted stale-length pieces without unmapping under `SPARES`, and defers their unmaps into
+  `UNMAPPED.regions` + `UNMAPPING` via `with_deferred` (or unmaps immediately outside the BKL); it
+  still falls back to host `mmap` on a double miss (`spare` + `recycled`).
 
 ## Dependencies (inbound / outbound)
 

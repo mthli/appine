@@ -126,6 +126,7 @@ pub struct CpuState {
     brk: [u64; HW_SLOTS],
     watch: [WatchSlot; HW_SLOTS],
     stlb_used: [u64; STLB_ENTRIES / 64],
+    itlb_used: [u64; ITLB_ENTRIES / 64],
     stlb: Stlb,
 }
 

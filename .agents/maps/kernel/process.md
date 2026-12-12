@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 5 concerns; 17 claims checked by 1 independent verifier — 13 confirmed, 4 partial, 0 refuted, all patched; 3 confirmed bugs recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: lossless condensation under the 2026-11-27 baseline)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: HostPoll/poll/set_track_changed_dirs/restore_kills, Wanted inline waiters, cached pipe_watch_mask, MaybeUninit fast buffers, and non-root fast faccessat)
 
 ## Responsibilities
 
@@ -38,10 +38,10 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 
 ### Global state, locking, waiting and the fast path
 
-- `Kernel` — BKL globals: `tasks`, `groups`, `pid_nss`, `held_reapers`, `waiters`, limits (`pid_max`/`next_tid`/`threads_max`/`nr_open`/`mount_max`/`pipe_max_size`), `watched`, `init_ns`, `ipcs`/`ipc_dead`, `net_nss`, `cgroups`, `epoll_watches`, `unsharing`, `host_routes`, `kills` (`kernel/bug`), shared `fast` epoch/`consoles_out`/`console_meta_epoch`/`shutting_down_flag` handles, subsystem tables.
+- `Kernel` — BKL globals: `tasks`, `groups`, `pid_nss`, `held_reapers`, `waiters`, limits (`pid_max`/`next_tid`/`threads_max`/`nr_open`/`mount_max`/`pipe_max_size`), `watched`, `init_ns`, `ipcs`/`ipc_dead`, `net_nss`, `cgroups`, `epoll_watches`, cached `pipe_watch_cache` + shared `pipe_watch_dirty`, `unsharing`, `host_routes`, `kills` (`kernel/bug`), shared `fast` epoch/`consoles_out`/`console_meta_epoch`/`shutting_down_flag` handles, subsystem tables.
 - `Shared` — BKL `Mutex<Kernel>`, `Hold`/spinners/`stall` (`kernel/bug`), `fast` epoch, lock-free `consoles_out` (`RwLock<BTreeMap<u32, Arc<TtyOutput>>>`), `console_meta_epoch`, `shutting_down`, sharded `Futexes` (`FutexesRef`), `timers` event, `dns_answers`, `checks_idle`.
-- `Bkl` (`Drop` runs release hooks), `Cx` (kernel-entry context), `cell::RefCell` (per-thread borrow-counted).
-- `wake`: channels `FILE`/`OTHER`/`CHILD`/`WATCHED`/`EXITED`/`LOCK`/`SIGNAL` (+ internal `OBJECTS`); `wake::Object` = addr (`wake::of`/`of_value`); `Waiter` = `(Arc<Event>, interest, Option<Box<[wake::Object]>>)` in `Kernel::waiters`.
+- `Bkl` (`Drop` runs release hooks), `Cx` (kernel-entry context), `cell::RefCell` (per-thread borrow-counted), `HostPoll` (re-exported from `appine_kernel`: periodic host-poll snapshot `{ listens, kills, power, processes, cpu_time_ns, changed_dirs, stats }` returned by `Machine::poll`).
+- `wake`: channels `FILE`/`OTHER`/`CHILD`/`WATCHED`/`EXITED`/`LOCK`/`SIGNAL` (+ internal `OBJECTS`); `wake::Object` = addr (`wake::of`/`of_value`); `Waiter` = `(Arc<Event>, interest, Wanted)` in `Kernel::waiters`, where `Wanted` is `Any | Inline([wake::Object; 2], u8) | Many(Box<[wake::Object]>)` (0–2 objects inline without heap allocation or sorting; 3+ sorted for binary search).
 - `fast::Fast` — per-thread no-BKL snapshot: `epoch`, `traced`, `paths` (`Cached`, root/cwd inos, `eaccess_cred`/`access_cred`), `tid`, global `pgid`, translated `ns_tgid`/`ns_ppid`/`ns_tid`/`uid`/`euid`/`gid`/`egid`, `FastPipeFd`/`FastTtyFd` (sharing `FdTable::pipe_epoch`), `cpu_clock`, `mm` id, `shared_maps`, `vdso` `(addr, svc)`, time-ns offsets.
 
 ## Public entry points
@@ -64,9 +64,9 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
   fast_changed}`, `block`/`block_for`, `Cx::{wait*, unlocked, install_fd, reserve_fd, grow_stack*}`,
   `request_wake*`, `signal_later`/`flush_signals`, `syscall::{dispatch, copy_result,
   retry_user_pages, tl_sweep}`.
-- Host `Machine`: `processes`, `cpu_time_ns`, `rootfs_stats`, `dbt_stats`, `signal`,
+- Host `Machine`: `poll`, `processes`, `cpu_time_ns`, `rootfs_stats`, `dbt_stats`, `signal`,
   `wait`/`try_wait`/`wait_or_power`, `set_routes`, `trim_memory`, `sync`, `port_mappings`, `take_listens`,
-  `take_changed_dirs`, console ops (`open`/`read`/`read_run*`/`write`/`resize`/`close`/
+  `set_track_changed_dirs`, `take_changed_dirs`, `restore_kills`, console ops (`open`/`read`/`read_run*`/`write`/`resize`/`close`/
   `foreground*`/`cwd`/`password_input`), crate-internal `store_changed` and `truncate_host_object`.
 - Sysctls/procfs: `threads-max`, `pid_max`, `ns_last_pid`, `/proc/<pid>/task/<tid>/children`.
 
@@ -76,8 +76,9 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 
 - Guest threads run 1:1 on host pthreads; exited threads return to `task::pool` (<= 8 idle, 5 s) and engine `Cpu`s to spare list (<= 8).
 - `thread_main` wraps `run` in `catch_unwind` (calling `kernel::done()` after; uncaught panics abort). Under BKL at start, `run` sets `CURRENT`, records `clock`/`cpu_base`/`host_tid`/`ctxt_base`, runs `sched::host_started` (re-applying nice, ioprio with reset on reuse, cgroup-clamped affinity if restricted/reused), builds `Fast`, and attaches Tier 1 `Dbt` unlocked.
-- `Machine::cpu_time_ns` saturating-adds `Kernel.cpu.total_ns` and live tasks' `cpu_ns` under BKL without `/proc` (excludes UI/timer CPU; exit panics may skip credit, so compare deltas).
-- `Machine::rootfs_stats` resolves paths under one BKL via `resolve_mountpoint` (`Offline::HostStat`, keeping mount expiry): `Some(Stat)` for store/overlay, `None` for `ENOENT`/`ENOTDIR`, `EOPNOTSUPP` for guest-only nodes.
+- `Machine::cpu_time_ns` (`guest_cpu_time_ns`) saturating-adds `Kernel.cpu.total_ns` and live tasks' `cpu_ns` under BKL without `/proc` (excludes UI/timer CPU; exit panics may skip credit, so compare deltas).
+- `Machine::rootfs_stats` (`sample_rootfs_stats`) resolves paths under one BKL via `resolve_mountpoint` (`Offline::HostStat`, keeping mount expiry): `Some(Stat)` for store/overlay, `None` for `ENOENT`/`ENOTDIR`, `EOPNOTSUPP` for guest-only nodes.
+- `Machine::set_track_changed_dirs(track)` enables or disables (and clears) store changed-directory recording under BKL. `Machine::poll(track_changed_dirs, stat_paths) -> Option<HostPoll>` samples under one BKL hold (`bug::host_call`): drains `changed_dirs` when `track_changed_dirs` (else disables/clears tracking), optionally runs `sample_rootfs_stats`, reads `live_processes` and `guest_cpu_time_ns`, and drains destructive event queues (`listens`, `kills`, `power`) last so a contained panic in VFS/store work does not lose queued events. `Machine::restore_kills` prepends a drained kill batch back onto `Kernel::kills` so failed JNI conversion does not drop kills.
 - `truncate_host_object` locks kernels sharing a store in `RUNNING` order (scoped threads keep TLS `HELD` distinct per kernel), runs `Mm::file_truncated` + `Mm::sync_except(None)` on affected `Mm`s, then `file.set_len(0)` before unlock.
 
 ### clone and clone3
@@ -144,20 +145,20 @@ process-wide calls (excluding `kernel/time`, `kernel/boot`, `kernel/signal`, `ke
 
 - Runs unlocked when `!traced`, `ivau_page == 0`, `!syscall_traced`, `!stepping`, and seccomp allows (off, vDSO clock stub, or `seccomp::always_allowed`):
   - `futex`: `WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET` (non-zero bitset, `FUTEX_CLOCK_REALTIME` on `WAIT_BITSET` only, 4 B-aligned writable page; `FUTEX_PRIVATE_FLAG` skips `shared_maps` lookup, non-private requires `!in_shared_map`).
-  - Scalar `read`/`write` on anon pipe (valid fd snapshot, 1 translated page), plus scalar `write` (64) and `writev` (66, `<= 8` iovecs, total `<= 4096` B stack-copied pre-gate) on writable fg PTY slave (`FastTtyFd`) when `fast_epoch`/`pipe_epoch` match, `!pipe_watched(watch_bit)`, `!stopped`, `!echoes_pending`, `!OLCUC`, `born == slave_vhangup`, `masters > 0`, and expanded output fits `OUTPUT_MAX` (signaling console `host_wake` only post-`FastPipeGate`). Kernel gate excludes BKL; per-pipe/per-`TtyOutput` try-lock serializes transfers. Edge/epoll watchers, exclusive gates, fasync, AIO polls, and unrestricted `FILE` waits disable for all pipes/PTYs; object-specific `FILE` waits (incl. `terminal::bridge`) set hashed bits so collisions fall back.
-  - `nanosleep`, `clock_nanosleep` (`REALTIME`/`MONOTONIC`/`BOOTTIME`, flags `0 | TIMER_ABSTIME`).
+  - Scalar `read`/`write` on anon pipe (valid fd snapshot, 1 translated page), plus scalar `write` (64) and `writev` (66, `<= 8` iovecs, total `<= 4096` B copied into `MaybeUninit<u8>` stack scratch pre-gate) on writable fg PTY slave (`FastTtyFd`) when `fast_epoch`/`pipe_epoch` match, `!pipe_watched(watch_bit)`, `!stopped`, `!echoes_pending`, `!OLCUC`, `born == slave_vhangup`, `masters > 0`, and expanded output fits `OUTPUT_MAX` (signaling console `host_wake` only post-`FastPipeGate`). Kernel gate excludes BKL; per-pipe/per-`TtyOutput` try-lock serializes transfers. Edge waiters, exclusive gates, fasync, AIO polls, and wildcard `FILE` waits disable for all pipes/PTYs (`u64::MAX`); object-specific `FILE` waits (incl. `terminal::bridge`) and watched epoll objects (`EpollWatches::{by_object, exclusive_objects}`) set hashed Bloom bits so unrelated epoll fds keep fast pipe/TTY I/O enabled while watched objects and collisions fall back.
+  - `nanosleep`, `clock_nanosleep` (`REALTIME`/`MONOTONIC`/`BOOTTIME`, flags `0 | TIMER_ABSTIME`; `read_timespec` uses a 16 B `MaybeUninit<u8>` stack buffer).
   - `clock_gettime` (host clocks + time-ns offsets, or own CPU clock by `ns_tid`), `clock_getres` (host clocks), `gettimeofday`.
   - `sched_yield` (clears `in_guest`, yields host thread, returns `LeftGuest`).
   - ID queries (`getpid`, `getppid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`) gated by `fast_epoch`.
-  - `newfstatat`/`statx`/`readlinkat`/`faccessat`/`faccessat2` if `fast_epoch` matches, root is `ROOT_MOUNT` store dir, `Cached::usable`, non-empty abs or `AT_FDCWD`-rel path staying in metadata cache across no other mount, and `cred.in_init_user_ns()`: stat/readlink enforce `CachedCred::can_search` with `eaccess_cred` on traversed dirs (falling back on non-owner ACLs/group-dependent modes); `faccessat*` use `eaccess_cred` (`AT_EACCESS`) else `access_cred = for_access()`, falling back if `!searches_all()`.
+  - `newfstatat`/`statx`/`readlinkat`/`faccessat`/`faccessat2` if `fast_epoch` matches, root is `ROOT_MOUNT` store dir, `Cached::usable`, non-empty abs or `AT_FDCWD`-rel path (read into `&mut [MaybeUninit<u8>; PATH_MAX]` without stack zero-fill; `readlinkat` tries a 256 B fast output buffer before falling back to `PATH_MAX`) staying in metadata cache across no other mount, and `cred.in_init_user_ns()`: stat/readlink enforce `CachedCred::can_search` with `eaccess_cred` on traversed dirs (falling back on non-owner ACLs/group-dependent modes); `faccessat*` use `eaccess_cred` (`AT_EACCESS`) else `access_cred = for_access()`, running for non-root credentials on owner and group-independent modes (falling back on non-owner ACLs or group-dependent modes).
 - Rebuilt under BKL when `fast_epoch` advances via `fast_changed` (`chdir`/`fchdir`/`chroot`, `set_fs`, `set_cred`, mount/detach changes, `setns`, `unshare(CLONE_NEWNS)`, `execve`, `setsid`, `setpgid`, `uid_map`/`gid_map` writes, live child reparenting). Fallbacks leave written guest memory intact; panics kill process.
 - Fast `futex` uses `Shared::futexes` sharded locks and flushes signals immediately. Early-woken timed waits (`futex` WAIT* with timeout, `nanosleep`, `clock_nanosleep`) pass `Expiry` via `TaskState::fast_sleep` to BKL fallback (untimed `futex` WAIT* omits it); `task::handle` clears `fast_sleep` unconditionally after `dispatch`.
 
 ### Waiting and waking
 
 - Host-fd waits use `Event::poll_with` (`ppoll` on `Event` + host fds); fd-less waits use `Event::wait` (`FUTEX_WAIT_PRIVATE`). Wall-clock `Expiry` recomputes `Instant` per pass for clock jumps; relative `CLOCK_BOOTTIME` sleeps count suspend time.
-- `block_for`: asserts 0 borrows, registers waiter if `interest != 0` (sorting `objects` for binary search), drops BKL, waits/polls (`EINTR` -> wake), relocks BKL, clears `Event` if signaled/error/still signaled, deregisters. `Machine::wait_deadline` uses TLS `EVENT` and lazily resolves `<= 1` `Option<wake::Object>` under the existing BKL only when blocking.
-- Wake requests buffer per thread in `PENDING` (ignored if `HELD == 0`). At BKL drop, `flush_wakeups` notifies `epoll_watches` and queues `signal_later` for matching channels or `FILE` waiters with `None`/matching object (firing post-unlock). Clock jumps signal task events directly.
+- `block_for`: asserts 0 borrows, registers waiter if `interest != 0` (`Wanted::from_slice` keeps 0–2 objects inline and sorts 3+ into `Many`, setting `pipe_watch_dirty` on push and removal when `interest & wake::FILE != 0 && wanted.affects_pipe_watch_mask()`), drops BKL, waits/polls (`EINTR` -> wake), relocks BKL, clears `Event` if signaled/error/still signaled, deregisters. `Machine::wait_deadline` uses TLS `EVENT` and lazily resolves `<= 1` `Option<wake::Object>` under the existing BKL only when blocking.
+- Wake requests buffer per thread in `PENDING` (ignored if `HELD == 0`). At BKL drop, `flush_wakeups` notifies `epoll_watches` and queues `signal_later` for matching channels or `FILE` waiters whose `Wanted` matches (`contains_any`, firing post-unlock). Clock jumps signal task events directly.
 - Registered objects: pipes, PTYs, eventfd, timerfd, inotify, signalfd, epoll, socket queues, mqueues, seccomp notifs, klog, FUSE conns, host consoles, AIO polls. SysV IPC, group `SIGCONT`, console close, and teardown wake all channels. Signals kick `Kicker` + signal `Event`; signals blocked everywhere request `wake::SIGNAL`.
 - `/proc/<pid>/stat` shows `S` while `Task::asleep()` (`sleeping && !event.is_signaled()`), turning `R` once signaled (pre-relock); host-fd/timeout wakes read `S` until relock; fast sleeps read `R` on return; `Cx::unlocked` reads `S` while unsignaled. Precedence: `Z` (incl. exited leader on process line), `t`, `T`, `S`/`R`.
 

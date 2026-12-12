@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: Android and Cargo release versions)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: per-file gpu/ rerun-if-changed, stamp+mtime guards skipping up-to-date CMake/Ninja/Zig builds, and SHA-256 content stamps in gpu/CMakeLists.txt)
 
 ## Responsibilities
 
@@ -54,11 +54,21 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   ignored by Git, and its contents are read through a Gradle file provider for configuration-cache
   tracking; both tasks declare the selected executable as an input.
 - `scripts/fetch-virglrenderer` checks the 1.3.0 source archive against its SHA-256. SDK CMake
-  3.22.1, Ninja, Python and patch build the Venus decoder in Cargo’s output directory. The static
+  3.22.1, Ninja, Python and patch build the Venus decoder in Cargo’s output directory. `build.rs`
+  emits `cargo:rerun-if-changed` for `gpu` and every sorted file under `gpu/`, skips CMake
+  reconfiguration when `.appine-cmake-stamp` (recording `ANDROID_NDK_HOME`) matches and `build.ninja`
+  is newer than `CMakeLists.txt`, `*.patch`, `build.rs` and `virglrenderer-1.3.0/src/venus/vkr_renderer.c`,
+  and skips `cmake --build` (Ninja) when `!needs_configure` and `libappine_venus.a` is newer than all
+  `gpu/` files and `build.ninja`. Inside `gpu/CMakeLists.txt`, a SHA-256 `.patch-stamp` over sorted
+  `vkr_*.c`/`vkr_*.h`, both patch files and `vkr_device_object.{py,json}` skips copying, patching and
+  code generation when unchanged, and `config.h` is rewritten only when its content changes. The static
   archive and Android Vulkan, log and Hardware Buffer libraries link into `libappine.so`.
 - On an Android target `build.rs` asserts the libghostty-vt source (`build.zig` in
   `target/ghostty/libghostty-vt-1.0.0`, or `APPINE_GHOSTTY_SRC`) and the release's Zig packages
-  beside it (the same path with `-deps`), panics on any architecture but aarch64, and runs `$ZIG`
+  beside it (the same path with `-deps`), panics on any architecture but aarch64, and skips invoking
+  Zig when `include/ghostty/vt.h` exists, `.appine-zig-stamp` (recording `ZIG`, `src` and target)
+  matches, and `libghostty-vt.a` is newer than `LIB_VERSION`, `build.zig.zon`, `build.zig` and
+  `build.rs`. Otherwise it runs `$ZIG`
   (or `zig` on `PATH`) `build -Demit-lib-vt -Dcpu=baseline -Doptimize=ReleaseFast
   -Dtarget=aarch64-linux-android --system <deps>` into `OUT_DIR`, so Zig takes the packages from
   that directory and never fetches. Its global cache is the source's `.zig-global-cache`, beside
@@ -213,8 +223,10 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   `target/ghostty/libghostty-vt-*` lives inside Appine's repository, `build.rs` clears `GIT_DIR` /
   `GIT_WORK_TREE` and sets `GIT_CEILING_DIRECTORIES` to the canonical parent of the source tree so
   Appine's commits and release tags (e.g. `v1.1.0-3`) never leak into the Zig build.
-- `build.rs` reruns when the `gpu/` sources, `vt.c`, the source's `LIB_VERSION` or `build.zig.zon`,
-  `APPINE_GHOSTTY_SRC` or `ZIG` change, not for other libghostty-vt files or `ANDROID_NDK_HOME`.
+- `build.rs` reruns when `gpu/` or any file under it, `vt.c`, the source's `LIB_VERSION` or
+  `build.zig.zon`, `APPINE_GHOSTTY_SRC` or `ZIG` change, not for other libghostty-vt files or
+  `ANDROID_NDK_HOME` (though `.appine-cmake-stamp` detects a changed `ANDROID_NDK_HOME` when
+  `build.rs` does rerun).
 - vt.c's Wuffs header is found through the release's layout: the dependency named `wuffs` in
   `pkg/wuffs/build.zig.zon`, the dependency tarball's `<hash>` directories and the file
   `wuffs-v0.4.c`. An upgrade that changes any of them fails the build ("no Wuffs …" or no hash)

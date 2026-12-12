@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; confirmed bugs and debts recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: lossless condensation under the 2026-11-26 baseline)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: lock-free Tab::frame_dirty skip, Mutex<bool> COMPRESSOR retry, reset_prompt_state/tmux_started fixes, and appine_vt_snapshot_committed)
 
 ## Responsibilities
 
@@ -25,13 +25,13 @@ and the activity to `android/terminal`.
 
 | Owner | State |
 | --- | --- |
-| `TABS`, `Tab` | Mutex-guarded `BTreeMap<jlong, Arc<Tab>>`; per-tab ID, kernel handle, console #, separate terminal/render mutexes, atomic `dirty`, `frame_waiting`/`frame_gate` priority handoff, lock-free `last_output_ms`. |
+| `TABS`, `Tab` | Mutex-guarded `BTreeMap<jlong, Arc<Tab>>`; per-tab ID, kernel handle, console #, separate terminal/render mutexes, atomic `dirty`, atomic `frame_dirty` (lock-free clean-frame skip), `frame_waiting`/`frame_gate` priority handoff, lock-free `last_output_ms`. |
 | `Term`, `TermGuard` | Opaque `AppineVt` ptr + optional Rust fallback title; `Tab::term()` returns guard checking compression on drop. |
 | `AppineVt` | Ghostty terminal, geometry, encoders/events, reply/text/search buffers, gesture/selection/output refs, hold/password/resize/prompt/timing state, OSC/DCS scanners, effects, compression/save flags. |
 | `Render`, `AppineVtRender` | Ghostty render state, row/cell/image iterators, frame/extras/grapheme buffers, search marks, placement list (generation/validity), locked `FrameSnap`. |
 | `AppineVtEffects`, `RawEffects`, `Effects` | C struct + Rust C-layout mirror borrowing payload buffers; `Term::take_effects` copies into owned Rust values incl. ordered `StatusReport`s. |
 | `PromptState`, `PumpRead`, `FallbackTracker` | Locked prompt sample; data/timeout with effects, title, newline flags; pump-local PGID/timing, explicit-title flag, probe index. |
-| `COMPRESS`, `Due` | Handle-keyed schedule (next step + original scheduling time), served by one lazy worker + condvar. |
+| `COMPRESS`, `COMPRESSOR`, `Due` | Handle-keyed schedule (next step + original scheduling time), served by one lazy worker + condvar; `COMPRESSOR` (`Mutex<bool>`) retries spawn if a prior attempt failed. |
 
 ## Public entry points
 
@@ -111,7 +111,7 @@ The 7 B status header holds state, kind, signed progress, 1 B ID/title lengths, 
 
 ### Tmux and report expiry
 
-The first write chunk completing DCS prefix `1000p` arms `tmux_control` and appends one CR if reply space exists (even if string ends in same read); `tmux -CC` detaches on empty command, leaving session running. Only ST end sets `tmux_detached` (C accepts ST_ESC/ST_C1, though after this header 0x9C is payload so normal ST reports at ESC); CAN/SUB or app cancel suppresses notice. Other DCS (DECRQSS, XTGETTCAP, tmux passthrough) cost 2 stops. Service shows yellow `[appine]` `tmux attach` notice unless on alternate (no retry).
+The first write chunk completing DCS prefix `1000p` calls `tmux_started`, which reserves 1 byte in `vt->replies` before arming `tmux_control` and appending CR (even if string ends in same read; reservation failure returns early without arming); `tmux -CC` detaches on empty command, leaving session running. Only ST end sets `tmux_detached` (C accepts ST_ESC/ST_C1, though after this header 0x9C is payload so normal ST reports at ESC); CAN/SUB or app cancel suppresses notice. Other DCS (DECRQSS, XTGETTCAP, tmux passthrough) cost 2 stops. Service shows yellow `[appine]` `tmux attach` notice unless on alternate (no retry).
 
 Progress/status sets `reported_since_prompt`. At command end or primary semantic prompt start, `expire_reports` sets progress to removal and tries appending transient expiry even without a timer (keeping expiry pending if alloc fails); later reports in that read replace progress or follow marker. On data with progress/queued statuses, pump records sampled fg PGID; a later report-free **data** read seeing a different/missing PGID fires `onForeground` once (timeouts skip comparison). Kotlin expires progress and working/blocked/idle statuses; done/error survive until seen; shell exit or explicit reset clears all.
 
@@ -152,8 +152,10 @@ timer exists. D expires reports, drops the resumed row and records elapsed whole
 and optional exit code only with a start time. A primary-kind prompt-start event (A/N/P
 according to `k`, primary by default) expires reports and abandons any timer. A redraw can
 therefore produce D without completion. Only the last marked completion per read is delivered.
-Resize, clear, reset and message do not update `was_at_prompt`. Old edited ash profiles using
-OSC 133 I without the LF option can mistake background output for departure from a prompt.
+`reset_prompt_state` (invoked by both `on_reset` RIS and `appine_vt_reset`) clears `command_start`
+and `was_at_prompt` alongside prompt/LF tracking; resize, clear and message do not update
+`was_at_prompt`. Old edited ash profiles using OSC 133 I without the LF option can mistake
+background output for departure from a prompt.
 
 `atPrompt` queries Ghostty for a cursor in a marked prompt or its input on primary. For a
 live tab `busy` returns false there, then true on alternate or in FULL away from a prompt.
@@ -188,7 +190,7 @@ Shells that fail to redraw can lose visible input until the next prompt.
 
 Only a changed grid sets `resize_pending` and zeros `resize_output_at`; each nonempty feed refreshes it. Frame begin clears pending only after a feed, ≥32 ms quiet, successful `VT_GROUND` (incl. UTF-8 state), and clear host hold. Frame bit 7 = pending **or** held. Height-shrink preview has a 200 ms cap even without output; resize/SIGWINCH never wait, and later redraws can follow a quiet gap.
 
-`frame` clears `dirty` before capture. Under render then term lock, `appine_vt_frame_begin` samples state, images, animation, search, and headers; `appine_vt_frame_end` finishes deferred styles and encodes rows under render alone. JNI unlocks render before wrapping the direct buffer (main must consume it before the next frame). Mode 2026's `on_render_hold` records only `held`/`held_since` without touching `GhosttyRenderState` (leaving terminal dirty flags intact); while held, `frame_begin` freezes `render->state` (setting `skip_rows` only if dimensions mismatch) so post-`CSI ? 2026 l` updates incrementally. Begin forces >1 s holds off.
+`frame` swaps `frame_dirty` to false lock-free first and returns null without locking `render` or `term` when `full == 0` and `frame_dirty` was false; `frame_dirty` starts true and is armed under `Tab.term` by every terminal- or viewport-mutating JNI path (`feed`, `setCursor`, `setTheme`, `print`, `passwordInput`, `resize`, `scroll`, `jumpPrompt`, `gesture*`, `mouse*`, `select*`, `search*`, `clear`, `reset`, successful `message`, `dropImages`). Otherwise `frame` clears `dirty` before capture. Under render then term lock, `appine_vt_frame_begin` samples state, images, animation, search, and headers; `appine_vt_frame_end` finishes deferred styles and encodes rows under render alone. While `render` is held, `vt.rs` inspects header flags bits 6–7 (`FLAG_SEARCH_PENDING | FLAG_OUTPUT_PENDING`) and `animation_ms` and re-arms `frame_dirty` if either is nonzero (or on any capture/buffer failure). JNI unlocks render before wrapping the direct buffer (main must consume it before the next frame). Mode 2026's `on_render_hold` records only `held`/`held_since` without touching `GhosttyRenderState` (leaving terminal dirty flags intact); while held, `frame_begin` freezes `render->state` and skips image/search updates (setting `FLAG_SKIP_ROWS` only if dimensions mismatch) so post-`CSI ? 2026 l` updates incrementally. Begin forces >1 s holds off.
 
 ### App messages, clear and reset
 
@@ -230,7 +232,7 @@ The service trims background images after 60 s without UI or on memory pressure,
 
 `changed` invalidates `transcribed` and `snapshot` on feed, resize, own writes, and explicit reset (independent of `dirty`). `transcript` formats primary's trailing plain text (`TRANSCRIPT_MAX_UTF16` = 256 Ki UTF-16 code units in C before JNI; tries tail selection first on deep scrollback so cold pages stay compressed, falling back to full history for sparse lines) with soft wraps joined and trailing blanks trimmed. Empty screen -> `""`; alternate/unchanged/failed -> null; Kotlin caches on service worker (avoiding decompressing cold pages).
 
-Binary snapshots capture both screens, history, images, colours, modes, title, and parser continuation. From `SNAPSHOT_STALE`, mark touched and set `NONE` before encoding; success at **≤16 MiB** sets `TAKEN`, and Rust copies to Java after unlock before freeing. Subsequent unchanged calls or missing tabs return null (keep previous file). Failure (incl. unfinished sequence >**64 KiB** continuation cap) or >16 MiB returns empty (drop saved ref); `NONE` returns empty without retry until invalidation.
+Binary snapshots capture both screens, history, images, colours, modes, title, and parser continuation. `changed()` increments `snapshot_seq` alongside marking `SNAPSHOT_STALE`. From `SNAPSHOT_STALE`, `appine_vt_snapshot` records `*seq = vt->snapshot_seq`, marks touched and sets `NONE` before encoding; success at **≤16 MiB** leaves `SNAPSHOT_STALE` (returning 1), and Rust copies to a JNI `byte[]` after unlock, frees the native buffer, and calls `appine_vt_snapshot_committed(vt, seq)` only if the `byte[]` is non-null, promoting `SNAPSHOT_STALE -> SNAPSHOT_TAKEN` only when `snapshot_seq` still matches. Subsequent unchanged calls or missing tabs return null (keep previous file). Failure (incl. unfinished sequence >**64 KiB** continuation cap) or >16 MiB returns empty (drop saved ref); `NONE` returns empty without retry until invalidation.
 
 `Tabs` stores content-addressed deflated bytes gated on library version (no cross-version ABI promise; historical Mac full-colour sample ~1.5 MB, ~1 ms encode, ~3 ms decode; Kotlin caps inflation at 16 MiB). Native restore enables compressed history and sets 32 MiB/screen image limit **on decoder before decode**, then frees it; on native failure Kotlin logs and can replay saved transcript into a fresh terminal.
 
@@ -284,10 +286,7 @@ Binary snapshots capture both screens, history, images, colours, modes, title, a
 - ENQ, CSI 21 t (title), CSI 8 t (resize), and DECRQCRA go unanswered (Ghostty defaults); XTCHECKSUM is ignored with reporting off. OSC 5522 reads are refused and Kitty paste events unavailable (wiring sync reads would also require classifying multiline IME commits as text, not clipboard pastes).
 - Unused Ghostty surfaces: VT/HTML formatting with colours/OSC 8, memory/processing-error queries, OSC 133 command/error text, KAM (mode 2), standalone parsers/encoders, WASM/JSON helpers, X11 colour names, stepped snapshot decode, macOS Option-as-Alt, manual title/dir setters (local cwd comes from kernel); unset hooks/limits: OSC 7, resize pulling scrollback rows, APC limits, `getrandom` callback.
 - Missing embedding features: visibility control (mode 2033 reports all tabs visible), native password flag, Kitty DnD (OSC 72), OSC 66/99/hierarchical contexts, full tmux control mode (without Oniguruma, can detach but not show tmux windows/tabs).
-- If first compressor spawn fails, the error is logged and `Once` completes, leaving idle passes with no worker (`compressAll` still works).
-- Snapshot encode marks `TAKEN` before JNI allocates `byte[]` or `Tabs.writeSnapshot` writes; allocation/write failure prevents retry until next change (restore falls back to transcript).
-- `on_reset` (RIS) and `appine_vt_reset` clear prompt tracking without clearing `command_start`, and explicit reset leaves `was_at_prompt` intact (a later `D` can span a reset; first post-reset feed can infer pre-reset prompt departure).
-- `tmux_started` arms `tmux_control` before reserving the CR reply, so reservation failure leaves detach armed without queuing CR.
+- `appine_vt_snapshot_committed` marks `TAKEN` after JNI `byte[]` copy succeeds, before Kotlin's `Tabs.writeSnapshot` writes the file; a disk write failure still prevents retry until next terminal change (restore falls back to transcript).
 - `appine_vt_message` returns true on primary even on a 1-row grid or outside scrolling margins (where Ghostty ignores `IL`).
 - Ash's bg-output wrapper checks only `osc_open`/`dcs_open`, so unfinished CSI, APC, or UTF-8 can be interrupted by synthetic prompt marks.
 

@@ -21,6 +21,11 @@ static inline unsigned prof_set_base(uint64_t head_pc, unsigned tag)
     return trace_key_hash(tagged(head_pc, tag)) & (TRACE_PROF_SLOTS - TRACE_PROF_ASSOC);
 }
 
+static inline void prof_mark_used(struct appine_dbt *d, unsigned slot)
+{
+    d->prof_used[slot >> 6] |= UINT64_C(1) << (slot & 63);
+}
+
 static bool trace_is_rejected(const struct appine_dbt *d, uint64_t key)
 {
     if (!d->reject_dirty)
@@ -95,16 +100,24 @@ void dbt_trace_free(struct appine_dbt *d)
     d->prof = NULL;
     atomic_store_explicit(&d->prof_tramps, 0, memory_order_relaxed);
     d->prof_evict = 0;
-    d->prof_dirty = false;
+    memset(d->prof_used, 0, sizeof(d->prof_used));
     d->reject_dirty = false;
     d->prewarm_next_slot = 0;
 }
 
 static void prof_clear_state_locked(struct appine_dbt *d)
 {
-    if (d->prof && d->prof_dirty)
-        memset(d->prof, 0, TRACE_PROF_SLOTS * sizeof(*d->prof));
-    d->prof_dirty = false;
+    if (d->prof) {
+        for (unsigned w = 0; w < TRACE_PROF_SLOTS / 64; w++) {
+            for (uint64_t bits = d->prof_used[w]; bits; bits &= bits - 1) {
+                unsigned i = w * 64 + (unsigned)__builtin_ctzll(bits);
+                d->prof[i] = (struct trace_prof){0};
+            }
+            d->prof_used[w] = 0;
+        }
+    } else {
+        memset(d->prof_used, 0, sizeof(d->prof_used));
+    }
     d->prof_evict = 0;
     if (d->reject_dirty) {
         memset(d->trace_reject, 0, sizeof(d->trace_reject));
@@ -156,21 +169,28 @@ void dbt_trace_on_move(struct appine_dbt *d, const struct block *b, struct block
 }
 
 static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint32_t *final_target,
-                               bool relink_branches);
+                               bool relink_branches, struct syncs *shared_sync);
 
 void dbt_trace_prepare_pool(struct appine_dbt *d)
 {
     /* Disarm any armed profiling trampolines before pooling so old slots cannot fire in the next
      * address space (no threads are attached during appine_dbt_free), while preserving live tag-0
-     * traces so dbt_recheck can reuse them across warm sessions. */
-    if (d->prof && d->prof_dirty) {
-        for (unsigned i = 0; i < TRACE_PROF_SLOTS; i++) {
-            struct trace_prof *pr = &d->prof[i];
-            if (pr->state == TRACE_PROF_ARMED && pr->tramp && pr->orig_target) {
-                uint32_t *cur = find_live_code_exact(d, pr->head_pc, pr->tag);
-                prof_repatch_sites(d, pr, cur ? cur : pr->orig_target, true);
+     * traces so dbt_recheck can reuse them across warm sessions. Batch all relinked branch icache
+     * syncs across armed slots through one shared syncs list. */
+    if (d->prof) {
+        struct syncs br_sync = {.n = 0};
+        for (unsigned w = 0; w < TRACE_PROF_SLOTS / 64; w++) {
+            for (uint64_t bits = d->prof_used[w]; bits; bits &= bits - 1) {
+                unsigned i = w * 64 + (unsigned)__builtin_ctzll(bits);
+                struct trace_prof *pr = &d->prof[i];
+                if (pr->state == TRACE_PROF_ARMED && pr->tramp && pr->orig_target) {
+                    uint32_t *cur = find_live_code_exact(d, pr->head_pc, pr->tag);
+                    prof_repatch_sites(d, pr, cur ? cur : pr->orig_target, true, &br_sync);
+                }
             }
         }
+        if (br_sync.n)
+            dbt_sync_all(d, &br_sync);
     }
     prof_clear_state_locked(d);
 }
@@ -178,19 +198,13 @@ void dbt_trace_prepare_pool(struct appine_dbt *d)
 static bool segs_match_mmu(const struct appine_mmu *mmu, const struct trace_seg *segs,
                            unsigned nsegs, const uint32_t *words)
 {
-    uint64_t cached_page = 1;
-    const uint32_t *host = NULL;
+    struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     for (unsigned i = 0; i < nsegs; i++) {
         const struct trace_seg *s = &segs[i];
-        uint64_t page = s->pc & ~PAGE_MASK;
-        if (page != cached_page) {
-            cached_page = page;
-            host = appine_mmu_translate(mmu, page, APPINE_PROT_EXEC);
-        }
+        const uint8_t *host = dbt_exec_span_at(mmu, s->pc, &view, NULL);
         if (!host)
             return false;
-        unsigned off = (unsigned)((s->pc & PAGE_MASK) / 4);
-        if (memcmp(host + off, words + s->word_off, (size_t)s->nguest * 4) != 0)
+        if (memcmp(host, words + s->word_off, (size_t)s->nguest * 4) != 0)
             return false;
     }
     return true;
@@ -313,7 +327,7 @@ static bool prof_record_site(struct trace_prof *pr, uint32_t *site, uint32_t *br
 }
 
 static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint32_t *final_target,
-                               bool relink_branches)
+                               bool relink_branches, struct syncs *shared_sync)
 {
     if (!pr->tramp || !final_target)
         return;
@@ -321,7 +335,8 @@ static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint
      * Cold slot evictions skip branch relinking to avoid synchronous DSB+ISB storms; hot trace
      * publication and rejection restore direct conditional branches in one batched sync. */
     bool can_relink = relink_branches && __atomic_load_n(&d->nthreads, __ATOMIC_RELAXED) <= 1;
-    struct syncs br_sync = {.n = 0};
+    struct syncs local_sync = {.n = 0};
+    struct syncs *br_sync = shared_sync ? shared_sync : &local_sync;
     for (unsigned i = 0; i < pr->nsites; i++) {
         uint32_t *site = pr->sites[i];
         if (!site || site == final_target)
@@ -333,12 +348,15 @@ static void prof_repatch_sites(struct appine_dbt *d, struct trace_prof *pr, uint
             dbt_publish_link(d, site);
             uint32_t *br = pr->branches[i];
             if (can_relink && br && (branch_points_to(br, site) || branch_points_to(br, pr->tramp)) &&
-                dbt_relink_word(d, br, final_target))
-                dbt_sync_add(&br_sync, br, br + 1);
+                dbt_relink_word(d, br, final_target)) {
+                if (br_sync->n == sizeof(br_sync->start) / sizeof(br_sync->start[0]))
+                    dbt_sync_all(d, br_sync);
+                dbt_sync_add(br_sync, br, br + 1);
+            }
         }
     }
-    if (br_sync.n)
-        dbt_sync_all(d, &br_sync);
+    if (!shared_sync && local_sync.n)
+        dbt_sync_all(d, &local_sync);
     if (final_target != pr->tramp) {
         dbt_patch_stub(d, pr->tramp, enc_b((intptr_t)final_target - (intptr_t)pr->tramp), false);
         dbt_publish_link(d, pr->tramp);
@@ -353,7 +371,7 @@ static void disarm_tramp_locked(struct appine_dbt *d, uint32_t *tramp, unsigned 
     if (d->prof && slot < TRACE_PROF_SLOTS) {
         struct trace_prof *pr = &d->prof[slot];
         if (pr->state != TRACE_PROF_UNUSED && pr->tramp) {
-            prof_repatch_sites(d, pr, final_target, relink_branches);
+            prof_repatch_sites(d, pr, final_target, relink_branches, NULL);
             pr->state = TRACE_PROF_DONE;
             if (pr->tramp == tramp)
                 return;
@@ -586,7 +604,7 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
         .state = TRACE_PROF_ARMED,
         .nsites = 0,
     };
-    d->prof_dirty = true;
+    prof_mark_used(d, slot);
     prof_record_site(&d->prof[slot], site, branch);
     atomic_store_explicit(&d->prof_tramps, tramps + 1, memory_order_relaxed);
     return tramp;
@@ -2093,7 +2111,7 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
         } else {
             d->prof[slot].state = TRACE_PROF_RECORDING;
         }
-        d->prof_dirty = true;
+        prof_mark_used(d, slot);
     }
     generation = d->generation;
     inval_seq = atomic_load_explicit(&d->inval_seq, memory_order_acquire);

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full refresh: 16 adversarial claims checked by independent verifier — 16 confirmed, 0 partial, 0 refuted; 6 confirmed bugs/debt items recorded below)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: moved forward listmount u64::MAX cursor wraparound to Invariants and gotchas as intentional Linux 6.12 parity)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Mounts::children-indexed Vfs::mounted lookup and Rc::as_ptr-deduplicated fds.files() scan in writers)
 
 ## Responsibilities
 
@@ -165,7 +165,8 @@ mode/uid/gid stay); updates `sb_flags`. Bind remount checks `writers` when setti
 | Full remount / `CMD_RECONFIGURE`, effective sb rw → ro | `sb_busy` finds writer or deleted holder on `dev` (attached or detached). |
 | `mount_setattr` sets `RDONLY` | After lock checks, `writers` contains any target turning ro. |
 
-`writers` scans writable descriptions in task fd tables and loop backings: non-memfd (`!seals`)
+`writers` scans writable descriptions in `Rc::as_ptr`-deduplicated task fd tables (iterating
+`fds.files()`) and loop backings: non-memfd (`!seals`)
 `Regular`, `Proc`, and `Fuse` handles (excluding `O_PATH`, specials, and mappings alone). `sb_busy`
 checks `writers` on `dev`, then deleted holders across open files, Unix in-flight files, loop
 backings, task roots/cwds, distinct mms, and task-group store/overlay executables (non-memfd store
@@ -385,7 +386,9 @@ namespaces.
   edits). `update_mount` masks `ms::PER_MOUNT` and debug-asserts stable `id`/`parent()`. `list`
   order is mountinfo order; `point.is_none()` identifies a namespace root.
 - Existing refs can traverse detached entries even when attached-root or `check_mnt` fails.
-  `mounted` prefers latest attached then detached, building a point map after 8 lifts. Static
+  `mounted` indexes direct children via `Mounts::children` (O(1) on childless mounts, scanning
+  attached in reverse then detached in reverse via `partition_point` to preserve latest-attached-
+  then-detached precedence), building a point map after 8 lifts. Static
   `Index` builds once per propagation/unmount pass.
 - `mounts_changed_ns` rebuilds `Vfs::cached` and `Vfs::expiring`, then increments/wakes each
   distinct live non-anon namespace per call (counters start at 1; `pivot_root` calls it 3 times).

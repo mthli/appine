@@ -284,10 +284,10 @@ internal object SearchExtraKeys {
             KeyEvent.KEYCODE_DPAD_UP -> SearchExtraKeyResult.Step(older = true)
             KeyEvent.KEYCODE_DPAD_DOWN -> SearchExtraKeyResult.Step(older = false)
             KeyEvent.KEYCODE_DPAD_LEFT -> moveCursor(state, shift) { anchor, cursor, _ ->
-                if (!shift && anchor != cursor) minOf(anchor, cursor) else (cursor - 1).coerceAtLeast(0)
+                if (!shift && anchor != cursor) minOf(anchor, cursor) else prevCodePoint(state.text, cursor)
             }
-            KeyEvent.KEYCODE_DPAD_RIGHT -> moveCursor(state, shift) { anchor, cursor, length ->
-                if (!shift && anchor != cursor) maxOf(anchor, cursor) else (cursor + 1).coerceAtMost(length)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> moveCursor(state, shift) { anchor, cursor, _ ->
+                if (!shift && anchor != cursor) maxOf(anchor, cursor) else nextCodePoint(state.text, cursor)
             }
             KeyEvent.KEYCODE_MOVE_HOME -> moveCursor(state, shift) { _, _, _ -> 0 }
             KeyEvent.KEYCODE_MOVE_END -> moveCursor(state, shift) { _, _, length -> length }
@@ -356,10 +356,19 @@ internal object SearchExtraKeys {
         val hi = maxOf(anchor, cursor)
         return when {
             lo != hi -> SearchExtraKeyResult.Edit(lo, hi, "", lo, lo)
-            lo > 0 -> SearchExtraKeyResult.Edit(lo - 1, lo, "", lo - 1, lo - 1)
+            lo > 0 -> {
+                val start = prevCodePoint(state.text, lo)
+                SearchExtraKeyResult.Edit(start, lo, "", start, start)
+            }
             else -> SearchExtraKeyResult.Consume
         }
     }
+
+    private fun prevCodePoint(text: String, index: Int): Int =
+        if (index <= 0) 0 else Character.offsetByCodePoints(text, index, -1)
+
+    private fun nextCodePoint(text: String, index: Int): Int =
+        if (index >= text.length) text.length else Character.offsetByCodePoints(text, index, 1)
 
     private fun normalizedSelection(state: SearchEditState): Pair<Int, Int> {
         val length = state.text.length

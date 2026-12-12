@@ -33,9 +33,9 @@ use appine_kernel::{
     BackupValidationError, ExitStatus, HostRoute, Machine, MachineOptions, Power, Stdio, Tier,
 };
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JObject, JObjectArray, JString};
+use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{
-    jboolean, jbooleanArray, jbyteArray, jint, jlong, jlongArray, jobjectArray, jstring,
+    jboolean, jbooleanArray, jbyteArray, jint, jlong, jlongArray, jobject, jobjectArray, jstring,
 };
 
 /// Runs the body of a JNI function. A panic in it (a kernel-layer bug outside the calls the kernel
@@ -371,6 +371,10 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_storeWriteFile<'l>(
         let Ok(data) = env.convert_byte_array(&data) else {
             return;
         };
+        let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
+            throw(&mut env, format!("cannot write {path}: invalid uid/gid"));
+            return;
+        };
         let r = with_store_session(session, |s| {
             appine_kernel::write_file_in(
                 s,
@@ -378,8 +382,8 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_storeWriteFile<'l>(
                 &data,
                 mode as u32,
                 overwrite != 0,
-                uid as u32,
-                gid as u32,
+                uid,
+                gid,
             )
         });
         if let Err(e) = r {
@@ -424,14 +428,18 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_writeFile<'l>(
         let Ok(data) = env.convert_byte_array(&data) else {
             return;
         };
+        let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
+            throw(&mut env, format!("cannot write {path}: invalid uid/gid"));
+            return;
+        };
         let r = appine_kernel::write_file(
             store.as_ref(),
             &path,
             &data,
             mode as u32,
             overwrite != 0,
-            uid as u32,
-            gid as u32,
+            uid,
+            gid,
         );
         if let Err(e) = r {
             throw(&mut env, format!("cannot write {path}: {e}"));
@@ -797,12 +805,16 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseImport<'l>(
         ) else {
             return std::ptr::null_mut();
         };
+        let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
+            browse_error(&mut env, &format!("import {name} into"), &home, Errno::EINVAL);
+            return std::ptr::null_mut();
+        };
         let r = appine_kernel::browse_changing(store.as_ref(), |s, changes| {
             browse::import_file(
                 s,
                 &browse::decode_path(&home),
                 name.as_bytes(),
-                (uid as u32, gid as u32),
+                (uid, gid),
                 |file| {
                     env.call_method(&writer, "accept", "(I)V", &[file.as_raw_fd().into()])
                         .map(drop)
@@ -850,6 +862,10 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseCreate<'l>(
         ) else {
             return std::ptr::null_mut();
         };
+        let (Ok(uid), Ok(gid)) = (u32::try_from(uid), u32::try_from(gid)) else {
+            browse_error(&mut env, "create in", &dir, Errno::EINVAL);
+            return std::ptr::null_mut();
+        };
         let r = appine_kernel::browse_changing(store.as_ref(), |s, changes| {
             browse::create(
                 s,
@@ -857,7 +873,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_browseCreate<'l>(
                 &browse::decode_path(&dir),
                 name.as_bytes(),
                 directory != 0,
-                (uid as u32, gid as u32),
+                (uid, gid),
                 changes,
             )
         });
@@ -1308,6 +1324,9 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_read<'l>(
         let Some(m) = machine(handle) else {
             return -1;
         };
+        if len <= 0 {
+            return 0;
+        }
         let mut buf = vec![0u8; len as usize];
         match m.read_console(console as u32, &mut buf) {
             Ok(n) => {
@@ -1455,6 +1474,81 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_portMappings(
     })
 }
 
+const LOGIN_RULE_PATHS: &[&[u8]] = &[
+    b"/etc",
+    b"/etc/passwd",
+    b"/etc/group",
+    b"/etc/shadow",
+    b"/var/lib/appine/admins",
+];
+
+fn format_listens(events: &[appine_kernel::ListenEvent]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| {
+            let bind = if e.dual_stack {
+                "*".into()
+            } else {
+                e.address.to_string()
+            };
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                e.port, e.host_port, bind, e.interface, e.comm
+            )
+        })
+        .collect()
+}
+
+fn format_kills(kills: &[appine_kernel::KillReport]) -> Vec<String> {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r', '\u{1e}'], " ");
+    kills
+        .iter()
+        .map(|k| {
+            let console = k.console.map_or(-1, i64::from);
+            let tail = match &k.reason {
+                appine_kernel::KillReason::Bug { report, log, stubs } => {
+                    let join = |lines: &[String]| {
+                        lines
+                            .iter()
+                            .map(|l| clean(l))
+                            .collect::<Vec<_>>()
+                            .join("\u{1e}")
+                    };
+                    format!("bug\t{}\t{}\t{}", clean(report), join(log), join(stubs))
+                }
+                appine_kernel::KillReason::OutOfMemory {
+                    cgroup,
+                    used,
+                    limit,
+                } => format!(
+                    "oom\t{}\t{used}\t{limit}",
+                    clean(cgroup.as_deref().unwrap_or(""))
+                ),
+            };
+            format!("{console}\t{}\t{}\t{tail}", k.pid, clean(&k.comm))
+        })
+        .collect()
+}
+
+fn encode_power(power: Option<Power>) -> jint {
+    match power {
+        None => 0,
+        Some(Power::Reboot) => 1,
+        Some(Power::Halt) => 2,
+        Some(Power::PowerOff) => 3,
+    }
+}
+
+fn encode_rule_stats(stats: Vec<Option<appine_kernel::vfs::store::Stat>>) -> Vec<jlong> {
+    stats
+        .into_iter()
+        .flat_map(|stat| match stat {
+            Some(s) => [s.ino as jlong, s.size as jlong, s.mtime_ns, s.ctime_ns],
+            None => [0; 4],
+        })
+        .collect()
+}
+
 /// Drains first listens as tab-separated guest port, host port, bind IP (or `*` for a dual-stack
 /// wildcard), bound interface index and process name. The final field may contain tabs.
 #[unsafe(no_mangle)]
@@ -1464,22 +1558,10 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeListens<'l>(
     handle: jlong,
 ) -> jobjectArray {
     guarded!("Native.takeListens", std::ptr::null_mut(), {
-        let lines: Vec<String> = machine(handle)
+        let events = machine(handle)
             .map(|m| m.take_listens())
-            .unwrap_or_default()
-            .iter()
-            .map(|e| {
-                let bind = if e.dual_stack {
-                    "*".into()
-                } else {
-                    e.address.to_string()
-                };
-                format!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    e.port, e.host_port, bind, e.interface, e.comm
-                )
-            })
-            .collect();
+            .unwrap_or_default();
+        let lines = format_listens(&events);
         string_array(&mut env, &lines)
     })
 }
@@ -1497,37 +1579,16 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeKills<'l>(
     handle: jlong,
 ) -> jobjectArray {
     guarded!("Native.takeKills", std::ptr::null_mut(), {
-        let clean = |s: &str| s.replace(['\t', '\n', '\r', '\u{1e}'], " ");
-        let lines: Vec<String> = machine(handle)
-            .map(|m| m.take_kills())
-            .unwrap_or_default()
-            .iter()
-            .map(|k| {
-                let console = k.console.map_or(-1, i64::from);
-                let tail = match &k.reason {
-                    appine_kernel::KillReason::Bug { report, log, stubs } => {
-                        let join = |lines: &[String]| {
-                            lines
-                                .iter()
-                                .map(|l| clean(l))
-                                .collect::<Vec<_>>()
-                                .join("\u{1e}")
-                        };
-                        format!("bug\t{}\t{}\t{}", clean(report), join(log), join(stubs))
-                    }
-                    appine_kernel::KillReason::OutOfMemory {
-                        cgroup,
-                        used,
-                        limit,
-                    } => format!(
-                        "oom\t{}\t{used}\t{limit}",
-                        clean(cgroup.as_deref().unwrap_or(""))
-                    ),
-                };
-                format!("{console}\t{}\t{}\t{tail}", k.pid, clean(&k.comm))
-            })
-            .collect();
-        string_array(&mut env, &lines)
+        let Some(m) = machine(handle) else {
+            return string_array(&mut env, &[]);
+        };
+        let kills = m.take_kills();
+        let lines = format_kills(&kills);
+        let array = string_array(&mut env, &lines);
+        if array.is_null() && !kills.is_empty() {
+            m.restore_kills(kills);
+        }
+        array
     })
 }
 
@@ -1563,12 +1624,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takePower<'l>(
     handle: jlong,
 ) -> jint {
     guarded!("Native.takePower", 0, {
-        match machine(handle).and_then(|m| m.take_power()) {
-            None => 0,
-            Some(Power::Reboot) => 1,
-            Some(Power::Halt) => 2,
-            Some(Power::PowerOff) => 3,
-        }
+        encode_power(machine(handle).and_then(|m| m.take_power()))
     })
 }
 
@@ -1607,24 +1663,27 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_loginRuleInputs<'l>(
     handle: jlong,
 ) -> jlongArray {
     guarded!("Native.loginRuleInputs", std::ptr::null_mut(), {
-        let paths: &[&[u8]] = &[
-            b"/etc",
-            b"/etc/passwd",
-            b"/etc/group",
-            b"/etc/shadow",
-            b"/var/lib/appine/admins",
-        ];
-        let Some(stats) = machine(handle).and_then(|m| m.rootfs_stats(paths).ok()) else {
+        let Some(stats) = machine(handle).and_then(|m| m.rootfs_stats(LOGIN_RULE_PATHS).ok())
+        else {
             return std::ptr::null_mut();
         };
-        let stamps: Vec<_> = stats
-            .into_iter()
-            .flat_map(|stat| match stat {
-                Some(s) => [s.ino as jlong, s.size as jlong, s.mtime_ns, s.ctime_ns],
-                None => [0; 4],
-            })
-            .collect();
+        let stamps = encode_rule_stats(stats);
         long_array(&env, &stamps)
+    })
+}
+
+/// Enables or disables changed-directory tracking in the running kernel's store.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_setTrackChangedDirs<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    track: jboolean,
+) {
+    guarded!("Native.setTrackChangedDirs", (), {
+        if let Some(m) = machine(handle) {
+            m.set_track_changed_dirs(track != 0);
+        }
     })
 }
 
@@ -1644,6 +1703,102 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_takeChangedDirs<'l>(
             .map(|d| browse::encode_path(d))
             .collect();
         string_array(&mut env, &dirs)
+    })
+}
+
+/// Moves a freshly allocated local JNI reference `raw` into `out[index]` and deletes the local
+/// reference. Returns `false` if `raw` is null or writing the slot failed.
+fn set_raw_object_slot(
+    env: &mut JNIEnv<'_>,
+    out: &JObjectArray<'_>,
+    index: i32,
+    raw: jobject,
+) -> bool {
+    if raw.is_null() {
+        return false;
+    }
+    // SAFETY: `raw` is a freshly allocated local JNI reference from `string_array` / `long_array`.
+    let obj = unsafe { JObject::from_raw(raw) };
+    let set = env.set_object_array_element(out, index, &obj);
+    let _ = env.delete_local_ref(obj);
+    set.is_ok()
+}
+
+/// Drains periodic poll events and samples kernel statistics under one BKL hold.
+/// Writes `[power, processes, cpuTime]` into `scalars` and returns a 4-element `Object[]` of
+/// `[listens, kills, changedDirs, loginRuleInputs]` (leaving empty/skipped slots null).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_Native_pollBatch<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+    track_changed_dirs: jboolean,
+    sample_login_rules: jboolean,
+    scalars: JLongArray<'l>,
+) -> jobjectArray {
+    guarded!("Native.pollBatch", std::ptr::null_mut(), {
+        let Some(m) = machine(handle) else {
+            return std::ptr::null_mut();
+        };
+        let stat_paths: &[&[u8]] = if sample_login_rules != 0 {
+            LOGIN_RULE_PATHS
+        } else {
+            &[]
+        };
+        let Some(batch) = m.poll(track_changed_dirs != 0, stat_paths) else {
+            return std::ptr::null_mut();
+        };
+        let build = || -> Option<jobjectArray> {
+            let scalar_vals = [
+                jlong::from(encode_power(batch.power)),
+                batch.processes as jlong,
+                batch.cpu_time_ns.min(jlong::MAX as u64) as jlong,
+            ];
+            env.set_long_array_region(&scalars, 0, &scalar_vals).ok()?;
+            let out = env
+                .new_object_array(4, "java/lang/Object", JObject::null())
+                .ok()?;
+            if !batch.listens.is_empty() {
+                let lines = format_listens(&batch.listens);
+                let arr = string_array(&mut env, &lines);
+                if !set_raw_object_slot(&mut env, &out, 0, arr as jobject) {
+                    return None;
+                }
+            }
+            if !batch.kills.is_empty() {
+                let lines = format_kills(&batch.kills);
+                let arr = string_array(&mut env, &lines);
+                if !set_raw_object_slot(&mut env, &out, 1, arr as jobject) {
+                    return None;
+                }
+            }
+            if !batch.changed_dirs.is_empty() {
+                let dirs: Vec<String> = batch
+                    .changed_dirs
+                    .iter()
+                    .map(|d| browse::encode_path(d))
+                    .collect();
+                let arr = string_array(&mut env, &dirs);
+                if !set_raw_object_slot(&mut env, &out, 2, arr as jobject) {
+                    return None;
+                }
+            }
+            if let Some(stats) = batch.stats {
+                let stamps = encode_rule_stats(stats);
+                let arr = long_array(&env, &stamps);
+                if !set_raw_object_slot(&mut env, &out, 3, arr as jobject) {
+                    return None;
+                }
+            }
+            Some(out.into_raw())
+        };
+        match build() {
+            Some(out) => out,
+            None => {
+                m.restore_kills(batch.kills);
+                std::ptr::null_mut()
+            }
+        }
     })
 }
 

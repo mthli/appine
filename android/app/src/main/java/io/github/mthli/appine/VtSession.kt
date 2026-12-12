@@ -30,10 +30,13 @@ internal class VtSession(
     private val pty: ConsolePty,
     private val machine: Long,
     private val events: Events,
+    private val resolveAutoLogin: (() -> String)? = null,
 ) {
 
     /** What the service hears about (main thread). */
     interface Events {
+        fun onStarted(session: VtSession) {}
+
         fun onTitleChanged(session: VtSession)
 
         /** A program rang the bell (BEL); several in one read of the console count once. */
@@ -110,9 +113,8 @@ internal class VtSession(
     val login: String get() = pty.login
 
     /**
-     * The account an `auto` login resolved to, found when the tab is first saved and kept, so a
-     * restored tab logs in as the same user even if the regular accounts change (only the
-     * service's worker thread uses it).
+     * The account an `auto` login resolved to, captured when the console starts so a restored tab
+     * logs in as the same user even if the regular accounts change before the first save.
      */
     @Volatile
     var resolvedLogin: String? = null
@@ -327,6 +329,9 @@ internal class VtSession(
     fun start(cols: Int, rows: Int, cellWidth: Int, cellHeight: Int) {
         if (started || released || hungUp.get()) return
         started = true
+        if (login == ConsolePty.LOGIN_AUTO && resolvedLogin == null) {
+            resolveAutoLogin?.let { resolvedLogin = it() }
+        }
         val error = try {
             pty.start(cols, rows)
             null
@@ -345,6 +350,7 @@ internal class VtSession(
             return
         }
         tab = t
+        events.onStarted(this)
         VtNative.setTheme(t, lightTheme)
         VtNative.setCursor(t, cursorStyle, cursorBlink)
         this.cols = cols

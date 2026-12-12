@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: fd-table epochs for anonymous pipe I/O and tmpfile adoption)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: O(1) FdTable::next_fd lowest-free tracking and OpenFile::store_dir shared directory snapshot)
 
 ## Responsibilities
 
@@ -36,11 +36,14 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 ## Key types
 
-- `FdTable` — slots (`FileRef` and `cloexec`), reserved fds and `holds_locks`. Its `pipe_epoch`
+- `FdTable` — slots (`FileRef` and `cloexec`), reserved fds, `next_fd: usize` (guaranteed lower
+  bound on the lowest free fd for O(1) amortized allocation), and `holds_locks`. Its `pipe_epoch`
   changes when a pipe slot is installed, replaced or removed. A copied table gets its own epoch.
   `fast_pipes` snapshots anonymous pipe descriptors below 1024 as `FastPipeFd` entries carrying a
   weak pipe reference, access modes and a watcher bit.
-- `OpenFile` (`FileRef = Rc<RefCell<OpenFile>>`) — kind, mode and status flags, position and
+- `OpenFile` (`FileRef = Rc<RefCell<OpenFile>>`) — kind, `store_dir: Option<StoreDirEntries>`
+  (`dot`, `dotdot`, `Arc<[DirEntry]>` shared store directory snapshot for zero-clone `getdents64`,
+  cleared on `lseek` to 0), mode and status flags, position and
   `pos_busy` (0 free, 1 taken, 2 with waiters; used by `kernel/fileio`), display path, dentry,
   mount (the root mount unless
   the open set one), `F_SETOWN*` owner with the setter's uids, `F_SETSIG` signal, poll bookkeeping
@@ -78,8 +81,11 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 ### fd tables and open files
 
-- Allocation searches from the requested minimum up to the receiving process's soft
-  `RLIMIT_NOFILE`, returning `EMFILE` if no slot is free. An invalid `F_DUPFD` minimum gives
+- Allocation searches from `max(requested_min, next_fd)` up to the receiving process's soft
+  `RLIMIT_NOFILE`, returning `EMFILE` if no slot is free. `next_fd` advances on lower-bound
+  installs/reservations (`install_capped`, `reserve`), retreats on `unreserve`, `close`,
+  `close_on_exec`, and `close_range`, and clamps to the earliest parent reservation on `copy_slots`
+  (since reservations are not copied). An invalid `F_DUPFD` minimum gives
   `EINVAL` and a dup3 target at or above the limit gives `EBADF`. prlimit sets the target thread
   group's limits and refuses a hard limit over `nr_open` (`EPERM`). Processes sharing a table
   through `CLONE_FILES` can have different limits. accept4 reserves an fd before waiting.
@@ -165,13 +171,16 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   Independent reopens, unnamed tmpfiles and memfds start with the bit clear.
 - `open_path_with` (openat, openat2, `create_exclusive`): when `O_CREAT` is set with `res == 0`
   and a plain final component (no trailing slash, `.` or `..`), resolves the parent once via
-  `resolve_parent_with`: missing store entries create directly without re-walking, existing
-  non-symlink (or `O_CREAT|O_EXCL`) store entries resolve only the final component, and other cases
-  (symlinks without `O_EXCL`, non-store parents) fall back to the full walk to preserve cumulative
-  40-symlink `ELOOP` counting. `display_path` is deferred until after `open_store`/`open_pseudo`/
-  `open_overlay`/`fuse::open` succeed (skipped on errors, `OpenFd`/`OpenExe` reopens, `NsFile` and
-  non-devpts PTY slaves), with a root-level shortcut gated on store `ROOT` or `Pseudo` root so
-  unlinked chroot roots retain ` (deleted)`. On create, `may_create` (search, `EEXIST`,
+  `resolve_parent_open`: missing store entries create directly without re-walking, existing
+  non-symlink (or `O_CREAT|O_EXCL`) store entries resolve only the final component via
+  `walk_resolve_open`, and other cases (symlinks without `O_EXCL`, non-store parents) fall back to
+  the full `walk_resolve_open` walk to preserve cumulative 40-symlink `ELOOP` counting (threading
+  `no_links = (links == 0)` and keeping `no_links = false` on dangling-symlink `O_CREAT` targets).
+  `display_path` is deferred until after `open_store`/`open_pseudo`/`open_overlay`/`fuse::open`
+  succeed (skipped on errors, `OpenFd`/`OpenExe` reopens, `NsFile` and non-devpts PTY slaves),
+  returning `Some(Rc::from(path))` directly for clean canonical absolute paths under
+  `Node::Store(_, ROOT)` when `no_links && found.is_some()`, else using a root-level shortcut gated
+  on store `ROOT` or `Pseudo` root so unlinked chroot roots retain ` (deleted)`. On create, `may_create` (search, `EEXIST`,
   `EROFS`, write+search) and create with the requested mode limited by the parent default ACL or the
   umask (`kernel/cred`: setgid stripped before the umask, setgid directories); a just-created file
   skips permission checks and truncation. `O_PATH` gives a `FileKind::Path` (`O_DIRECTORY` on a

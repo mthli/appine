@@ -141,8 +141,19 @@ void appine_cpu_tlb_flush(struct appine_cpu *cpu)
         }
         cpu->stlb_used[w] = 0;
     }
-    memset(cpu->itlb, 0, sizeof(cpu->itlb));
+    for (unsigned w = 0; w < APPINE_ITLB_ENTRIES / 64; w++) {
+        for (uint64_t bits = cpu->itlb_used[w]; bits; bits &= bits - 1) {
+            unsigned i = w * 64 + (unsigned)__builtin_ctzll(bits);
+            cpu->itlb[i] = (struct appine_itlb_entry){TLB_INVALID, 0};
+        }
+        cpu->itlb_used[w] = 0;
+    }
     _Static_assert(TLB_INVALID == 0, "a zeroed entry is an invalid one");
+    _Static_assert(APPINE_ITLB_ENTRIES % 64 == 0, "itlb_used bitmap covers every itlb entry");
+    _Static_assert(offsetof(struct appine_cpu, tlb) == 480 &&
+                       offsetof(struct appine_cpu, stlb) == 143360 &&
+                       sizeof(struct appine_cpu) == 176128,
+                   "itlb_used must fit in existing alignment padding before stlb");
 }
 
 /* Kinds of the watchpoints on page vpn (APPINE_WATCH_*) */
@@ -157,25 +168,19 @@ static uint32_t watched_page(const struct appine_cpu *cpu, uint64_t vpn)
     return type;
 }
 
-void *appine_tlb_fill(struct appine_cpu *cpu, uint64_t va, uint32_t access)
+void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t access,
+                               uintptr_t pte, bool is_super)
 {
-    bool is_super = false;
-    uintptr_t pte = appine_mmu_lookup_super(cpu->mmu, va, &is_super);
-    if (!pte)
-        return NULL;
     uint32_t prot = (uint32_t)(pte & PTE_PROT_MASK);
-    uint32_t need = access == APPINE_ACCESS_READ    ? APPINE_PROT_READ
-                    : access == APPINE_ACCESS_WRITE ? APPINE_PROT_WRITE
-                                                    : APPINE_PROT_EXEC;
-    if (!(prot & need))
-        return NULL;
-
     uint64_t vpn = va >> APPINE_PAGE_SHIFT;
     uintptr_t host_base = pte & ~(uintptr_t)PAGE_MASK;
-    uintptr_t host_page = is_super ? host_base + (va & (MMU_SUPER_SIZE - APPINE_PAGE_SIZE)) : host_base;
+    uintptr_t host_page =
+        is_super ? host_base + (va & (MMU_SUPER_SIZE - APPINE_PAGE_SIZE)) : host_base;
     uint64_t addend = (uint64_t)host_page - (vpn << APPINE_PAGE_SHIFT);
     if (access == APPINE_ACCESS_EXEC) {
-        cpu->itlb[vpn & (APPINE_ITLB_ENTRIES - 1)] = (struct appine_itlb_entry){~vpn, addend};
+        unsigned iidx = (unsigned)(vpn & (APPINE_ITLB_ENTRIES - 1));
+        cpu->itlb_used[iidx / 64] |= UINT64_C(1) << (iidx % 64);
+        cpu->itlb[iidx] = (struct appine_itlb_entry){~vpn, addend};
     } else {
         /*
          * Pages with watchpoints are not filled in: Tier 1's access misses and falls back to
@@ -208,6 +213,21 @@ void *appine_tlb_fill(struct appine_cpu *cpu, uint64_t va, uint32_t access)
         }
     }
     return (void *)(host_page + (va & PAGE_MASK));
+}
+
+void *appine_tlb_fill(struct appine_cpu *cpu, uint64_t va, uint32_t access)
+{
+    bool is_super = false;
+    uintptr_t pte = appine_mmu_lookup_super(cpu->mmu, va, &is_super);
+    if (!pte)
+        return NULL;
+    uint32_t prot = (uint32_t)(pte & PTE_PROT_MASK);
+    uint32_t need = access == APPINE_ACCESS_READ    ? APPINE_PROT_READ
+                    : access == APPINE_ACCESS_WRITE ? APPINE_PROT_WRITE
+                                                    : APPINE_PROT_EXEC;
+    if (!(prot & need))
+        return NULL;
+    return appine_tlb_fill_from_pte(cpu, va, access, pte, is_super);
 }
 
 static inline enum appine_exit fetch_fault(struct appine_cpu *cpu, uint64_t pc, uint32_t kind)
@@ -269,9 +289,11 @@ enum appine_exit appine_cpu_run(struct appine_cpu *cpu)
     return appine_guard_run(cpu_run, NULL, cpu);
 }
 
+#ifdef __aarch64__
 /* The host thread's current PSTATE.DIT: -1 is unknown (a new thread inherits it from the thread
  * that created it) */
 static __thread int host_dit = -1;
+#endif
 
 /*
  * Make the host thread's DIT match the guest's (one host thread runs only one guest thread): this

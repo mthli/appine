@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (full mapping after split from kernel/mmu: 15 adversarial claims checked — 13 confirmed, 2 partial patched, 0 refuted, 0 confirmed bugs)
 >
-> Maintained: 2026-12-11 (targeted verification only since the full mapping; latest change: off-BKL DbtCacheImage::validate in read_for_load and prewarm_validated_source dispatch in install_loaded)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: lazy per-batch flock lock_dir in flush_pending and single post-batch evict_exempt exempting all published names)
 
 ## Responsibilities
 
@@ -84,20 +84,17 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
      - If `require_base`, exports via `space.export_source(&src.dbt_source, None, 1, 0)` (`job_require_base = true`).
      - Else tries standalone `export_source(..., None, 512, 32 KiB)` (`job_require_base = false`); if `None` and `known > 0` (grown pooled space whose prewarmed blocks are absent from the global template arena), falls back to `export_source(..., None, 1, 0)` with `job_require_base = true`.
   6. Under `pending`, unrejected candidates recheck `latest_known = attempt.installed.max(pending.known_blocks((src, regs)))` against `src_blocks >= latest_known + growth_step(latest_known)`. If `pending.has_room(len)` (`items.is_empty()` or `items.len() < 32 && bytes + len <= 32 MiB`), pushes `PendingImage`, adds `len` to `bytes`, and sets `enqueued = true`.
-- When `enqueue_persist` returns `true`, `Mm::persist_after_unlock` records `cache` on thread-local `UNMAPPED` (flushed off-BKL at the end of `release_unmapped`, after `Mmu` free, host-memory release, and `UNMAPPING` decrement) or calls `flush_pending()` directly when no `UNMAPPED` batch is active.
+- When `enqueue_persist` returns `true`, `Mm::persist_after_unlock` records `cache` on lazy thread-local `UNMAPPED` via `with_deferred` (flushed off-BKL at the end of `release_unmapped`, after `Mmu` free, host-memory release, and `UNMAPPING` decrement) or calls `flush_pending()` directly when BKL deferral is inactive.
 
 ### Serialized disk publication, merging, and eviction
 
-- `flush_pending()` (called by `release_unmapped`, direct `persist_after_unlock`, and `Machine::drop` after `kill_all` and before `sync`) acquires `writer`, drains `pending.items` (zeroing `pending.bytes`, copying `(key, blocks)` into `pending.writing`), and runs `write(&job)` per job while `!read_only`.
-- `write(&job)` creates `dir` (`0o700`, ignoring `AlreadyExists`), pins/validates it via `open_dir()`, and acquires `libc::flock(dir, LOCK_EX)`:
-  1. Reads existing `latest` via `read_image(&dir, name, None)`, treating `InvalidData` and `ENOENT | ELOOP | EACCES` as `None` and propagating other errors.
+- `flush_pending()` (called by `release_unmapped`, direct `persist_after_unlock`, and `Machine::drop` after `kill_all` and before `sync`) acquires `writer`, drains `pending.items` (zeroing `pending.bytes`, copying `(key, blocks)` into `pending.writing`), lazily acquires `lock_dir()` once for the batch (creating `dir` `0o700`, pinning/validating via `open_dir()`, and taking `libc::flock(dir, LOCK_EX)`), and runs `write(locked, &job) -> io::Result<WriteOutcome>` (`Skipped` | `Unchanged` | `Published`) per job while `!read_only`:
+  1. Reads existing `latest` via `read_image(dir, name, None)`, treating `InvalidData` and `ENOENT | ELOOP | EACCES` as `None` and propagating other errors.
   2. If `latest` exists and `job.accepts(old)` (`rejected.is_none_or(|bad| generation(old) != bad)`), merges via `old.merge(&job.image, &job.src.dbt_source, job.regs)` (`old` wins on duplicate PCs).
-  3. Selects `merged` if present; returns `Ok(false)` (skipping publication and not advancing `persisted`) if `None && job.require_base`; else selects `&job.image` (standalone export replaces missing, rejected, or incompatible files).
-  4. Identical bytes (`latest == selected`) skip writing and return `Ok(true)`.
-  5. Calls `scan_cache_dir(&dir, None)` to unlink regular `.appine-dbt-*.tmp` files with `st_mtime < now - 60` (ignoring symlinks and unrelated files).
-  6. `publish_image` creates `.appine-dbt-<pid>-<seq>.tmp` (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`, `0o600`, retrying `EEXIST`), writes all bytes, and renames atomically via `renameat` without `fsync` (unlinking temp on error). On `ENOSPC`, runs `evict(&dir, name, 0, 0)` and retries once.
-  7. `evict(&dir, name, 512 MiB, 1024)` scans regular `.dbt` files (`fstatat(..., AT_SYMLINK_NOFOLLOW)`), exempts `newest` (`name`), and if `bytes > max_bytes || count > max_files`, sorts remaining entries ascending by `(st_mtime, st_mtime_nsec, name, size)` and unlinks oldest until `count <= max_files * 3 / 4 && bytes <= max_bytes * 3 / 4` (384 MiB and 768 files).
-- After each job, `flush_pending` zeroes `pending.writing[idx].1`, records `pending.record_persisted((src, regs), job.blocks)` only on `Ok(true)` (evicting the lowest-`seq` entry at 1024 entries), and on `EROFS | EACCES` latches `read_only = true` and breaks. Finally it clears `pending.writing`.
+  3. Selects `merged` if present; returns `Ok(Skipped)` (skipping publication and not advancing `persisted`) if `None && job.require_base`; else selects `&job.image` (standalone export replaces missing, rejected, or incompatible files).
+  4. Identical bytes (`latest == selected`) skip writing and return `Ok(Unchanged)`.
+  5. `publish_image` creates `.appine-dbt-<pid>-<seq>.tmp` (`O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`, `0o600`, retrying `EEXIST`), writes all bytes, and renames atomically via `renameat` without `fsync` (unlinking temp on error). On `ENOSPC`, runs `evict(dir, name, 0, 0)` (which also unlinks stale `.tmp` files via `scan_cache_dir`) and retries once, returning `Ok(Published)`.
+- After each job, `flush_pending` zeroes `pending.writing[idx].1`, records `pending.record_persisted((src, regs), job.blocks)` on `Ok(Published | Unchanged)` (evicting the lowest-`seq` entry at 1024 entries), tracks published names in a `HashSet`, and on `EROFS | EACCES` (from `lock_dir` or `write`) latches `read_only = true` and breaks. After the loop, if any job returned `Published`, it runs `evict_exempt(locked, |n| published.contains(n), 512 MiB, 1024)` once for the batch — `scan_cache_dir` unlinks regular `.appine-dbt-*.tmp` files with `st_mtime < now - 60` and stats regular `.dbt` files (`fstatat(..., AT_SYMLINK_NOFOLLOW)`), exempts every name published in the batch, and if `bytes > max_bytes || count > max_files`, sorts remaining entries ascending by `(st_mtime, st_mtime_nsec, name, size)` and unlinks oldest until `count <= max_files * 3 / 4 && bytes <= max_bytes * 3 / 4` (384 MiB and 768 files). Finally it clears `pending.writing`.
 
 ## Dependencies (inbound / outbound)
 
@@ -123,7 +120,7 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 - `tracked` keys by `Arc::as_ptr(space) as usize`; every registered space must call `enqueue_persist` on `Mm::drop` before `Arc<DbtSpace>` drops (`tracked.remove(&key)` runs before any early return) to prevent pointer-reuse aliasing and leaks.
 - `PendingQueue::persisted` (1024-entry LRU) is in-memory: disk eviction or external deletion leaves its remembered count until it ages out, so a later exit within `growth_step(known)` may skip recreating a missing file.
 - Only `Ok(n)` with `n > 0` sets `loaded.installed` and updates `persisted`; `Ok(0)` neither touches `mtime` nor marks rejection. `Err(())` clears `persisted` and records `attempt.rejected` so `enqueue_persist` bypasses `known` (including in-flight jobs) and `write` refuses to merge the bad generation back in.
-- Prewarmed blocks do not enter the global template arena, so grown prewarmed/pooled spaces may fall back to a `require_base` delta; `write` drops `require_base` deltas (`Ok(false)`) whenever the on-disk base is missing, rejected, or incompatible.
+- Prewarmed blocks do not enter the global template arena, so grown prewarmed/pooled spaces may fall back to a `require_base` delta; `write` drops `require_base` deltas (`Ok(Skipped)`) whenever the on-disk base is missing, rejected, or incompatible.
 - `open_dir` and `read_image` reject symlinks (`O_NOFOLLOW`), group/world-writable modes (`mode & 0o022 != 0`), and non-`geteuid()` owners; `scan_cache_dir` uses `AT_SYMLINK_NOFOLLOW`. Only raw OS `EROFS` or `EACCES` on write or `mtime` refresh permanently latches `read_only = true` (`open_dir`'s synthetic `PermissionDenied` on untrusted mode/owner fails only that job without latching `read_only`).
 - Lazy LRU `mtime` refresh runs at 24-hour granularity only on validated disk hits (in-memory pooled hits never touch disk `mtime`). Publication omits `fsync`, relying on atomic `renameat` plus engine checksum and guest-word checks for power-loss safety.
 - `DiskSource::dbt_source.id[3]` folds `ctime_ns ^ mtime_ns.rotate_left(32)` (unlike `CodeGroup`'s plain `ctime_ns`), so `CodeGroup::covers` requires `DiskSource::group_source()`. Both `CodeGroup::record_disk_sources` and `enqueue_persist` drop `strictly_covers` pre-carve spans.

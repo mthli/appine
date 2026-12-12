@@ -6,7 +6,7 @@
 //! contents and rebuildable package caches while preserving their directory nodes.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
@@ -109,6 +109,7 @@ pub fn export_tar_gz(
 ) -> Result<ExportReport, Errno> {
     store.snapshot(|store| {
         let total_entries = store.dentry_count()?.saturating_add(1);
+        let xattr_inos = store.xattr_inos()?;
         let written = Rc::new(Cell::new(0u64));
         let counting = CountingWriter {
             inner: writer,
@@ -119,6 +120,7 @@ pub fn export_tar_gz(
             store,
             builder: tar::Builder::new(gz),
             hardlinks: HashMap::new(),
+            xattr_inos,
             cancel,
             written_entries: 0,
             progress: ProgressTracker {
@@ -286,6 +288,7 @@ struct Exporter<'a, W: Write, F> {
     store: &'a Store,
     builder: tar::Builder<GzEncoder<CountingWriter<W>>>,
     hardlinks: HashMap<Ino, Vec<u8>>,
+    xattr_inos: HashSet<Ino>,
     cancel: &'a AtomicBool,
     written_entries: u64,
     progress: ProgressTracker<F>,
@@ -296,8 +299,15 @@ impl<W: Write, F: FnMut(u64, u64, u64)> Exporter<'_, W, F> {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    fn xattrs_for(&self, ino: Ino) -> Result<Vec<PaxPair>, Errno> {
+        if !self.xattr_inos.contains(&ino) {
+            return Ok(Vec::new());
+        }
+        collect_xattrs(self.store, ino)
+    }
+
     fn export_dir(&mut self, dir: Ino, parent_path: &mut Vec<u8>) -> Result<(), Errno> {
-        for entry in self.store.readdir(dir)? {
+        for entry in self.store.readdir(dir)?.iter() {
             if self.cancelled() {
                 return Err(Errno::ECANCELED);
             }
@@ -404,7 +414,7 @@ impl<W: Write, F: FnMut(u64, u64, u64)> Exporter<'_, W, F> {
         path: &[u8],
         file: File,
     ) -> Result<(), Errno> {
-        let xattrs = collect_xattrs(self.store, ino)?;
+        let xattrs = self.xattrs_for(ino)?;
         let header =
             self.build_header_and_pax(st, path, tar::EntryType::Regular, st.size, None, &xattrs)?;
         let mut reader = CancellableFileReader {
@@ -431,7 +441,7 @@ impl<W: Write, F: FnMut(u64, u64, u64)> Exporter<'_, W, F> {
         entry_type: tar::EntryType,
         link_target: Option<&[u8]>,
     ) -> Result<(), Errno> {
-        let xattrs = collect_xattrs(self.store, ino)?;
+        let xattrs = self.xattrs_for(ino)?;
         let header = self.build_header_and_pax(st, path, entry_type, 0, link_target, &xattrs)?;
         self.builder
             .append(&header, io::empty())
@@ -1241,5 +1251,70 @@ mod tests {
             Err(BackupValidationError::UnsupportedDistro)
         );
         let _ = std::fs::remove_dir_all(&d5);
+    }
+
+    #[test]
+    fn export_xattr_inos_prefetch_preserves_full_xattr_parity() {
+        let src_dir = temp_store_dir("xattr-prefetch-src");
+        let dst_dir = temp_store_dir("xattr-prefetch-dst");
+        let src = Store::create(&src_dir).unwrap();
+
+        // Root directory xattr, dir with ACL, file with multiple xattrs, plain files without
+        // xattrs, and hardlink sharing an xattr-bearing inode.
+        src.set_xattr(ROOT, b"user.root", b"yes", false, false)
+            .unwrap();
+        let d_acl = src.mkdir(ROOT, b"d_acl", 0o755, 0, 0).unwrap();
+        let d_plain = src.mkdir(ROOT, b"d_plain", 0o755, 0, 0).unwrap();
+        let acl_val = crate::vfs::acl::acl_encode(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 5, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 5, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ]);
+        src.set_xattr(d_acl, b"system.posix_acl_access", &acl_val, false, false)
+            .unwrap();
+        let f_multi = write_reg(&src, d_acl, b"multi", 0o644, 0, 0, b"payload");
+        src.set_xattr(f_multi, b"user.alpha", b"A", false, false)
+            .unwrap();
+        src.set_xattr(f_multi, b"user.beta", b"B", false, false)
+            .unwrap();
+        src.link(d_acl, b"multi_link", f_multi).unwrap();
+        let _f_plain = write_reg(&src, d_plain, b"plain", 0o644, 0, 0, b"no-xattrs");
+        let _s_plain = src.symlink(d_plain, b"sym", b"plain", 0, 0).unwrap();
+        src.commit().unwrap();
+
+        let mut archive = Vec::new();
+        let cancel = AtomicBool::new(false);
+        export_tar_gz(&src, &mut archive, &cancel, |_, _, _| {}).unwrap();
+
+        let dst = Store::create(&dst_dir).unwrap();
+        crate::vfs::import::import_tar_gz(&dst, std::io::Cursor::new(&archive)).unwrap();
+
+        assert_eq!(dst.get_xattr(ROOT, b"user.root").unwrap(), b"yes");
+        let dst_d_acl = dst.lookup(ROOT, b"d_acl").unwrap().unwrap();
+        let dst_d_plain = dst.lookup(ROOT, b"d_plain").unwrap().unwrap();
+        assert_eq!(
+            dst.list_xattr(dst_d_acl).unwrap(),
+            vec![b"system.posix_acl_access".to_vec()]
+        );
+        assert!(dst.list_xattr(dst_d_plain).unwrap().is_empty());
+
+        let dst_multi = dst.lookup(dst_d_acl, b"multi").unwrap().unwrap();
+        let dst_multi_link = dst.lookup(dst_d_acl, b"multi_link").unwrap().unwrap();
+        assert_eq!(dst_multi, dst_multi_link);
+        assert_eq!(dst.get_xattr(dst_multi, b"user.alpha").unwrap(), b"A");
+        assert_eq!(dst.get_xattr(dst_multi, b"user.beta").unwrap(), b"B");
+
+        let dst_plain = dst.lookup(dst_d_plain, b"plain").unwrap().unwrap();
+        assert!(dst.list_xattr(dst_plain).unwrap().is_empty());
+        assert_eq!(
+            dst.xattr_inos().unwrap(),
+            HashSet::from([ROOT, dst_d_acl, dst_multi])
+        );
+
+        drop((src, dst));
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

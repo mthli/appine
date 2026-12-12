@@ -352,12 +352,56 @@ internal object Native {
     external fun loginRuleInputs(machine: Long): LongArray?
 
     /**
+     * Enables or disables changed-directory tracking in the running kernel's store; disabling
+     * discards any buffered directories so VFS mutations skip tracking while file access is off.
+     */
+    @JvmStatic
+    external fun setTrackChangedDirs(machine: Long, track: Boolean)
+
+    /**
      * Takes the directories whose entries (create, delete, rename) the guest changed, written as
      * document IDs, so the Files app refreshes them. Recording starts only with the first call.
      * Takes the BKL; not called on the main thread.
      */
     @JvmStatic
     external fun takeChangedDirs(machine: Long): Array<String>?
+
+    internal class PollBatch(
+        val listens: Array<String>?,
+        val kills: Array<String>?,
+        val power: Int,
+        val processes: Int,
+        val cpuTime: Long,
+        val changedDirs: Array<String>?,
+        val loginRuleInputs: LongArray?,
+    )
+
+    @JvmStatic
+    private external fun pollBatch(
+        machine: Long,
+        trackChangedDirs: Boolean,
+        sampleLoginRules: Boolean,
+        scalars: LongArray,
+    ): Array<Any?>?
+
+    /**
+     * Drains periodic poll events and samples kernel statistics under one BKL hold.
+     * Returns null when the kernel handle is unavailable or the native poll failed.
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun poll(machine: Long, trackChangedDirs: Boolean, sampleLoginRules: Boolean): PollBatch? {
+        val scalars = longArrayOf(POWER_NONE.toLong(), -1L, -1L)
+        val raw = pollBatch(machine, trackChangedDirs, sampleLoginRules, scalars) ?: return null
+        return PollBatch(
+            listens = raw[0] as? Array<String>,
+            kills = raw[1] as? Array<String>,
+            power = scalars[0].toInt(),
+            processes = scalars[1].toInt(),
+            cpuTime = scalars[2],
+            changedDirs = raw[2] as? Array<String>,
+            loginRuleInputs = raw[3] as? LongArray,
+        )
+    }
 
     /**
      * Drops caches that can be rebuilt (translations kept in the pool and so on) and commits the

@@ -181,6 +181,9 @@ struct appine_cpu {
     /* 2 MiB superpage data TLB, populated from L2 superpage entries when nwatch == 0 and flushed
      * via stlb_used alongside tlb; 4 KB-aligned so generated code addresses it in one add */
     uint64_t stlb_used[APPINE_STLB_ENTRIES / 64];
+    /* itlb entries that were filled; flushing only handles these (fits in existing alignment
+     * padding before stlb without changing stlb's offset or sizeof(struct appine_cpu)) */
+    uint64_t itlb_used[APPINE_ITLB_ENTRIES / 64];
     _Alignas(4096) struct appine_tlb_entry stlb[APPINE_STLB_ENTRIES];
 };
 

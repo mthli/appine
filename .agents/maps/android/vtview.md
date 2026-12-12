@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full mapping: 4 research concerns; 12 claims checked by 2 independent verifiers — 9 confirmed and 3 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: `scheduleCursorAnchor` defers `CursorAnchorInfo` Binder IPC out of `onDraw` and coalesces non-composing cursor moves to 100 ms)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: onWindowVisibilityChanged(VISIBLE) sets full=true, apply preserves images/cursor/hasFrame on skipRows, and surrogate-safe truncatePreview)
 
 ## Responsibilities
 
@@ -95,24 +95,29 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
   waiting for the pump's next read.
 - `onDraw` fills `screen.defaultBg`, returns early if `!renderer.hasGrid`, expires any past-deadline
   resize preview, and (when `tab != 0L`) captures `VtNative.frame(tab, full)` on the main thread
-  (restoring `full` if `frame` returns null) and passes it to `apply(VtFrame)`.
+  (which returns `null` lock-free for incremental draws when native `frame_dirty` is clean, restoring
+  `full` on null) and passes it to `apply(VtFrame)`.
 - `apply(frame)` rejects frames whose dimensions do not match `(cols, rows)` (re-setting
   `full = true` and scheduling `postInvalidateOnAnimation()`), applies the height-shrink preview
-  gate (below), copies cursor/mode/viewport/selection/scrollbar/pointer fields (resetting
+  gate (below), copies cursor (skipped when `frame.skipRows` is set, preserving cursor, password
+  check and `imePassword`), mode/viewport/selection/scrollbar/pointer fields (resetting
   `imeConnection` when `altScreen` changes), resets `scrollPx`
   when `!frame.overscan` or `scrollWay() != WAY_VIEWPORT`, awakens the scroll bar if `stepFrom`
   changed `scrollOffset`, updates search progress/counts/marks, updates cursor anchor and blink
-  timers, invalidates cached row display lists via `VtRenderer.invalidateRows()` on default
-  foreground/background color changes or newly arrived `VtImages.take` pixels, reschedules
-  `animationTick` for animated Kitty images, calls `VtRenderer.takeRows(frame)`, and sets
-  `hasFrame = true`.
+  timers, and invalidates cached row display lists via `VtRenderer.invalidateRows()` on default
+  foreground/background color changes. When `frame.skipRows` is true (mode 2026 synchronized output
+  hold with mismatched render-state dimensions), `apply` sets `full = true` and returns early,
+  preserving existing `VtImages`, cursor and `hasFrame` until the hold ends. Otherwise it updates
+  `VtImages.take` (invalidating rows on newly arrived pixels), reschedules `animationTick` for
+  animated Kitty images, calls `VtRenderer.takeRows(frame)`, and sets `hasFrame = true`.
 - After `apply`, `onDraw` either paints the active resize preview (scheduling
   `postInvalidateOnAnimation()` and returning early) or paints `drawContent` (grid, cursor if not
   blinked off, preedit), then `drawMatchMarks`, then `android/vtgestures`'s `drawHandles`, and
   finally shows or repositions the floating `ActionMode` menu.
 - `onWindowVisibilityChanged` drops `VtImages` bitmaps, discards cached row display lists, cancels
   `animationTick`, stops `passwordCheck` and clears any resize preview when hidden; becoming visible
-  invalidates so rows re-record from `VtScreen` and images and password checks resume. `onDetachedFromWindow` clears the resize preview, stops
+  sets `full = true` and invalidates so the first visible frame bypasses the clean-frame skip,
+  recaptures dropped images, re-records rows from `VtScreen` and resumes password checks. `onDetachedFromWindow` clears the resize preview, stops
   `passwordCheck`, and clears blink state directly (since `isAttachedToWindow` is still true).
 - Cursor blinking runs on a 500 ms half-period (`BLINK_MS`) only while `tab != 0L`, requested by
   the frame, cursor is shown, and the view is attached with view and window focus; cursor movement
@@ -214,7 +219,8 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
   bytes scrubbed) and drains `vt->replies`. When `VtNative.paste` returns null (primarily
   `GHOSTTY_REJECTED`: line breaks without mode 2004, or a bracketed-paste terminator), the view
   shows a Material 3 confirmation dialog via `showPrivate()` (`FLAG_SECURE`) with a 300-character
-  monospace preview (`Context.monospaceMessage` in `Ui.kt`, preserving `TypefaceSpan` through `^1`),
+  surrogate-safe monospace preview (`truncatePreview` in `VtView.kt` + `Context.monospaceMessage`
+  in `Ui.kt`, preserving `TypefaceSpan` through `^1`),
   "Paste as is" and Cancel. A neutral "Drop trailing newlines" action appears only when
   `text.trimEnd('\r', '\n')` is shorter, non-empty, and passes a probe `VtNative.paste(..., false)`;
   choosing it re-calls `paste(trimmed)` to recheck the terminal modes. Both actions require the
@@ -223,8 +229,7 @@ terminal handles and locks, JNI functions (`VtNative`, `vt.rs`) and the rest of 
 - Focus: `VtView` tracks window focus (`windowFocused: Boolean?`) and the session holding terminal
   focus (`focusedSession`), delivering non-empty `VtNative.focus(session.tab, gained)` bytes
   (encoded via `ghostty_focus_encode` into a 16-byte buffer only when mode 1004 is enabled, queried
-  directly by `appine_vt_focus` via `mode_on`, while `FLAG_FOCUS_EVENTS` in the frame header goes
-  unread by `VtFrame`) through `host.onFocus(session, bytes)` (checked against `Privacy.locked` in
+  directly by `appine_vt_focus` via `mode_on`) through `host.onFocus(session, bytes)` (checked against `Privacy.locked` in
   `MainActivity.Host` and written directly to `session.write` without calling `send(...)`,
   preserving `settle()` and scrolled-back viewports). `onWindowFocusChanged` finishes flings and
   calls `settle()` if `scrollPx != 0` on focus loss, deduplicates repeated states, updates cursor

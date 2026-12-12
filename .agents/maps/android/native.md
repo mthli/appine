@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: noted kernel/store-host alongside kernel/store for host store/browse wrappers)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: pollBatch/setTrackChangedDirs JNI, kill rollback, non-negative uid/gid, 0-len read, GpuConnection fixes, and forward-probe GPU UUID pinning)
 
 ## Responsibilities
 
@@ -15,11 +15,12 @@ Runtime JNI, app startup, Venus and the guest browser client span `Native.kt`, `
 
 - `MACHINES` is a process-local `Mutex<BTreeMap<jlong, RegisteredMachine>>`. Each entry holds `Arc<Machine>` and `has_gpu: bool`. `NEXT_HANDLE` starts at 1 and allocates by relaxed `AtomicI64::fetch_add` after successful start. `machines()` recovers a poisoned table lock. `machine(handle)` clones the Arc under that lock.
 - `CANCEL_FLAGS` is a process-local `Mutex<BTreeMap<jlong, Arc<AtomicBool>>>` allocated by `NEXT_CANCEL_FLAG` (starting at 1) for backup cancellation without JNI upcalls on the hot I/O loop.
-- `AndroidRenderer` owns the capset, JVM service reference, machine-process Vulkan mapper and optional `GpuRoute` (physical-device UUID, CPU export and GPU import indices). Each `AndroidContext` uses a `Channel` holding a Java `GpuConnection`. `AndroidMapping` ties a resource ID to a refcounted `Backing` (address, size, Vulkan memory or SHM, mapper). `CpuExports` holds pending reverse allocations.
+- `AndroidRenderer` owns the capset, JVM service reference, machine-process Vulkan mapper and optional reverse `GpuRoute` (physical-device UUID, CPU export and GPU import indices). Each `AndroidContext` uses a `Channel` holding a Java `GpuConnection` and `probe: Option<ProbeRoute>` (`Forward(GpuRoute)` or `Reverse(GpuRoute)`). `AndroidMapping` ties a resource ID to a refcounted `Backing` (address, size, Vulkan memory or SHM, mapper). `CpuExports` holds pending reverse allocations.
+- `Native.PollBatch` holds the nullable `listens`, `kills`, `changedDirs` and `loginRuleInputs` arrays plus `power`, `processes` and `cpuTime` returned by `Native.poll`.
 
 ## Public entry points
 
-All 50 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) is preserved in `proguard-rules.pro`.
+All 53 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_github_mthli_appine_Native_…` symbols in Android-only `lib.rs`. Exactly 25 declare `@Throws(IOException::class)` — ten rootfs/backup calls, twelve browse calls (all except `browseWritten`), `start`, `openConsole`, `spawn`. Omitted result types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately. `BackupProgress` (`onProgress(Long, Long, Long)`) is preserved in `proguard-rules.pro`.
 
 ### Initialization and rootfs
 
@@ -33,9 +34,9 @@ All 50 `@JvmStatic external` methods in `Native.kt` have matching `Java_io_githu
 | `importRootfsFd(store: String, fd: Int, cancel: Long, onProgress: BackupProgress?)` | Duplicate `fd` with `F_DUPFD_CLOEXEC`, import via `import_rootfs_reader`, and map cancel/nospace/malformed errnos to `backup:*` sentinels. |
 | `validateBackupStore(store: String): String` | Run `validate_backup_store`; return `"alpine"` or `"debian"`, or throw `backup:unsupported_distro`, `backup:wrong_architecture`, or `backup:invalid_archive`. |
 | `withStore(store: String, action: LongConsumer)` | Open one short-lived store session without a background reaper thread, bind a thread-local handle for the synchronous callback, always release the handle before dropping the store, and preserve any Java exception thrown by `action`. |
-| `storeWriteFile(session: Long, path: String, data: ByteArray, mode: Int, overwrite: Boolean, uid: Int = 0, gid: Int = 0)` | Write on an active thread-local `withStore` session (`EBADF` if closed, cross-thread or re-entrant), committing metadata per write without WAL sync. Same mode, ownership and overwrite rules as `writeFile`. |
+| `storeWriteFile(session: Long, path: String, data: ByteArray, mode: Int, overwrite: Boolean, uid: Int = 0, gid: Int = 0)` | Write on an active thread-local `withStore` session (`EBADF` if closed, cross-thread or re-entrant), committing metadata per write without WAL sync. Rejects negative `uid`/`gid` (`IOException`), otherwise same mode, ownership and overwrite rules as `writeFile`. |
 | `storeReadFile(session: Long, path: String): ByteArray?` | Read a regular file on an active thread-local `withStore` session, returning null on `ENOENT` and `IOException` on other errnos (`EBADF` if invalid). |
-| `writeFile(store: String, path: String, data: ByteArray, mode: Int, overwrite: Boolean, uid: Int = 0, gid: Int = 0)` | Cast mode and IDs to `u32`. New files take these IDs and low 12 mode bits. Skip existing entries unless overwriting. A rewritten regular file keeps owner and mode. |
+| `writeFile(store: String, path: String, data: ByteArray, mode: Int, overwrite: Boolean, uid: Int = 0, gid: Int = 0)` | Cast mode to `u32` and validate `uid`/`gid` via `u32::try_from` (negative throws `IOException`). New files take these IDs and low 12 mode bits. Skip existing entries unless overwriting. A rewritten regular file keeps owner and mode. |
 | `readFile(store: String, path: String): ByteArray?` | Return regular-file bytes, null on `ENOENT`, `IOException` for other errnos. |
 
 ### Document browsing and mutation
@@ -50,8 +51,8 @@ Paths encode percent signs, control characters and invalid UTF-8 bytes as `%XX`.
 | `browseOpen(store: String, path: String): Int` | Transfer a regular-file fd to the caller to adopt. |
 | `browseSniff(store: String, paths: Array<String>): BooleanArray` | For the first 1,000 paths, check 4 KiB for UTF-8 without NUL, allowing a truncated final character at the boundary. Remaining results are false. |
 | `browseSearch(store: String, dir: String, query: String, limit: Int): Array<String>` | Breadth-first case-insensitive substring search. Encoded path plus stat per match. Scan budget 50,000 entries. |
-| `browseImport(store: String, home: String, name: String, uid: Int, gid: Int, writer: IntConsumer): String` | Call the writer with a borrowed fd. Return the encoded name after publication. |
-| `browseCreate(store: String, top: String, dir: String, name: String, directory: Boolean, uid: Int, gid: Int): String` | Create under home. Return collision-resolved encoded name. Create and import cast IDs to `u32`. |
+| `browseImport(store: String, home: String, name: String, uid: Int, gid: Int, writer: IntConsumer): String` | Call the writer with a borrowed fd. Return the encoded name after publication. Rejects negative `uid`/`gid` (`EINVAL` -> `IOException`). |
+| `browseCreate(store: String, top: String, dir: String, name: String, directory: Boolean, uid: Int, gid: Int): String` | Create under home. Return collision-resolved encoded name. Create and import validate `uid`/`gid` via `u32::try_from` (negative throws `IOException`). |
 | `browseRemove(store: String, top: String, path: String)` | Remove a file, symlink itself or directory tree. |
 | `browseRename(store: String, top: String, path: String, name: String): String` | Rename in place without replacement. Return the encoded new name. |
 | `browseMove(store: String, top: String, path: String, to: String)` | Move under the same top, preserving the name and refusing replacement. |
@@ -68,7 +69,7 @@ Paths encode percent signs, control characters and invalid UTF-8 bytes as `%XX`.
 | `setRoutes(machine: Long, routes: Array<String>?)` | Replace the host route list (see Route translation). |
 | `openConsole(machine: Long, rows: Int, cols: Int): Int` | Open a PTY, clamping dimensions to 1–65535. |
 | `spawn(machine: Long, console: Int, program: String, argv: Array<String>, envp: Array<String>): Int` | Start a session leader with UTF-8 program, argv and envp. Negative console selects host stdio. Return the PID. |
-| `read(machine: Long, console: Int, buffer: ByteArray): Int` | Block for output. Copy to offset zero. Return count, 0 at session end, −1 on failure. |
+| `read(machine: Long, console: Int, buffer: ByteArray): Int` | Early-return 0 when `buffer.size <= 0` (after handle lookup); otherwise block for output, copy to offset zero, and return count, 0 at session end, or −1 on failure. |
 | `write(machine: Long, console: Int, buffer: ByteArray, offset: Int, length: Int): Int` | Copy the region (negative length becomes zero). Retry short writes. Return total or −1 even after partial delivery. |
 | `resize(machine: Long, console: Int, rows: Int, cols: Int)` | Clamp as for open and ignore the kernel result. |
 | `closeConsole(machine: Long, console: Int)` | Hang up the console and ignore the kernel result. |
@@ -84,13 +85,15 @@ Paths encode percent signs, control characters and invalid UTF-8 bytes as `%XX`.
 | Signature | Result |
 | --- | --- |
 | `takeListens(machine: Long): Array<String>?` | Drain guest port, host port, bind address (`*` for dual-stack wildcard), bound interface index and process name, in tab-separated order. |
-| `takeKills(machine: Long): Array<String>?` | Seven tab-separated fields. Console (−1 if absent), PID and process name precede either `bug, report, log, stubs` or `oom, cgroup, used bytes, limit bytes`. The app-limit cgroup is empty. Clean TAB, LF, CR and U+001E to spaces within fields, then join log lines and observed stub paths separately with U+001E. |
+| `takeKills(machine: Long): Array<String>?` | Seven tab-separated fields. Console (−1 if absent), PID and process name precede either `bug, report, log, stubs` or `oom, cgroup, used bytes, limit bytes`. The app-limit cgroup is empty. Clean TAB, LF, CR and U+001E to spaces within fields, then join log lines and observed stub paths separately with U+001E. Restores non-empty kills via `Machine::restore_kills` if `string_array` returns null. |
 | `bklStall(machine: Long): String?` | Latest watchdog stall as tab-separated ID, seconds, report and end record (empty while ongoing). TAB, LF and CR in the two text fields become spaces. Uses the stall mutex. Null if unavailable. |
 | `takePower(machine: Long): Int` | Consume the request. 0 none, 1 reboot, 2 halt, 3 power off. |
 | `processes(machine: Long): Int` | Count live process groups excluding init and zombies. |
 | `guestCpuTime(machine: Long): Long` | Under one BKL hold, add live guest-thread nanoseconds to exited-thread CPU time with saturation. Clamp to `Long.MAX_VALUE`. Unavailable is −1. |
 | `loginRuleInputs(machine: Long): LongArray?` | One BKL sample of `/etc`, `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/var/lib/appine/admins`, in order. Each contributes inode, byte size, mtime_ns and ctime_ns. Missing path gives four zeros. Failed sample gives null. Files auto-roots uses passwd at indices 4–7. |
+| `setTrackChangedDirs(machine: Long, track: Boolean)` | Enable or disable changed-directory tracking in the running kernel's store; disabling discards buffered directories. |
 | `takeChangedDirs(machine: Long): Array<String>?` | Drain encoded paths of changed store directories. First call enables recording. |
+| `poll(machine: Long, trackChangedDirs: Boolean, sampleLoginRules: Boolean): PollBatch?` | Wraps private JNI `pollBatch`: under one BKL hold (`Machine::poll` -> `HostPoll`), writes `[power, processes, cpuTime]` into a 3-element `LongArray` and fills a 4-element `Object[]` of `[listens, kills, changedDirs, loginRuleInputs]` via `set_raw_object_slot` (empty/skipped slots remain null). Rolls back drained kills via `Machine::restore_kills` on JNI allocation/write failure; returns null when unavailable or failed. |
 
 ## Data flow / lifecycle
 
@@ -124,11 +127,11 @@ Read three whitespace fields, `<hex destination>/<prefix> <hex gateway or -> <in
 
 Rust creates a Unix `SOCK_SEQPACKET | SOCK_CLOEXEC` pair per probe or context, sets 10 s send/receive timeouts on the app endpoint, attaches to the JVM and passes the worker fd to `GpuService.connect`. Kotlin duplicates it with `fromFd` and uses a direct executor to bind the nonexported app-UID `:venus` service with `BIND_AUTO_CREATE | BIND_IMPORTANT`. True returns immediately. Only false waits up to 3 s for delayed delivery. Interruption restores the interrupt flag. Failed wait or caught binding runtime exception closes the connection and returns null.
 
-`onServiceConnected` takes the fd once via `AtomicReference.getAndSet(null)` and sends a token and fd in a one-way `FIRST_CALL_TRANSACTION`. Finally it closes the duplicate, recycles the parcel and signals the latch. After token validation the `appine-venus` thread loads `appine` and detaches the fd into `runWorker`. Null binding, death and disconnect call idempotent `close`: close pending fd, wake waiters, attempt unbind. Rust drops its original worker fd after the Java call. Null/failed connect gives `ENODEV`. Channel drop shuts IPC and calls Java close if attached.
+`onServiceConnected` takes the fd once via `AtomicReference.getAndSet(null)` and sends a token and fd in a one-way `FIRST_CALL_TRANSACTION`, assigning `connected` from the Boolean return of `service.transact`. Finally it closes the duplicate, recycles the parcel and signals the latch. `awaitConnected` requires the latch wait, `connected` and `!closed.get()`. After token validation the `appine-venus` thread loads `appine` and detaches the fd into `runWorker`. Null binding, death and disconnect call idempotent `close`: close pending fd, wake waiters, attempt unbind. Rust drops its original worker fd after the Java call. Null/failed connect gives `ENODEV`. Channel drop shuts IPC and calls Java close if attached.
 
-`worker.c` handles a probe `GPU_OPEN` by trying `ANDROID_BLOB` (GPU export), then `CPU_EXPORT_BLOB` (Mali fallback) if needed. In `probe.c`, two logical devices share one non-dedicated Android Hardware Buffer (AHB) allocation on one non-CPU Vulkan 1.1+ GPU with a compute queue and coherent host-visible memory. Two buffers bind at distinct offsets. The CPU writes a pattern, the GPU copies one host page, then a barrier and fence precede CPU readback. A failed 5 s fence wait calls `vkDeviceWaitIdle`. Probe failure gives `ENODEV`. DMA-BUF, opaque-fd and dedicated controls serve the standalone survey.
+`worker.c` handles a probe `GPU_OPEN` by trying `appine_gpu_probe_forward` (`ANDROID_BLOB`, GPU export, filling `reply->route`), then zeroing `reply->route` and trying `appine_gpu_probe_reverse` (`CPU_EXPORT_BLOB`, Mali fallback) if needed. In `probe.c`, two logical devices share one non-dedicated Android Hardware Buffer (AHB) allocation on one non-CPU Vulkan 1.1+ GPU with a compute queue and coherent host-visible memory. Two buffers bind at distinct offsets. The CPU writes a pattern, the GPU copies one host page, then a barrier and fence precede CPU readback. A failed 5 s fence wait calls `vkDeviceWaitIdle`. Probe failure gives `ENODEV`. DMA-BUF, opaque-fd and dedicated controls serve the standalone survey.
 
-Forward maps the import at the coherent export index. Reverse maps the original allocation and imports at the first common AHB/buffer-requirements type. Its reply carries the UUID and both indices. Rust drops the probe channel, creates the local mapper (UUID-constrained in reverse) and reads the decoder capset via `vkr_get_capset`.
+Forward maps the import at the coherent export index. Reverse maps the original allocation and imports at the first common AHB/buffer-requirements type. Both probe replies carry the winning GPU's UUID and memory-type indices (`probe.c` populates `route` whenever non-null). On a probe `appine_gpu_open`, Rust records `ProbeRoute::Forward(route)` when return is 0 with non-zero UUID and `cpu_type < 32`, or `ProbeRoute::Reverse(route)` on return 1. Rust drops the probe channel, passes `mapper_route` (forward or reverse, falling back to `NULL` if zeroed/invalid) to `appine_mapper_create` while keeping `AndroidRenderer.reverse` `None` in forward mode so `CpuExports` runs only in reverse mode, and reads the decoder capset via `vkr_get_capset`. `appine_mapper_create` checks UUID, non-empty `coherent_types` and `route->cpu_type` inside the physical-device enumeration loop before `vkCreateDevice`.
 
 ### Commands and shared memory
 
@@ -197,17 +200,12 @@ Kernel `host_call` reports contained panics and returns `None`. Depending on the
 ## Confirmed bugs / technical debt
 
 - `browseSearch` clamps nonpositive limits to zero, but the store tests the limit after appending a match. Zero can yield one row. Documents requests 200.
-- Forward probing omits the winning UUID from its reply. Mapper selection stops at the first device it can create, before checking its coherent types. Multiple GPUs can therefore hide a viable mapper or cause a later import UUID mismatch.
 - Socket timeouts do not bound fence retirement or driver idle. An unsignaled fence can retain mappings and delay disconnect/unbind. Probe cleanup can outlive its client.
-- `onServiceConnected` ignores the Boolean returned by `transact` before setting connected, so its latch can report success prematurely; a disconnect after fd delivery also leaves `connected` true while `awaitConnected` does not check `closed`, so the delayed-bind path can return an already-closed `GpuConnection` (Rust still catches both at `GPU_OPEN`).
-- `takeKills` drains the kernel kill queue before converting strings and building the Java array, so a JNI allocation or conversion failure drops that batch permanently.
-- Passing a zero-length buffer to `Native.read` can block on a live console even when output is already queued.
 - Void methods such as `writeFile` return silently if argument conversion fails without a pending Java exception.
-- Ownership casts accept negative IDs. `Rootfs` parses signed passwd IDs and automatic login filters by UID and login shell and leaves the parsed GID unchecked. A malformed negative GID can reach `browseCreate` or `browseImport` and become a wrapped group ID on disk.
 
 ## Open questions
 
-Should forward mapper selection use the probe's UUID on multi-GPU devices?
+None.
 
 ## To verify
 

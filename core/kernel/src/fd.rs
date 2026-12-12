@@ -89,6 +89,31 @@ pub(crate) struct FuseSnapshot {
     pub blksize: u32,
 }
 
+/// Shared store directory snapshot held by an open directory description without deep-cloning
+/// the cached `Arc<[DirEntry]>` from `Store::readdir`.
+pub(crate) struct StoreDirEntries {
+    pub dot: Ino,
+    pub dotdot: Ino,
+    pub entries: Arc<[DirEntry]>,
+}
+
+impl StoreDirEntries {
+    pub(crate) fn len(&self) -> usize {
+        2 + self.entries.len()
+    }
+
+    pub(crate) fn get(&self, idx: usize) -> Option<(Ino, u32, &[u8])> {
+        match idx {
+            0 => Some((self.dot, crate::vfs::store::mode::S_IFDIR, b".")),
+            1 => Some((self.dotdot, crate::vfs::store::mode::S_IFDIR, b"..")),
+            i => self
+                .entries
+                .get(i - 2)
+                .map(|e| (e.ino, e.mode, e.name.as_slice())),
+        }
+    }
+}
+
 /// The kind of an open file.
 pub enum FileKind {
     /// A host fd: `appine-run` hands the host's stdin/stdout/stderr to the guest as they are.
@@ -269,6 +294,9 @@ pub struct OpenFile {
     ns_pin: Option<crate::syscall::NsPin>,
     /// The kind.
     pub kind: FileKind,
+    /// Shared store directory snapshot for `FileKind::Directory` on `Node::Store` (avoids cloning
+    /// `Store::readdir`'s cached `Arc<[DirEntry]>` into `FileKind::Directory::entries`).
+    pub(crate) store_dir: Option<StoreDirEntries>,
     /// Access mode and status flags (without `O_CLOEXEC`).
     pub flags: u32,
     /// This open created the named file (Linux FMODE_CREATED).
@@ -368,6 +396,7 @@ impl OpenFile {
             fuse_path: None,
             ns_pin: None,
             kind,
+            store_dir: None,
             flags: flags & !oflags::O_CLOEXEC,
             created: false,
             pos: 0,
@@ -984,6 +1013,9 @@ pub struct FdTable {
     /// `get_unused_fd_flags`: an open_fds bit with no file): new fds skip them, dup2 onto one is
     /// EBUSY, and every other call sees them closed.
     reserved: Vec<usize>,
+    /// Guaranteed lower bound on the lowest free fd (every slot `< next_fd` is occupied or
+    /// reserved), keeping ordinary fd allocation O(1) amortized.
+    next_fd: usize,
     /// Has taken POSIX record locks (the locks belong to the fd table, see `crate::locks`).
     pub holds_locks: bool,
 }
@@ -995,6 +1027,7 @@ impl Default for FdTable {
             slots: Vec::new(),
             capacity: MIN_CAPACITY,
             reserved: Vec::new(),
+            next_fd: 0,
             holds_locks: false,
         }
     }
@@ -1164,15 +1197,20 @@ impl FdTable {
         range: Range<usize>,
         nr_open: usize,
     ) -> Result<i32, Errno> {
+        let from_lower = range.start <= self.next_fd;
         let fd = self.free_slot(range)?;
         self.grow_for(fd as usize, nr_open)?;
         self.replace_slot(fd as usize, Slot { file, cloexec });
+        if from_lower {
+            self.next_fd = fd as usize + 1;
+        }
         Ok(fd)
     }
 
     /// The lowest free fd in the requested range.
-    pub fn free_slot(&self, mut range: Range<usize>) -> Result<i32, Errno> {
-        range
+    pub fn free_slot(&self, range: Range<usize>) -> Result<i32, Errno> {
+        let start = range.start.max(self.next_fd);
+        (start..range.end)
             .find(|&i| self.slots.get(i).is_none_or(Option::is_none) && !self.reserved.contains(&i))
             .map(|i| i as i32)
             .ok_or(Errno::EMFILE)
@@ -1182,12 +1220,16 @@ impl FdTable {
     /// or AF_UNIX `SCM_RIGHTS` delivery), respecting `nr_open` when expanding the table, until
     /// [`fill`](Self::fill) or [`unreserve`](Self::unreserve).
     pub fn reserve(&mut self, range: Range<usize>, nr_open: usize) -> Result<i32, Errno> {
+        let from_lower = range.start <= self.next_fd;
         let fd = self.free_slot(range)?;
         self.grow_for(fd as usize, nr_open)?;
         if self.slots.len() <= fd as usize {
             self.slots.resize(fd as usize + 1, None);
         }
         self.reserved.push(fd as usize);
+        if from_lower {
+            self.next_fd = fd as usize + 1;
+        }
         Ok(fd)
     }
 
@@ -1201,7 +1243,13 @@ impl FdTable {
 
     /// Gives back fd `fd`, which [`reserve`](Self::reserve) took (Linux's `put_unused_fd`).
     pub fn unreserve(&mut self, fd: i32) {
-        self.reserved.retain(|&r| r != fd as usize);
+        if let Ok(i) = usize::try_from(fd) {
+            let before = self.reserved.len();
+            self.reserved.retain(|&r| r != i);
+            if self.reserved.len() != before {
+                self.next_fd = self.next_fd.min(i);
+            }
+        }
     }
 
     /// Installs at the given fd, returning the file it replaced (dup2/dup3).
@@ -1248,7 +1296,11 @@ impl FdTable {
                     .as_ref()
                     .is_some_and(|old| is_fast_fd(&old.file)),
         );
-        self.slots[i].replace(slot).map(|old| old.file)
+        let old = self.slots[i].replace(slot).map(|old| old.file);
+        if i == self.next_fd {
+            self.next_fd = i + 1;
+        }
+        old
     }
 
     /// Gets the open file for an fd.
@@ -1288,11 +1340,10 @@ impl FdTable {
 
     /// Closes an fd, returning the closed file.
     pub fn close(&mut self, fd: i32) -> Result<FileRef, Errno> {
-        let slot = usize::try_from(fd)
-            .ok()
-            .and_then(|i| self.slots.get_mut(i))
-            .ok_or(Errno::EBADF)?;
+        let i = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let slot = self.slots.get_mut(i).ok_or(Errno::EBADF)?;
         let file = slot.take().ok_or(Errno::EBADF)?.file;
+        self.next_fd = self.next_fd.min(i);
         self.invalidate_pipe_fds(is_fast_fd(&file));
         Ok(file)
     }
@@ -1300,9 +1351,10 @@ impl FdTable {
     /// execve: closes every fd with the close-on-exec flag, returning the closed files.
     pub fn close_on_exec(&mut self) -> Vec<FileRef> {
         let mut closed = Vec::new();
-        for slot in &mut self.slots {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|s| s.cloexec) {
                 closed.extend(slot.take().map(|s| s.file));
+                self.next_fd = self.next_fd.min(i);
             }
         }
         self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
@@ -1314,10 +1366,14 @@ impl FdTable {
     pub fn close_range(&mut self, first: usize, last: usize, cloexec_only: bool) -> Vec<FileRef> {
         let mut closed = Vec::new();
         let end = last.saturating_add(1).min(self.slots.len());
-        for slot in self.slots.iter_mut().take(end).skip(first) {
+        for (i, slot) in self.slots.iter_mut().enumerate().take(end).skip(first) {
             match slot {
                 Some(s) if cloexec_only => s.cloexec = true,
-                _ => closed.extend(slot.take().map(|s| s.file)),
+                Some(_) => {
+                    closed.extend(slot.take().map(|s| s.file));
+                    self.next_fd = self.next_fd.min(i);
+                }
+                None => {}
             }
         }
         self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
@@ -1337,11 +1393,15 @@ impl FdTable {
     }
 
     fn copy_slots(&self, len: usize, nr_open: usize) -> Self {
+        // Reservations are not copied to the child, so the child's lowest free slot may drop to
+        // the earliest parent reservation.
+        let min_reserved = self.reserved.iter().copied().min().unwrap_or(len);
         Self {
             pipe_epoch: Arc::default(),
             slots: self.slots[..len].to_vec(),
             capacity: capacity_for(len, nr_open),
             reserved: Vec::new(),
+            next_fd: self.next_fd.min(min_reserved).min(len),
             holds_locks: false,
         }
     }
@@ -1540,5 +1600,87 @@ mod tests {
         let (unshared, closed) = t.unshare_close_range(180, 191, false, 192).unwrap();
         assert_eq!(unshared.capacity(), 192);
         assert_eq!(closed.len(), 2);
+    }
+
+    #[test]
+    fn next_fd_invariant_holds_across_all_mutations() {
+        let assert_invariant = |t: &FdTable| {
+            for i in 0..t.next_fd {
+                assert!(
+                    t.slots.get(i).is_some_and(Option::is_some) || t.reserved.contains(&i),
+                    "next_fd={} skipped free slot {}",
+                    t.next_fd,
+                    i
+                );
+            }
+        };
+
+        let mut t = FdTable::new();
+        let f = OpenFile::new(FileKind::Host(1), oflags::O_WRONLY);
+        assert_invariant(&t);
+
+        // Sequential installs advance next_fd monotonically.
+        for expected in 0..10 {
+            assert_eq!(t.install(f.clone(), expected % 2 == 1, 0..64), Ok(expected));
+            assert_eq!(t.next_fd, expected as usize + 1);
+            assert_invariant(&t);
+        }
+
+        // Installing at a higher minimum does not skip lower free slots.
+        t.close(4).unwrap();
+        assert_eq!(t.next_fd, 4);
+        assert_invariant(&t);
+        assert_eq!(t.install(f.clone(), false, 15..64), Ok(15));
+        assert_eq!(t.next_fd, 4);
+        assert_invariant(&t);
+
+        // Fixed install_at on next_fd advances next_fd; above next_fd keeps it.
+        assert!(t.install_at(20, f.clone(), false, 64).unwrap().is_none());
+        assert_eq!(t.next_fd, 4);
+        assert!(t.install_at(4, f.clone(), false, 64).unwrap().is_none());
+        assert_eq!(t.next_fd, 5);
+        assert_invariant(&t);
+        // Next install from 0 scans past occupied 5..10 and lands on 10.
+        assert_eq!(t.install(f.clone(), false, 0..64), Ok(10));
+        assert_eq!(t.next_fd, 11);
+        assert_invariant(&t);
+
+        // Reserve, fill, and unreserve update next_fd accurately.
+        assert_eq!(t.reserve(0..64, MAX_FDS), Ok(11));
+        assert_eq!(t.next_fd, 12);
+        assert_invariant(&t);
+        assert_eq!(t.reserve(0..64, MAX_FDS), Ok(12));
+        assert_eq!(t.next_fd, 13);
+        // Child clone drops parent reservations, so child's next_fd must allow allocating slot 11.
+        let mut child = t.clone();
+        assert_invariant(&child);
+        assert_eq!(child.install(f.clone(), false, 0..64), Ok(11));
+        assert_invariant(&child);
+
+        t.fill(11, f.clone(), false);
+        assert_eq!(t.next_fd, 13);
+        assert_invariant(&t);
+        t.unreserve(12);
+        assert_eq!(t.next_fd, 12);
+        assert_invariant(&t);
+        assert_eq!(t.install(f.clone(), false, 0..64), Ok(12));
+        assert_eq!(t.next_fd, 13);
+
+        // close_range with cloexec_only=true keeps next_fd; cloexec_only=false lowers it.
+        assert!(t.close_range(6, 8, true).is_empty());
+        assert_eq!(t.next_fd, 13);
+        assert_eq!(t.close_range(6, 8, false).len(), 3);
+        assert_eq!(t.next_fd, 6);
+        assert_invariant(&t);
+        assert_eq!(t.install(f.clone(), false, 0..64), Ok(6));
+        assert_eq!(t.next_fd, 7);
+
+        // close_on_exec lowers next_fd to the lowest closed cloexec fd (fd 1).
+        let closed = t.close_on_exec();
+        assert!(!closed.is_empty());
+        assert_eq!(t.next_fd, 1);
+        assert_invariant(&t);
+        assert_eq!(t.install(f.clone(), false, 0..64), Ok(1));
+        assert_invariant(&t);
     }
 }

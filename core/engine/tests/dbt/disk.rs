@@ -1108,3 +1108,86 @@ fn validate_and_prewarm_validated_source_round_trip() {
         assert_eq!(fresh.block_count(), 0);
     }
 }
+
+#[test]
+fn streaming_export_handles_empty_arena_and_superpage_prewarm_recheck() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    // Map an isolated 2 MiB-aligned superpage for executable code to exercise exec_span_view's
+    // 2 MiB superpage caching across prewarm, single-pass dbt_recheck, and streaming export.
+    const SUPER_BASE: u64 = 0x2000_0000;
+    const SUPER_LEN: u64 = 1 << 21;
+    const SUPER_SRC: DbtSource = DbtSource {
+        start: SUPER_BASE,
+        len: SUPER_LEN,
+        id: [0x91, 0x92, 0x93, 0x94, SUPER_LEN],
+    };
+    const NBLOCKS: usize = 16;
+
+    let mut backing = vec![0u8; SUPER_LEN as usize + PAGE_SIZE as usize];
+    let align_off = (PAGE_SIZE as usize - (backing.as_ptr() as usize & (PAGE_SIZE as usize - 1)))
+        & (PAGE_SIZE as usize - 1);
+    let host_base = NonNull::new(unsafe { backing.as_mut_ptr().add(align_off) }).unwrap();
+    let write_block = |buf: &mut [u8], idx: usize, val: u16| {
+        let off = align_off + idx * PAGE_SIZE as usize;
+        let insns = [movz_x0(val), SVC];
+        for (k, w) in insns.iter().enumerate() {
+            buf[off + 4 * k..off + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    for i in 0..NBLOCKS {
+        write_block(&mut backing, i, (i + 1) as u16);
+    }
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(SUPER_BASE, host_base, SUPER_LEN, prot::READ | prot::EXEC)
+            .unwrap();
+    }
+    let mut cpu = unsafe { Cpu::new(&mmu) };
+
+    trim_dbt_pool();
+    let key = 0x9192_9394u64;
+    let image = {
+        let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+        let mut runner = Dbt::attach(&space, 0).unwrap();
+        for i in 0..NBLOCKS {
+            cpu.state_mut().pc = SUPER_BASE + i as u64 * PAGE_SIZE;
+            assert_eq!(runner.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], (i + 1) as u64);
+        }
+        assert_eq!(space.source_block_count(&SUPER_SRC), NBLOCKS);
+        let img = space
+            .export_source(&SUPER_SRC, None, NBLOCKS, 0)
+            .expect("streaming export must produce a valid image");
+        // After trimming templates while the space stays live, !merge must return None in O(1).
+        trim_dbt_pool();
+        assert!(space.export_source(&SUPER_SRC, None, 1, 0).is_none());
+        drop(runner);
+        space.set_sources(&[SUPER_SRC]);
+        img
+    };
+
+    // Prewarm into a shared code-group space whose shared ranges wholly cover SUPER_SRC
+    // (hoisted in_shared_range fast path + 2 MiB superpage exec_span_view).
+    let shared_space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    shared_space.share(&[SUPER_SRC]);
+    assert_eq!(
+        shared_space.prewarm_source(&mmu, &SUPER_SRC, &image),
+        Ok(NBLOCKS)
+    );
+
+    // Mutate > half of the pooled blocks in place so single-pass dbt_recheck abandons and flushes.
+    for i in 0..(NBLOCKS / 2 + 1) {
+        write_block(&mut backing, i, (100 + i) as u16);
+    }
+    let reused = DbtSpace::new(key, DbtRegs::Default).unwrap();
+    let mut runner = Dbt::attach(&reused, 0).unwrap();
+    cpu.state_mut().pc = SUPER_BASE;
+    assert_eq!(runner.run(&mut cpu), Exit::Svc { imm: 0 });
+    assert_eq!(cpu.state().x[0], 100);
+    assert_eq!(runner.stats().flushes, 1);
+}
