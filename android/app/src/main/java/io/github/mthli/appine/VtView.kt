@@ -1866,10 +1866,11 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             scroller.forceFinished(true)
         }
         // A mouse's buttons and drags go to a program tracking it as they are, from the press on,
-        // unless Shift is held (Ghostty's mouse-shift-capture = false)
+        // unless Shift is held and the program did not ask for Shift capture with XTSHIFTESCAPE
+        // (Ghostty's default mouse-shift-capture = false)
         val down = event.actionMasked == MotionEvent.ACTION_DOWN && drag == DRAG_NONE
         val mouse = tab != 0L && event.isFromSource(InputDevice.SOURCE_MOUSE) && !touchpadGesture(event)
-        if (mouse && (down && mouseTracking && !event.held(KeyEvent.META_SHIFT_ON) || mouseButton != 0)) {
+        if (mouse && (down && mouseTracking && (!event.held(KeyEvent.META_SHIFT_ON) || VtNative.mouseShiftCapture(tab)) || mouseButton != 0)) {
             mouseButtons(event)
             return true
         }

@@ -123,6 +123,12 @@ internal object VtNative {
      */
     @JvmStatic external fun mouse(tab: Long, action: Int, button: Int, mods: Int, x: Float, y: Float, pressed: Boolean): ByteArray?
 
+    /**
+     * Whether the program wants mouse events with Shift held, as set by XTSHIFTESCAPE
+     * (`CSI > Ps s`). False when the program has not requested it.
+     */
+    @JvmStatic external fun mouseShiftCapture(tab: Long): Boolean
+
     /** Encodes focus gained or lost; empty when the program did not ask for focus events. */
     @JvmStatic external fun focus(tab: Long, gained: Boolean): ByteArray?
 
@@ -138,9 +144,9 @@ internal object VtNative {
     /**
      * Starts a selection gesture (Ghostty's double- and triple-click selection) at viewport cell
      * ([x], [y]), pixel ([px], [py]) from the grid's corner: selects the word ([GESTURE_WORD]) or
-     * the line ([GESTURE_LINE]: soft wraps joined, blanks at its ends left out, a prompt left out
-     * when OSC 133 marks it) there, for [gestureDrag] to extend; false when there is none there
-     * (the selection is then cleared).
+     * the line ([GESTURE_LINE]: soft wraps joined, leading and trailing whitespace kept, a prompt
+     * left out when OSC 133 marks it) there, for [gestureDrag] to extend; false when there is none
+     * there (the selection is then cleared).
      */
     @JvmStatic external fun gesturePress(tab: Long, behavior: Int, x: Int, y: Int, px: Float, py: Float): Boolean
 

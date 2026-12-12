@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: per-file gpu/ rerun-if-changed, stamp+mtime guards skipping up-to-date CMake/Ninja/Zig builds, and SHA-256 content stamps in gpu/CMakeLists.txt)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: libghostty-vt upgraded to 1.1.0 in fetch-ghostty, build.rs and static notices)
 
 ## Responsibilities
 
@@ -64,7 +64,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   code generation when unchanged, and `config.h` is rewritten only when its content changes. The static
   archive and Android Vulkan, log and Hardware Buffer libraries link into `libappine.so`.
 - On an Android target `build.rs` asserts the libghostty-vt source (`build.zig` in
-  `target/ghostty/libghostty-vt-1.0.0`, or `APPINE_GHOSTTY_SRC`) and the release's Zig packages
+  `target/ghostty/libghostty-vt-1.1.0`, or `APPINE_GHOSTTY_SRC`) and the release's Zig packages
   beside it (the same path with `-deps`), panics on any architecture but aarch64, and skips invoking
   Zig when `include/ghostty/vt.h` exists, `.appine-zig-stamp` (recording `ZIG`, `src` and target)
   matches, and `libghostty-vt.a` is newer than `LIB_VERSION`, `build.zig.zon`, `build.zig` and
@@ -78,7 +78,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   source's `pkg/wuffs/build.zig.zon`; vt.c decodes PNG images with the Wuffs in the archive), and
   links `libghostty-vt.a` statically into `libappine.so` (with uucode, simdutf, Highway, Wuffs, the
   translate-c helpers and Zig's compiler_rt); `vt.rs` also links the system's libjnigraphics. The
-  build finds the NDK through `ANDROID_NDK_HOME`, and libghostty-vt 1.0.0 requires Zig 0.17.x,
+  build finds the NDK through `ANDROID_NDK_HOME`, and libghostty-vt 1.1.0 requires Zig 0.17.x,
   which its own build checks (`minimum_zig_version`). Every Android build, CI's included,
   therefore needs Zig and the fetched release.
 - `scripts/fetch-ghostty [dir]` handles the release's source tarball and its dependency tarball
@@ -123,7 +123,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   without a Gradle generation task. The catalog lists, in order: Appine (its notice and the
   repository's `LICENSE`); Fuchsia's
   BSD-style licence for the line-discipline parts adapted from Starnix (`kernel/tty`); virglrenderer; the
-  terminal's components with their texts from `android/licenses/` (libghostty-vt 1.0.0, uucode
+  terminal's components with their texts from `android/licenses/` (libghostty-vt 1.1.0, uucode
   with the Unicode and Hoehrmann licences, simdutf, Highway and Wuffs under their MIT or BSD option,
   translate-c, Zig's compiler_rt, JetBrains Mono's OFL); Alpine (each package's version, licence, origin and commit
   from the tarball's `lib/apk/db/installed`, then the bundled packages' from their `.PKGINFO`, doas
@@ -208,7 +208,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
 ### Outbound
 
 - cargo-ndk, NDK 29, AGP, Gradle and the Android libraries listed above.
-- Zig 0.17.x, libghostty-vt 1.0.0 source/dependency archives and `cc`.
+- Zig 0.17.x, libghostty-vt 1.1.0 source/dependency archives and `cc`.
 - `android/native` runtime sources, terminal sources and `android/setup`'s `scripts/fetch-rootfs` output.
 - Release archives use git, `cargo vendor`, `fetch-ghostty`, `fetch-rootfs`,
   gitlab.alpinelinux.org, distfiles.alpinelinux.org, curl, tar, awk and a SHA-512 tool.

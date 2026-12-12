@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/vtgestures.md` for the paired decision history (decisions from before the split are D6, D11 and the gesture/selection/scrolling parts of D1 and D5 in `.agents/decisions/android/vtview.md`, and D25, D30, D31, D34, D40 and the gesture/selection/mouse/prompt-tap/scrolling parts of D7, D16, D17, D43, D46 and D48 in `.agents/decisions/android/terminal.md`).
 >
 > Verified: 2026-11-22 (split out of android/vtview, inherited from the android/terminal full mapping of 2026-11-11 and its later maintenance; the boundary was checked against the source at the split)
+>
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: XTSHIFTESCAPE mouseShiftCapture query, built-in TRACK_LAST_CELL motion dedup and 1.1.0 triple-click whitespace retention)
 
 ## Responsibilities
 
@@ -21,7 +23,7 @@ prompt-tap actions on `VtView`:
 
 Root: in `android/app/src/main/java/io/github/mthli/appine/VtView.kt`, the `Selection`, `Touch`,
 `A mouse or touchpad` and `Scrolling` sections; and in `hosts/android/src/vt.c`, `appine_vt_mouse`
-in `Mouse and focus` plus the `Selection`, `Links` and `Taps on the prompt` sections.
+and `appine_vt_mouse_shift_capture` in `Mouse and focus` plus the `Selection`, `Links` and `Taps on the prompt` sections.
 
 Outside the module: `VtView` lifecycle, grid metrics, frame integration and height-shrink preview,
 cursor/password timers, keyboard/IME/paste input, focus events, search and `jumpToPrompt`, plus
@@ -70,9 +72,9 @@ and prompt-mark parsing (`android/vtcore`); link opening and activity host callb
   triple-click drags, through libghostty-vt's selection gesture, below); lifted, the menu comes
   up, and a press that did not drag counts as a tap (one that dragged ends the row of taps). A
   fourth tap counts as a first, and so does a tap after one that opened a link. The line is
-  Ghostty's triple-click line: the soft-wrapped line with blanks at its ends left out, cut where
-  an OSC 133 prompt mark starts or ends a part of it. A second or third tap on blanks selects
-  nothing and goes on as a single tap.
+  Ghostty's triple-click line: the soft-wrapped line with leading and trailing whitespace kept,
+  cut where an OSC 133 prompt mark starts or ends a part of it. A second tap on blanks selects
+  nothing and goes on as a single tap (a third tap selects the line, blank rows included).
 - Word and line selections and the drags after them go through libghostty-vt's selection gesture
   (`VtNative.gesturePress`, `gestureDrag`, `gestureEnd`; vt.c keeps one gesture per terminal): the
   press selects the word or line at its cell, which the gesture tracks through output, and a drag
@@ -95,18 +97,19 @@ and prompt-mark parsing (`android/vtcore`); link opening and activity host callb
   menu); moved on past the touch slop, the selection and the output found are dropped and the
   program gets a left-button drag instead (press at the long-pressed point, motion while moving,
   release where the finger lifts).
-- A mouse or touchpad (not a finger) pressed while the program tracks the mouse, Shift not held at
-  the press, goes to it as it is: the first button pressed (left, right or middle; a touchpad tap
-  is left) with modifiers, motion while it is held and its release, bypassing the gestures (it
-  clears a selection and takes focus without opening the IME). Without tracking, or with Shift
-  held (always: the C API does not expose a program's XTSHIFTESCAPE, so this is Ghostty's
-  `mouse-shift-capture = never`, not its default), it selects as in a desktop terminal (below). A
+- A mouse or touchpad (not a finger) pressed while the program tracks the mouse goes to it as it
+  is unless Shift is held at the press and the program did not request Shift capture with
+  XTSHIFTESCAPE (`VtNative.mouseShiftCapture(tab)`, Ghostty's default `mouse-shift-capture = false`):
+  the first button pressed (left, right or middle; a touchpad tap is left) with modifiers, motion
+  while it is held and its release, bypassing the gestures (it clears a selection and takes focus
+  without opening the IME). Without tracking, or with Shift held when the program has not set
+  XTSHIFTESCAPE to 1, it selects as in a desktop terminal (below). A
   touchpad's two-finger swipe or pinch (classified from Android 14 on) takes the finger gestures
   instead; earlier, and for other multi-finger swipes, delivered as mouse touches it would select.
   Hover (no button) is sent as motion while the program tracks the mouse. Which of these the
   program gets is the encoder's choice by its mode (1000 none of the motion, 1002 motion with a
-  button held, 1003 all), and vt.c skips motion within the cell of the last event it encoded,
-  press or release included (except in SGR-Pixels format).
+  button held, 1003 all), and `GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL` skips motion within the
+  cell of the last event encoded, press or release included (except in SGR-Pixels format).
 - Selecting with a mouse (`pointer`, as Ghostty does on Linux; the first button pressed owns the
   rest of its stream, and every press takes the focus):
   - The left button (a touchpad's tap) goes to libghostty-vt's selection gesture with its press
@@ -116,8 +119,8 @@ and prompt-mark parsing (`android/vtcore`); link opening and activity host callb
     from it selects by cells, a cell counting once the drag passes its point 60% of the way across
     (libghostty-vt's threshold), a rectangle while Ctrl (or Meta) and Alt are held (checked at
     each move); a second click selects the word and a third the line (with Ctrl or Meta, the
-    command's output), each dragging on by its unit; a second or third on empty cells leaves the
-    selection as it was. Held past the grid's edges, the drag scrolls as below.
+    command's output), each dragging on by its unit; a second on empty cells leaves the
+    selection as it was, while a third selects the blank line. Held past the grid's edges, the drag scrolls as below.
   - Shift+press, with a selection and later than the double-tap timeout after the last left press,
     extends the selection from that press by its unit instead (Ghostty's), when the gesture still
     has it; otherwise it is a plain press.
@@ -267,7 +270,7 @@ and prompt-mark parsing (`android/vtcore`); link opening and activity host callb
   `pasteClipboard`, `zoom`, `clearResizePreview`, scroll-bar range/offset/extent hooks, and
   frame-header fields (`altScreen`, `mouseTracking`, `altScroll`, `scrollTotal`/`scrollOffset`/
   `scrollLen`, `atBottom`, selection bounds).
-- `android/vtcore`: `VtNative` calls for `mouse`, `scroll`, `gesturePress`/`Drag`/`End`,
+- `android/vtcore`: `VtNative` calls for `mouse`, `mouseShiftCapture`, `scroll`, `gesturePress`/`Drag`/`End`,
   `mousePress`/`Drag`/`Release`, `selectContext`/`Grab`/`To`/`Adjust`/`Rectangle`/`All`/`Output`/
   `Clear`, `outputAt`, `copy`, `link`, `promptClick`, which hold the tab lock.
 - `android/terminal`: `Host.onLink`, `Host.onZoom` (via `zoom`), and `MainActivity`'s pinned night
@@ -284,10 +287,11 @@ and prompt-mark parsing (`android/vtcore`); link opening and activity host callb
   configuration night mode, while its ripple follows the theme. A fixed dark theme with a light
   configuration mixed a light surface with a white ripple. `MainActivity` (`android/terminal`)
   pins its night configuration before creating the window; retain the system `TYPE_FLOATING` menu.
-- libghostty-vt's mouse encoder deduplicates motion only when asked (off by default) and forgets
-  its last cell whenever `set_from_terminal` or the size option is set, which `appine_vt_mouse`
-  does for every event; so vt.c keeps the last cell itself, updated only when an event was
-  encoded.
+- libghostty-vt's mouse encoder deduplicates motion per cell when
+  `GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL` is enabled in `wrap`, preserving the remembered cell
+  across unchanged `set_from_terminal` and `OPT_SIZE` calls and resetting it automatically when the
+  tracking mode, output format or cell/screen size changes (except in SGR-Pixels format, where
+  every pixel motion is reported).
 - `GestureDetector` with a double-tap listener (any `SimpleOnGestureListener`) gives the second
   tap of a double tap to that listener: `onSingleTapUp` never sees it and a drag starting there
   does not scroll. `VtView` therefore uses a plain `OnGestureListener`, and takes the press of a

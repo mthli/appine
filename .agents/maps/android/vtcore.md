@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial corrected below, 0 refuted; confirmed bugs and debts recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: lock-free Tab::frame_dirty skip, Mutex<bool> COMPRESSOR retry, reset_prompt_state/tmux_started fixes, and appine_vt_snapshot_committed)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: libghostty-vt 1.1.0 upgrade, mouseShiftCapture JNI, TRACK_LAST_CELL in wrap and XTSHIFTESCAPE reset in settle)
 
 ## Responsibilities
 
@@ -16,7 +16,7 @@ all JNI in `hosts/android/src/vt.rs`, and `hosts/android/src/vt.c` with three ex
 
 - `android/vtrender`: frame-format specification and Frames.
 - `android/vtview`: Input, Paste, `appine_vt_focus` in Mouse and focus, and Search.
-- `android/vtgestures`: `appine_vt_mouse` in Mouse and focus, Selection, Links and Taps on the prompt.
+- `android/vtgestures`: `appine_vt_mouse` and `appine_vt_mouse_shift_capture` in Mouse and focus, Selection, Links and Taps on the prompt.
 
 Kotlin session/login lifecycle belongs to `android/vt`, service policy to `android/service`
 and the activity to `android/terminal`.
@@ -37,14 +37,14 @@ and the activity to `android/terminal`.
 
 ### JNI surface and callers
 
-All 51 `@JvmStatic external` declarations have matching `Java_io_github_mthli_appine_VtNative_*`
+All 52 `@JvmStatic external` declarations have matching `Java_io_github_mthli_appine_VtNative_*`
 exports.
 
 | Caller or role | Functions |
 | --- | --- |
 | Session lifetime and app output | `create`, `restore`, `setCursor`, `setTheme`, `print`, `pump`, `destroy` |
 | Terminal state and save/trim | `title`, `atPrompt`, `busy`, `clear`, `reset`, `message`, `transcript`, `snapshot`, `version`, `recentlyActive`, `compressAll`, `dropImages` |
-| Display and input | `frame`, `image`, `passwordInput`, `resize`, `key`, `paste`, `mouse`, `focus`, `scroll`, `jumpPrompt` |
+| Display and input | `frame`, `image`, `passwordInput`, `resize`, `key`, `paste`, `mouse`, `mouseShiftCapture`, `focus`, `scroll`, `jumpPrompt` |
 | Touch and pointer selection | `gesturePress`, `gestureDrag`, `gestureEnd`, `mousePress`, `mouseDrag`, `mouseRelease`, `selectContext`, `selectGrab`, `selectTo`, `selectAdjust`, `selectRectangle`, `selectAll` |
 | Output, links and search | `outputAt`, `selectOutput`, `selectClear`, `copy`, `link`, `promptClick`, `search`, `searchSelect`, `searchRows`, `searchEnd` |
 
@@ -66,7 +66,7 @@ Calls clone `Arc<Tab>` under `TABS`; kernel ops look up a temporary `Arc<Machine
 
 ### Terminal options and system callbacks
 
-`appine_vt_new` creates a Ghostty terminal; restore decodes and settles one. Both call `wrap`: allocate encoders/events, `pthread_once(&sys_once, install_sys)`, resize for pixel dimensions, install userdata/callbacks/options. If first terminal is restored, decode/settle precede system log install. Kotlin applies user cursor before pending messages and pump start (transcript fallback replay in `createTerminal` precedes that cursor call).
+`appine_vt_new` creates a Ghostty terminal; restore decodes and settles one. Both call `wrap`: allocate encoders/events, `pthread_once(&sys_once, install_sys)`, resize for pixel dimensions, enable `GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL`, install userdata/callbacks/options. If first terminal is restored, decode/settle precede system log install. Kotlin applies user cursor before pending messages and pump start (transcript fallback replay in `createTerminal` precedes that cursor call).
 
 | Setting | Contract on create and restore |
 | --- | --- |
@@ -239,7 +239,7 @@ Binary snapshots capture both screens, history, images, colours, modes, title, a
 `settle` prepares decoded state for a new shell with no callbacks installed (no app effects or console replies):
 
 1. Prepend CAN if off ground, DECRST 1049 if on alternate, and DECSTR (cursor, margins, attrs, cursor/keypad modes, palette).
-2. Reset private modes `5,9,1000,1002,1003,1004,1005,1006,1015,1016,2004,2026,2031,2048,5522` (reverse video, mouse tracking/formats, focus, bracketed paste, sync output, colour/size reports, Kitty paste; omit unsupported 1001). Set alt scroll 1007, pop Kitty kbd flags (`CSI <99u`), close OSC 8, empty OSC 0 title, reset OSC 22 pointer to text (full reset alone keeps pointer).
+2. Reset private modes `5,9,1000,1002,1003,1004,1005,1006,1015,1016,2004,2026,2031,2048,5522,9001` (reverse video, mouse tracking/formats, focus, bracketed paste, sync output, colour/size reports, Kitty paste, win32-input-mode; omit unsupported 1001). Set alt scroll 1007, reset XTSHIFTESCAPE (`CSI > 0 s`), pop Kitty kbd flags (`CSI <99u`), close OSC 8, empty OSC 0 title, reset OSC 22 pointer to text (full reset alone keeps pointer).
 3. Write OSC 133 C separately to mark what follows as output (protecting restored prompt rows from resize), query cursor X, CR LF only if X > 0, ED 0, clear selection, scroll to bottom.
 4. `wrap` resizes and reapplies options/callbacks; Kotlin applies user cursor defaults. History survives.
 
@@ -259,7 +259,7 @@ Binary snapshots capture both screens, history, images, colours, modes, title, a
 - `android/native` supplies `machine`, JNI string/exception helpers and `guarded!` panic
   containment. `kernel/tty` provides console I/O, resize, writer classification, password and
   foreground-process queries. `android/setup` supplies guest prompt hooks.
-- `android/build` pins and links libghostty-vt 1.0.0 with Wuffs into `libappine.so`. JNI
+- `android/build` pins and links libghostty-vt 1.1.0 with Wuffs into `libappine.so`. JNI
   uses NDK `libjnigraphics`. Native rendering/interaction use the sibling-owned C sections.
 - `VtSession.on*` runs on the pump thread. Kotlin posts UI/service work to main, coalesces
   reports, handles clipboard approval and checks session lifetime. Service policy routes effects,

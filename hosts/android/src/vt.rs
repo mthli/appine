@@ -196,6 +196,7 @@ unsafe extern "C" {
         out: *mut u8,
         cap: usize,
     ) -> isize;
+    fn appine_vt_mouse_shift_capture(vt: *mut AppineVt) -> bool;
     fn appine_vt_focus(vt: *mut AppineVt, gained: bool, out: *mut u8, cap: usize) -> isize;
     fn appine_vt_gesture_press(
         vt: *mut AppineVt,
@@ -1691,6 +1692,20 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_mouse<'l>(
             )
         };
         encoded(&mut env, &out, n)
+    })
+}
+
+/// Whether the program wants mouse events with Shift held, as set by XTSHIFTESCAPE (`CSI > Ps s`).
+/// False when the tab is gone or the program has not requested it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_mthli_appine_VtNative_mouseShiftCapture<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+    handle: jlong,
+) -> jboolean {
+    guarded!("VtNative.mouseShiftCapture", 0, {
+        tab(handle).is_some_and(|tab| unsafe { appine_vt_mouse_shift_capture(tab.term().0) })
+            as jboolean
     })
 }
 

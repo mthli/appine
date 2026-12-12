@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-const GHOSTTY: &str = "libghostty-vt-1.0.0";
+const GHOSTTY: &str = "libghostty-vt-1.1.0";
 
 fn main() {
     println!("cargo:rerun-if-changed=src/vt.c");

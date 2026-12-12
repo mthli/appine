@@ -587,11 +587,6 @@ typedef struct AppineVt {
   int64_t resize_output_at;
   // The console reads a password (appine_vt_set_password_input): frames give the cursor as a lock
   bool password_input;
-  // The cell of the last mouse event reported, to report motion once per cell rather than for
-  // every pixel a drag or hover moves: the encoder's own deduplication forgets the cell whenever
-  // its options are set, which appine_vt_mouse does for every event
-  int mouse_x;
-  int mouse_y;
   // The search (appine_vt_search), NULL while none runs. Frames drive it: each one catches it up
   // with the terminal and marks its matches in the viewport
   GhosttySearch search;
@@ -1100,8 +1095,8 @@ static void settle(GhosttyTerminal term) {
   if (screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE) append(&seq, "\x1b[?1049l");
   append(&seq, "\x1b[!p");
   // (1001, highlight tracking, is not implemented: resetting it would only log a warning)
-  append(&seq, "\x1b[?5;9;1000;1002;1003;1004;1005;1006;1015;1016;2004;2026;2031;2048;5522l");
-  append(&seq, "\x1b[?1007h\x1b[<99u\x1b]8;;\x1b\\\x1b]0;\x1b\\\x1b]22;\x1b\\");
+  append(&seq, "\x1b[?5;9;1000;1002;1003;1004;1005;1006;1015;1016;2004;2026;2031;2048;5522;9001l");
+  append(&seq, "\x1b[?1007h\x1b[>0s\x1b[<99u\x1b]8;;\x1b\\\x1b]0;\x1b\\\x1b]22;\x1b\\");
   if (seq.ptr != NULL) ghostty_terminal_vt_write(term, seq.ptr, seq.len);
   seq.len = 0;
   // Output first: a line feed in a prompt's input marks the next row as the prompt's
@@ -1198,8 +1193,8 @@ static AppineVt *wrap(GhosttyTerminal term, uint16_t cols, uint16_t rows, uint32
   pthread_once(&sys_once, install_sys);
   // Cell sizes are only known to libghostty-vt through resize (size reports, images)
   ghostty_terminal_resize(vt->term, cols, rows, cell_width, cell_height);
-  vt->mouse_x = -1;
-  vt->mouse_y = -1;
+  bool track_last_cell = true;
+  ghostty_mouse_encoder_set(vt->mouse, GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, &track_last_cell);
   vt->progress_state = -1;
 
   // The value itself is the userdata (since Ghostty 1.4; read through *(void **)value before)
@@ -2587,15 +2582,6 @@ int appine_vt_paste(AppineVt *vt, const uint8_t *data, size_t len, bool allow_un
 // left and right.
 ptrdiff_t appine_vt_mouse(AppineVt *vt, int action, int button, uint16_t mods, float x, float y,
                           bool pressed, uint8_t *out, size_t cap) {
-  // The cell as the encoder takes it (clamped to the grid); SGR-Pixels reports every pixel
-  int cx = x < 0 ? 0 : (int)(x / (float)vt->cell_width);
-  int cy = y < 0 ? 0 : (int)(y / (float)vt->cell_height);
-  if (cx >= vt->cols) cx = vt->cols - 1;
-  if (cy >= vt->height) cy = vt->height - 1;
-  if (action == GHOSTTY_MOUSE_ACTION_MOTION && cx == vt->mouse_x && cy == vt->mouse_y &&
-      !mode_on(vt, GHOSTTY_MODE_MOUSE_FORMAT_SGR_PIXELS)) {
-    return 0;
-  }
   ghostty_mouse_encoder_set_from_terminal(vt->mouse, vt->term);
   GhosttyMouseEncoderSize size = GHOSTTY_INIT_SIZED(GhosttyMouseEncoderSize);
   size.screen_width = (uint32_t)vt->cols * vt->cell_width;
@@ -2620,11 +2606,16 @@ ptrdiff_t appine_vt_mouse(AppineVt *vt, int action, int button, uint16_t mods, f
       GHOSTTY_SUCCESS) {
     return -1;
   }
-  if (len > 0) {
-    vt->mouse_x = cx;
-    vt->mouse_y = cy;
-  }
   return (ptrdiff_t)len;
+}
+
+// Whether the program wants mouse events with Shift held, as set by XTSHIFTESCAPE (CSI > Ps s);
+// false when the program has not set it (Ghostty's default mouse-shift-capture = false).
+bool appine_vt_mouse_shift_capture(AppineVt *vt) {
+  bool capture = false;
+  return ghostty_terminal_get(vt->term, GHOSTTY_TERMINAL_DATA_MOUSE_SHIFT_CAPTURE, &capture) ==
+             GHOSTTY_SUCCESS &&
+         capture;
 }
 
 // Encodes focus gained or lost when the program asked for focus events (mode 1004); returns the
@@ -2737,10 +2728,10 @@ void appine_vt_select_clear(AppineVt *vt);
 
 // Starts a gesture at viewport cell (x, y), at pixel (px, py) from the grid's corner: selects the
 // word (behavior GHOSTTY_SELECTION_GESTURE_BEHAVIOR_WORD) or the line (_LINE) there. A line is
-// Ghostty's triple-click line: the whole soft-wrapped line with its leading and trailing blanks
-// trimmed, stopping where a prompt mark (OSC 133) starts or ends a part of it, so a command is
-// selected without its prompt. False when there is none there (blank cells), with any earlier
-// selection cleared and the gesture ended.
+// Ghostty's triple-click line: the whole soft-wrapped line with leading and trailing whitespace
+// kept, stopping where a prompt mark (OSC 133) starts or ends a part of it, so a command is
+// selected without its prompt. False when there is none there (such as a word press on blank
+// cells), with any earlier selection cleared and the gesture ended.
 bool appine_vt_gesture_press(AppineVt *vt, int behavior, uint16_t x, uint16_t y, double px,
                              double py) {
   appine_vt_select_clear(vt);
@@ -2824,8 +2815,9 @@ void appine_vt_gesture_end(AppineVt *vt) { ghostty_selection_gesture_reset(vt->g
 // Presses the left button at viewport cell (x, y), at pixel (px, py) from the grid's corner, at
 // time_ns on a monotonic clock, a press within interval_ns of the last and a cell's width of it
 // counting as its next click. Installs the click's selection (none after a first click, which
-// clears it; a second or third on blanks leaves the selection as it was) and returns the click
-// count (1 to 3), or 0 when the press could not be applied (the gesture is then reset).
+// clears it; a second on blanks leaves the selection as it was, while a third selects the blank
+// line) and returns the click count (1 to 3), or 0 when the press could not be applied (the
+// gesture is then reset).
 int appine_vt_mouse_press(AppineVt *vt, uint16_t x, uint16_t y, double px, double py,
                           uint64_t time_ns, uint64_t interval_ns, bool output) {
   drop_anchor(vt);
