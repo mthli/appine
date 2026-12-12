@@ -107,7 +107,6 @@ unsafe extern "C" {
     fn AAudioStream_requestStart(stream: *mut AAudioStream) -> AAudioResult;
     fn AAudioStream_requestPause(stream: *mut AAudioStream) -> AAudioResult;
     fn AAudioStream_requestStop(stream: *mut AAudioStream) -> AAudioResult;
-    fn AAudioStream_requestFlush(stream: *mut AAudioStream) -> AAudioResult;
     fn AAudioStream_getFormat(stream: *mut AAudioStream) -> AAudioFormat;
     fn AAudioStream_getFramesPerBurst(stream: *mut AAudioStream) -> i32;
     fn AAudioStream_getFramesWritten(stream: *mut AAudioStream) -> i64;
@@ -486,7 +485,6 @@ impl AudioStream for AndroidAudioStream {
         if let Some(native) = &slot.native {
             unsafe {
                 let _ = AAudioStream_requestStop(native.raw);
-                let _ = AAudioStream_requestFlush(native.raw);
             }
         }
     }

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh: 15 adversarial claims checked by independent verifier — 14 confirmed, 1 partial corrected below, 0 refuted; precision fixes and confirmed bugs/debts recorded)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: in-process NDK libaaudio playback backend in hosts/android/src/audio.rs wired unconditionally in Native.start)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: remove invalid AAudioStream_requestFlush after requestStop and verify AAudio playback on physical Galaxy S23)
 
 ## Responsibilities
 
@@ -212,4 +212,4 @@ None.
 
 - Verify both AHB routes, guest mmap and teardown on physical 16 KiB-page hardware, including driver stalls and OEM-delayed binds.
 - Verify the packaged browser client on Debian and on 16 KiB-page Android.
-- Verify in-process NDK AAudio playback, concurrent multi-substream mixing, Bluetooth/headset route-change reconnect, background/lockscreen playback, and clean shutdown on physical ARM64 Android hardware.
+- Verify in-process NDK AAudio Bluetooth/headset route-change reconnect, background/lockscreen playback, Debian audio workloads, and 16 KiB-page hardware (Alpine RW/MMAP/LowLatency playback, concurrent mixing, `amixer`, `ffmpeg`, `sox`, `pulseaudio`, `SIGKILL`, and restart passed on 4 KiB-page Android 16 Galaxy S23).
