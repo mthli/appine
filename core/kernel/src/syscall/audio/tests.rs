@@ -553,7 +553,7 @@ fn control_mixer_tlv_chmap_and_events_across_two_fds() {
             .unwrap();
         fs::ioctl(cx, ctl1, SNDRV_CTL_IOCTL_ELEM_WRITE, addr).unwrap();
 
-        // Out-of-range volume and read-only chmap reject cleanly.
+        // Out-of-range volume/switch and read-only chmap reject cleanly.
         val.fill(0);
         w_u32(&mut val, 0, 1);
         w_i64(&mut val, 72, 101);
@@ -563,6 +563,17 @@ fn control_mixer_tlv_chmap_and_events_across_two_fds() {
             fs::ioctl(cx, ctl1, SNDRV_CTL_IOCTL_ELEM_WRITE, addr),
             Err(Errno::EINVAL)
         );
+        for bad_bool in [-1i64, 2] {
+            val.fill(0);
+            w_u32(&mut val, 0, 2);
+            w_i64(&mut val, 72, bad_bool);
+            cx.write_user(UserSlice::new(addr, val.len()), &val)
+                .unwrap();
+            assert_eq!(
+                fs::ioctl(cx, ctl1, SNDRV_CTL_IOCTL_ELEM_WRITE, addr),
+                Err(Errno::EINVAL)
+            );
+        }
         val.fill(0);
         w_u32(&mut val, 0, 3);
         cx.write_user(UserSlice::new(addr, val.len()), &val)

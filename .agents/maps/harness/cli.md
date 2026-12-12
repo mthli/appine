@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `--export <tar.gz>` CLI option and backup round-trip integration test)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: `audio_programs` integration suite with `PacedNullAudioBackend` and `tests/guest/audio.c`)
 
 ## Responsibilities
 
@@ -31,7 +31,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
   `--low-port-offset <n>`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`,
   `--version`; `appine-run --rootfs <dir> --import <tar.gz>` makes a store, and
   `appine-run --rootfs <dir> --export <tar.gz>` streams a PAX `.tar.gz` backup.
-- `cargo test --workspace` (the three integration test files build only on aarch64 Linux).
+- `cargo test --workspace` (the four integration test files build only on aarch64 Linux).
 
 ## Data flow / lifecycle
 
@@ -97,6 +97,17 @@ benchmarks are `harness`, differential testing `harness/diff`.
   memory-file opens and the lifetime of descriptors opened while the leader was alive.
 - In debug builds the host-refused TCP filter check runs `sockfilter` and the filtered DNAT
   variant of `net_regressions` on both tiers, using hook 14 to force the restricted-host path.
+- `audio_programs` runs end-to-end virtual ALSA guest tests through `Machine::start_with_devices`
+  with a test-only wall-clock-paced `PacedNullAudioBackend` (leaving `appine-run` CLI options
+  unchanged): offline Tier 0 and Tier 1 cases compile `tests/guest/audio.c` with `musl-gcc` to check
+  device absence without a backend, `/dev/snd` + `/proc/asound` + `/sys/class/sound` discovery,
+  control/mixer bounds (`EINVAL` on out-of-range volume/switch) and TLV/event subscriptions, all 6
+  PCM formats via blocking `WRITEI_FRAMES` + `DRAIN`, `MMAP_INTERLEAVED` + `SYNC_PTR` +
+  `poll`/`epoll` + `PAUSE`/`DROP`, `XRUN` recovery + freewheeling + `REWIND`/`FORWARD`, 16-stream
+  concurrency + `fork`/`SIGKILL` cleanup, `/dev/snd/timer` (`TREAD64`), and host-verified gain/mute
+  waveform scaling with zero stream leaks. A networked Tier 1 case (`APPINE_NETWORK_TESTS=1`) tests
+  real Alpine `alsa-utils` (`aplay -l/-L/-M`, `amixer`, `speaker-test`) and a compiled `libasound`
+  probe (`snd_ctl`, `snd_pcm` RW/MMAP/chmaps, `snd_timer`).
 - Without a store or `musl-gcc` the tests skip with a message (each rootfs test that skips says
   so), unless `APPINE_REQUIRE_ROOTFS=1` / `APPINE_REQUIRE_MUSL=1` (set in CI); bug-injection and
   BKL-watchdog tests run only in debug builds and return silently otherwise. No cargo test sends
@@ -108,7 +119,7 @@ benchmarks are `harness`, differential testing `harness/diff`.
 ### Inbound
 
 - Developers, `harness` CI/benchmarks/LTP/survey/crash runners and `harness/diff` invoke appine-run.
-- Cargo test runs the three aarch64-Linux integration files.
+- Cargo test runs the four aarch64-Linux integration files.
 
 ### Outbound
 

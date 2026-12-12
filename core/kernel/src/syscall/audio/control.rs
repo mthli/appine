@@ -330,6 +330,9 @@ pub(in crate::syscall) fn control_ioctl(
                 }
                 2 => {
                     let v = r_i64(&val, 72);
+                    if !(0..=1).contains(&v) {
+                        return Err(Errno::EINVAL);
+                    }
                     ctl.card.set_unmuted(v != 0)
                 }
                 3 => return Err(Errno::EPERM),
