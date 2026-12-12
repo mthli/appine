@@ -124,6 +124,12 @@
     <string name="settings_group_system">システム</string>
 
     <string name="settings_distro">ディストリビューション</string>
+    <string name="settings_github_proxy">GitHub proxy</string>
+    <string name="github_proxy_direct">Direct</string>
+    <string name="github_proxy_gh_proxy">gh-proxy (https://gh-proxy.com)</string>
+    <string name="github_proxy_custom">Custom URL</string>
+    <string name="github_proxy_custom_hint">https://proxy.example.com/ or https://proxy.example.com/%s</string>
+    <string name="github_proxy_invalid">Only an https:// proxy URL is allowed</string>
     <string name="switch_title">%1$sに切り替えますか？</string>
     <string name="switch_message">すべてのセッションが終了し、/rootを含むrootfs内のすべてのファイルが削除されます。その後、%1$sがインポートされます。</string>
     <string name="switch_message_download">まず%1$s（%2$d MB）をダウンロードします。その間は現在のシステムを引き続き使用できます。完了後、すべてのセッションが終了し、/rootを含むrootfs内のすべてのファイルが削除されます。</string>

@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
 import android.view.View
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -94,6 +95,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private var service: TerminalService? = null
     private var insetsApplied = false
+    private lateinit var githubProxy: Preference
     private lateinit var distro: Preference
     private lateinit var packageSource: Preference
     private var sourceRequest = 0
@@ -187,6 +189,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
+        githubProxy = action(R.string.settings_github_proxy) { onGithubProxy() }
         distro = action(R.string.settings_distro) { onDistro() }
         packageSource = action(R.string.settings_package_source) { updateSources(openPicker = true) }
         exportBackup = action(R.string.settings_export_backup) { onExportBackup() }
@@ -275,7 +278,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             summary = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
         }
 
-        group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
+        group(R.string.settings_group_system, githubProxy, distro, packageSource, account, exportBackup, importBackup, reset)
         group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
         group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
         group(R.string.settings_group_debug, tier, gpu, export)
@@ -557,6 +560,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     // ---- Display ----
 
     private fun render() {
+        updateGithubProxySummary()
         val s = service
         if (s == null) {
             for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, runPolicy, fileAccess, privacy,
@@ -616,6 +620,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             true,
             s.englishKeyboard,
         )
+        updateGithubProxySummary()
         allowStateRestoration()
     }
 
@@ -657,6 +662,75 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     }
 
     // ---- Actions ----
+
+    private fun updateGithubProxySummary() {
+        if (!::githubProxy.isInitialized) return
+        val summary = when (GithubProxy.mode(requireContext())) {
+            GithubProxy.MODE_GH_PROXY -> getString(R.string.github_proxy_gh_proxy)
+            GithubProxy.MODE_CUSTOM -> {
+                val custom = GithubProxy.custom(requireContext())
+                if (GithubProxy.isValidCustom(custom)) custom else getString(R.string.github_proxy_invalid)
+            }
+            else -> getString(R.string.github_proxy_direct)
+        }
+        githubProxy.summary = summary
+        githubProxy.isEnabled = true
+    }
+
+    private fun onGithubProxy() {
+        val labels = arrayOf(
+            getString(R.string.github_proxy_direct),
+            getString(R.string.github_proxy_gh_proxy),
+            getString(R.string.github_proxy_custom),
+        )
+        val modes = arrayOf(
+            GithubProxy.MODE_DIRECT,
+            GithubProxy.MODE_GH_PROXY,
+            GithubProxy.MODE_CUSTOM,
+        )
+        val current = modes.indexOf(GithubProxy.mode(requireContext())).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.settings_github_proxy)
+            .setSingleChoiceItems(labels, current) { dialog, i ->
+                dialog.dismiss()
+                if (modes[i] == GithubProxy.MODE_CUSTOM) {
+                    promptCustomGithubProxy()
+                } else {
+                    GithubProxy.setMode(requireContext(), modes[i])
+                    updateGithubProxySummary()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    private fun promptCustomGithubProxy() {
+        val input = EditText(requireContext()).apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI
+            hint = getString(R.string.github_proxy_custom_hint)
+            setText(GithubProxy.custom(requireContext()))
+            setSelection(text.length)
+        }
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.github_proxy_custom)
+            .setView(input)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok, null)
+            .create()
+        dialog.show()
+        dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val value = input.text?.toString().orEmpty().trim()
+            if (!GithubProxy.isValidCustom(value)) {
+                input.error = getString(R.string.github_proxy_invalid)
+                return@setOnClickListener
+            }
+            GithubProxy.setCustom(requireContext(), value)
+            updateGithubProxySummary()
+            dialog.dismiss()
+        }
+        Privacy.protect(dialog)
+    }
 
     private fun onPrivacyMode(enabled: Boolean) {
         if (enabled) {

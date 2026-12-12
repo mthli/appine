@@ -126,6 +126,12 @@
     <string name="settings_group_system">System</string>
 
     <string name="settings_distro">Distribution</string>
+    <string name="settings_github_proxy">GitHub proxy</string>
+    <string name="github_proxy_direct">Direct</string>
+    <string name="github_proxy_gh_proxy">gh-proxy (https://gh-proxy.com)</string>
+    <string name="github_proxy_custom">Custom URL</string>
+    <string name="github_proxy_custom_hint">https://proxy.example.com/ or https://proxy.example.com/%s</string>
+    <string name="github_proxy_invalid">Only an https:// proxy URL is allowed</string>
     <string name="switch_title">Switch to %1$s?</string>
     <string name="switch_message">All sessions end and every file in the rootfs, /root included, is deleted. Then %1$s is imported.</string>
     <string name="switch_message_download">%1$s (%2$d MB) is downloaded first, and you can keep using the current system meanwhile. Then all sessions end and every file in the rootfs, /root included, is deleted.</string>
