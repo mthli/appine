@@ -120,10 +120,18 @@ val rootfsAsset = tasks.register<RootfsAssetTask>("rootfsAsset") {
     outputDir.set(layout.buildDirectory.dir("generated/rootfs/assets"))
 }
 
-val browserAsset = tasks.register<BrowserAssetTask>("browserAsset") {
+val browserAsset = tasks.register<GuestBinaryAssetTask>("browserAsset") {
     source.set(repoRoot.file("hosts/android/open-url.c"))
+    outputName.set("appine-open-url")
     zig.set(zigExecutable)
     outputDir.set(layout.buildDirectory.dir("generated/browser/assets"))
+}
+
+val storageAsset = tasks.register<GuestBinaryAssetTask>("storageAsset") {
+    source.set(repoRoot.file("hosts/android/sdcardd.c"))
+    outputName.set("appine-sdcardd")
+    zig.set(zigExecutable)
+    outputDir.set(layout.buildDirectory.dir("generated/storage/assets"))
 }
 
 androidComponents {
@@ -142,14 +150,21 @@ androidComponents {
         }
         variant.sources.jniLibs?.addGeneratedSourceDirectory(buildRust, CargoNdkTask::outputDir)
         variant.sources.assets?.addGeneratedSourceDirectory(rootfsAsset, RootfsAssetTask::outputDir)
-        variant.sources.assets?.addGeneratedSourceDirectory(browserAsset, BrowserAssetTask::outputDir)
+        variant.sources.assets?.addGeneratedSourceDirectory(browserAsset, GuestBinaryAssetTask::outputDir)
+        variant.sources.assets?.addGeneratedSourceDirectory(storageAsset, GuestBinaryAssetTask::outputDir)
     }
 }
 
-/** A static Linux launcher: no guest curl, netcat, shell extensions or libc installation needed. */
-abstract class BrowserAssetTask : DefaultTask() {
+/**
+ * A static Linux guest binary (the browser launcher, the /sdcard FUSE daemon): no guest libc
+ * installation needed, and the same binary runs on Alpine and Debian.
+ */
+abstract class GuestBinaryAssetTask : DefaultTask() {
     @get:InputFile
     abstract val source: RegularFileProperty
+
+    @get:Input
+    abstract val outputName: Property<String>
 
     @get:Input
     abstract val zig: Property<String>
@@ -171,7 +186,7 @@ abstract class BrowserAssetTask : DefaultTask() {
         exec.exec {
             commandLine(zig.get(), "cc", "-target", "aarch64-linux-musl", "-static", "-O2", "-s",
                 "-std=c11", "-Wall", "-Wextra", "-Werror", source.get().asFile.path,
-                "-o", File(out, "appine-open-url").path)
+                "-o", File(out, outputName.get()).path)
         }
     }
 }

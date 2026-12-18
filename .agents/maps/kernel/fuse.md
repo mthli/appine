@@ -201,7 +201,10 @@ ancestors.
 ### Permissions and metadata reads
 
 `Conn::allows` gates even root: with `allow_other`, caller's `UserNs` must be `conn.user_ns` or a
-descendant; otherwise real/effective/saved UIDs and GIDs must all match `user_id`/`group_id`. With
+descendant, compared by namespace id (`is_ancestor_of`), never `Rc` identity — the initial
+namespace is a fresh copy per host-spawned process, so a daemon and a shell spawned separately
+hold different allocations of it (the /sdcard mount's every operation was `EACCES` until this was
+fixed); otherwise real/effective/saved UIDs and GIDs must all match `user_id`/`group_id`. With
 `default_permissions`, `Vfs::fuse_permission` checks cached attrs (skipping attr fetch for
 directory search if `searches_all()`). Without `default_permissions`, executing a regular file
 still requires an execute bit (`0o111`). `access` and `may_chdir` (`chdir`/`fchdir`/`chroot`) use

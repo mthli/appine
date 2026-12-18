@@ -49,6 +49,13 @@ Outside the module: `VtView` lifecycle, grid metrics, frame integration and heig
 - `TYPE_FLOATING` `ActionMode` opens after the next frame once a touch/handle selection drag, long-press word, double/triple tap lift, `Select all`, or right-click completes, and immediately at the press point for blank long-presses or unmoved mouse-mode long presses on blank cells (`selected == false`; over a word with `selected == true`, `endPress()` calls `endDrag()` so `menuPending = true` opens after the next frame), never after a mouse left button. Offers `Open link`, `Copy`, `Paste` (when `clipboard.hasPrimaryClip()`), `Select output`, `Select all`, and `Rectangle`/`Lines` toggle, tracking `screen.selFrom`/`selTo` bounds in `onGetContentRect` and finishing if a frame clears selection while `menuX < 0`. `Copy` formats unwrapped plain text with trailing blanks trimmed (`VtNative.copy`), writes clipboard, and clears selection.
 - Pinch zoom (`ScaleGestureDetector`) steps font size by `1 dp` whenever `scaleRemainder` crosses `0.9`–`1.1` within `6`–`32 dp`, triggering `regrid()`, `SIGWINCH`, and `Host.onZoom`.
 
+- Hit-testing follows the glyph shown: `cellX(x, y)` maps the visual column under the finger to
+  its logical cell through `VtRenderer.logicalCellAt` (bidi may have moved it), and pixel
+  arguments to the native selection gesture go through `logicalPixelX` so the within-cell
+  threshold agrees. Selection handles point at the end's leading edge (mirrored on right-to-left
+  cells) and the floating menu rect bounds the selection's visual columns. Mouse reports to a
+  program tracking the mouse keep visual (viewport) columns.
+
 ### Scrolling and flings
 
 - Vertical finger drags and mouse wheel / touchpad scrolls (`WHEEL_ROWS = 3` rows per scroll event) route via `scrollWay()`: `WAY_WHEEL` (mouse buttons 4/5 when `mouseTracking`), `WAY_ARROWS` (Up/Down key presses on alternate screen with mode `1007` `altScroll`, enabled by default), or `WAY_VIEWPORT` (pixel scrolling).

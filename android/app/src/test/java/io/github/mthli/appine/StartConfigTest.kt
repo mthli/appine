@@ -168,6 +168,7 @@ class StartConfigTest {
         val assets = mutableMapOf(
             "doas.apk" to "doas-v1".toByteArray(),
             "appine-open-url" to "open-url-v1".toByteArray(),
+            "appine-sdcardd" to "sdcardd-v1".toByteArray(),
             "xdg-open.sh" to "#!/bin/sh\nexec /usr/local/libexec/appine-open-url \"$1\"\n".toByteArray(),
             "appine-gpu.sh" to "#!/bin/sh\nexec \"$@\"\n".toByteArray(),
             "profile.sh" to "# current profile\n".toByteArray(),
@@ -187,6 +188,8 @@ class StartConfigTest {
         store.files["/var/lib/appine/bash-startup-done"] = ByteArray(0)
         store.files["/usr/local/bin/appine-gpu"] = assets.getValue("appine-gpu.sh")
         store.files["/usr/local/libexec/appine-open-url"] = assets.getValue("appine-open-url")
+        store.files[Rootfs.STORAGE_DAEMON_PATH] = assets.getValue("appine-sdcardd")
+        store.files[Rootfs.STORAGE_SETUP_PATH] = assets.getValue("appine-sdcardd")
         store.files["/usr/local/bin/xdg-open"] = assets.getValue("xdg-open.sh")
         store.files["/etc/profile.d/appine.sh"] = assets.getValue("profile.sh")
         store.files["/var/lib/appine/zsh-rc-hook-done"] = ByteArray(0)
@@ -197,40 +200,52 @@ class StartConfigTest {
             distro = Rootfs.Distro.ALPINE,
             gpu = true,
             browserConfiguration = "12345\ntoken-1\n",
+            storageConfiguration = "12346\ntoken-1\n",
             importing = false,
             readAsset = ::readAsset,
         )
 
         assertTrue(prep.browserReady)
+        assertTrue(prep.storageReady)
         assertTrue(prep.openRcDone)
-        // Only /etc/appine/browser actually wrote data; doas.apk, appine-open-url, xdg-open and
-        // appine-gpu skipped redundant writes, and xdg-open.sh / appine-gpu.sh were not even read.
-        assertEquals(listOf(BrowserBridge.CONFIG_PATH), store.mutatingWrites)
+        // Only the bridge configurations actually wrote data; doas.apk, appine-open-url,
+        // appine-sdcardd, xdg-open and appine-gpu skipped redundant writes, and xdg-open.sh /
+        // appine-gpu.sh were not even read.
+        assertEquals(listOf(BrowserBridge.CONFIG_PATH, StorageBridge.CONFIG_PATH), store.mutatingWrites)
         assertFalse(assetsRead.contains("xdg-open.sh"))
         assertFalse(assetsRead.contains("appine-gpu.sh"))
         assertEquals("12345\ntoken-1\n", store.files[BrowserBridge.CONFIG_PATH]?.decodeToString())
+        assertEquals("12346\ntoken-1\n", store.files[StorageBridge.CONFIG_PATH]?.decodeToString())
 
         // After an app upgrade changes doas.apk and appine-open-url, both are refreshed.
         store.mutatingWrites.clear()
         assets["doas.apk"] = "doas-v2".toByteArray()
         assets["appine-open-url"] = "open-url-v2".toByteArray()
+        assets["appine-sdcardd"] = "sdcardd-v2".toByteArray()
         val upgraded = Rootfs.prepareStart(
             access = store,
             distro = Rootfs.Distro.ALPINE,
             gpu = true,
             browserConfiguration = "23456\ntoken-2\n",
+            storageConfiguration = "23457\ntoken-2\n",
             importing = false,
             readAsset = ::readAsset,
         )
 
         assertTrue(upgraded.browserReady)
+        assertTrue(upgraded.storageReady)
         assertTrue(upgraded.openRcDone)
         assertEquals(
-            listOf("/var/cache/appine/doas.apk", "/usr/local/libexec/appine-open-url", BrowserBridge.CONFIG_PATH),
+            listOf(
+                "/var/cache/appine/doas.apk", "/usr/local/libexec/appine-open-url", BrowserBridge.CONFIG_PATH,
+                Rootfs.STORAGE_DAEMON_PATH, Rootfs.STORAGE_SETUP_PATH, StorageBridge.CONFIG_PATH,
+            ),
             store.mutatingWrites,
         )
         assertEquals("doas-v2", store.files["/var/cache/appine/doas.apk"]?.decodeToString())
         assertEquals("open-url-v2", store.files["/usr/local/libexec/appine-open-url"]?.decodeToString())
+        assertEquals("sdcardd-v2", store.files[Rootfs.STORAGE_DAEMON_PATH]?.decodeToString())
+        assertEquals("sdcardd-v2", store.files[Rootfs.STORAGE_SETUP_PATH]?.decodeToString())
     }
 
     @Test

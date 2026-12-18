@@ -1289,9 +1289,7 @@ pub(super) fn dev_ioctl(
         _ => return Err(Errno::EINVAL),
     };
     match &mut file.borrow_mut().kind {
-        FileKind::FuseDev(d) if d.conn.is_none() && Rc::ptr_eq(&d.opener_ns, &ns) => {
-            d.attach(&conn)
-        }
+        FileKind::FuseDev(d) if d.conn.is_none() && *d.opener_ns == *ns => d.attach(&conn),
         _ => return Err(Errno::EINVAL),
     }
     Ok(0)

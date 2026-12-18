@@ -391,7 +391,8 @@ fn fuse_mount(
         return Err(Errno::EINVAL);
     };
     match &file.borrow().kind {
-        FileKind::FuseDev(d) if Rc::ptr_eq(&d.opener_ns, &cred.user_ns) => {}
+        // By id: the initial namespace is a fresh copy per host-spawned process.
+        FileKind::FuseDev(d) if *d.opener_ns == *cred.user_ns => {}
         _ => return Err(Errno::EINVAL),
     }
     let pid_ns = cx.pid_ns();
@@ -1290,7 +1291,7 @@ pub(super) fn mount_setattr(
             } => ns.clone(),
             _ => return Err(Errno::EINVAL),
         };
-        if Rc::ptr_eq(&ns, &crate::cred::UserNs::init()) {
+        if *ns == *crate::cred::UserNs::init() {
             return Err(Errno::EPERM);
         }
         return Err(Errno::EINVAL);

@@ -223,6 +223,13 @@
     <string name="file_access_message">开启后，HOME 目录和系统目录会出现在系统文件选择器中。获准访问的应用可读取或复制其中的 SSH 私钥、密码等敏感信息，即使文件只读。</string>
     <string name="file_access_enable">开启</string>
 
+    <!-- Shared folder sync -->
+    <string name="settings_storage_access">存储访问</string>
+    <string name="storage_access_granted">已授予所有文件访问权限；Android 共享存储已挂载到终端的 /sdcard——运行 appine-setup-storage 可创建 ~/storage 链接</string>
+    <string name="storage_access_denied">允许所有文件访问权限，以便在终端中使用 /sdcard，或运行 appine-setup-storage</string>
+    <string name="storage_access_restart">已授予所有文件访问权限，但需重启 Appine 后才会生效——请关闭并重新打开 Appine，然后运行 appine-setup-storage</string>
+    <string name="storage_unavailable">此设备上无法打开存储访问设置</string>
+
     <string name="documents_system">整个系统（只读） · %1$s</string>
 
     <!-- Settings: terminal -->
@@ -241,6 +248,12 @@
     <string name="cursor_block">方块</string>
     <string name="cursor_bar">竖线</string>
     <string name="cursor_underline">下划线</string>
+
+    <string name="settings_bidi_mode">从右到左文本方向</string>
+    <string name="bidi_auto">逐行自动</string>
+    <string name="bidi_ltr">强制从左到右基准</string>
+    <string name="bidi_rtl">强制从右到左基准</string>
+    <string name="bidi_off">关闭（程序自行重排）</string>
 
     <string name="settings_cursor_blink">光标闪烁</string>
     <string name="cursor_blink_on">默认闪烁，程序可自行调整</string>

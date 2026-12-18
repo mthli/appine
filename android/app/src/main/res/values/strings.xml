@@ -225,6 +225,13 @@
     <string name="file_access_message">Your HOME and system directories will appear in the system file picker. Apps you authorize can read or copy SSH private keys, passwords and other sensitive information stored there, even from read-only files.</string>
     <string name="file_access_enable">Enable</string>
 
+    <!-- Shared folder sync -->
+    <string name="settings_storage_access">Storage access</string>
+    <string name="storage_access_granted">All files access granted; Android shared storage is mounted at /sdcard in the terminal — run appine-setup-storage for ~/storage links</string>
+    <string name="storage_access_denied">Allow all files access for /sdcard in the terminal, or run appine-setup-storage</string>
+    <string name="storage_access_restart">All files access granted, but Android applies it only after Appine restarts — close and reopen Appine, then run appine-setup-storage</string>
+    <string name="storage_unavailable">Storage access settings are unavailable on this device</string>
+
     <string name="documents_home" translatable="false">%1$s · %2$s</string>
     <string name="documents_system">The whole system (read-only) · %1$s</string>
 
@@ -244,6 +251,12 @@
     <string name="cursor_block">Block</string>
     <string name="cursor_bar">Bar</string>
     <string name="cursor_underline">Underline</string>
+
+    <string name="settings_bidi_mode">Right-to-left text direction</string>
+    <string name="bidi_auto">Automatic per line</string>
+    <string name="bidi_ltr">Force left-to-right base</string>
+    <string name="bidi_rtl">Force right-to-left base</string>
+    <string name="bidi_off">Off (programs reorder themselves)</string>
 
     <string name="settings_cursor_blink">Blinking cursor</string>
     <string name="cursor_blink_on">Blinks by default, programs can override</string>

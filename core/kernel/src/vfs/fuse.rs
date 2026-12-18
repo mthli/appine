@@ -636,14 +636,10 @@ impl Conn {
     /// IDs are all the mounter's (root included).
     pub fn allows(&self, cred: &Cred) -> bool {
         if self.opts.allow_other {
-            let mut ns = Some(cred.user_ns.clone());
-            while let Some(n) = ns {
-                if Rc::ptr_eq(&n, &self.user_ns) {
-                    return true;
-                }
-                ns = n.parent.clone();
-            }
-            return false;
+            // By id, not pointer: the initial namespace is a fresh copy per
+            // host-spawned process (UserNs::init), so the mounter and a caller
+            // in the same initial namespace hold different Rc allocations.
+            return self.user_ns.is_ancestor_of(&cred.user_ns);
         }
         let (u, g) = (self.opts.user_id, self.opts.group_id);
         [cred.euid, cred.suid, cred.ruid]
@@ -3549,6 +3545,19 @@ pub(crate) mod tests {
 
     fn conn(opts: Options) -> Conn {
         Conn::new(0x30, opts, &Cred::root(), crate::pidns::PidNs::init())
+    }
+
+    #[test]
+    fn allow_other_accepts_a_separately_spawned_initial_namespace() {
+        // The /sdcard daemon and the login shell are spawned separately by the
+        // host, so each Cred::root() carries its own copy of the initial user
+        // namespace. allow_other must compare by id, not Rc identity.
+        let opts = Options {
+            allow_other: true,
+            ..Options::default()
+        };
+        let c = conn(opts);
+        assert!(c.allows(&Cred::root()));
     }
 
     fn device(c: &Rc<RefCell<Conn>>) -> crate::fd::FileRef {

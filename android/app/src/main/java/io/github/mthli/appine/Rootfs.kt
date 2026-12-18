@@ -124,8 +124,11 @@ internal object Rootfs {
     /** An account in `/etc/passwd`. */
     data class Account(val name: String, val uid: Int, val gid: Int, val home: String)
 
-    /** Result of [prepareStart]: whether `/etc/appine/browser` was written and OpenRC setup is already done. */
-    data class StartPreparation(val browserReady: Boolean, val openRcDone: Boolean)
+    /**
+     * Result of [prepareStart]: whether the browser and storage bridge configurations were
+     * written and OpenRC setup is already done.
+     */
+    data class StartPreparation(val browserReady: Boolean, val storageReady: Boolean, val openRcDone: Boolean)
 
     /** Host read/write operations on a single open store session (mocked in JVM unit tests). */
     internal interface StoreAccess {
@@ -1119,11 +1122,12 @@ esac
         gpu: Boolean = false,
         gui: Boolean = false,
         browserConfiguration: String? = null,
+        storageConfiguration: String? = null,
         importing: Boolean = false,
         onFailure: (String, IOException) -> Unit = FAIL_FAST,
     ): StartPreparation {
         val handleFailure = if (importing) FAIL_FAST else onFailure
-        var result = StartPreparation(browserReady = false, openRcDone = false)
+        var result = StartPreparation(browserReady = false, storageReady = false, openRcDone = false)
         runSetupStep(store, handleFailure) {
             withStore(store) { access ->
                 result = prepareStart(
@@ -1132,6 +1136,7 @@ esac
                     gpu = gpu,
                     gui = gui,
                     browserConfiguration = browserConfiguration,
+                    storageConfiguration = storageConfiguration,
                     importing = importing,
                     onFailure = onFailure,
                     readAsset = { asset(context, it) },
@@ -1148,6 +1153,7 @@ esac
         gpu: Boolean = false,
         gui: Boolean = false,
         browserConfiguration: String? = null,
+        storageConfiguration: String? = null,
         importing: Boolean = false,
         onFailure: (String, IOException) -> Unit = FAIL_FAST,
         readAsset: (String) -> ByteArray,
@@ -1161,11 +1167,13 @@ esac
         if (gui) runSetupStep(X11_COMMAND_PATH, handleFailure) { ensureX11Command(access, readAsset) }
         val browserReady = browserConfiguration != null &&
             ensureBrowser(access, browserConfiguration, handleFailure, readAsset)
+        val storageReady = storageConfiguration != null &&
+            ensureStorage(access, storageConfiguration, handleFailure, readAsset)
         updateProfile(access, distro, upgradeDoas = false, onFailure = handleFailure, readAsset = readAsset)
         // Precheck the OpenRC completion marker while the store is already open so normal Alpine
         // cold starts avoid opening a second concurrent connection right after Native.start.
         val openRcDone = distro == Distro.ALPINE && runCatching { access.readFile(OPENRC_DONE) }.getOrNull() != null
-        return StartPreparation(browserReady = browserReady, openRcDone = openRcDone)
+        return StartPreparation(browserReady = browserReady, storageReady = storageReady, openRcDone = openRcDone)
     }
 
     /**
@@ -1287,6 +1295,48 @@ netns = "host"
             }
         }
         return configured
+    }
+
+    /** The guest /sdcard FUSE daemon; the same binary is the setup command (argv[0] dispatch). */
+    const val STORAGE_DAEMON_PATH = "/usr/local/libexec/appine-sdcardd"
+    const val STORAGE_SETUP_PATH = "/usr/local/bin/appine-setup-storage"
+
+    /**
+     * Refreshes the /sdcard daemon, the `appine-setup-storage` command and the bridge endpoint
+     * configuration ([StorageBridge.CONFIG_PATH]) before kernel start. The command is installed
+     * whether or not all-files access is granted yet, so running it can prompt for the grant.
+     * Returns whether the endpoint configuration was written.
+     */
+    @Throws(IOException::class)
+    fun ensureStorage(
+        context: Context,
+        configuration: String,
+        store: String = store(context).path,
+        onFailure: (String, IOException) -> Unit = FAIL_FAST,
+    ): Boolean = withStore(store) { access ->
+        ensureStorage(access, configuration, onFailure) { asset(context, it) }
+    }
+
+    @Throws(IOException::class)
+    private fun ensureStorage(
+        access: StoreAccess,
+        configuration: String,
+        onFailure: (String, IOException) -> Unit,
+        readAsset: (String) -> ByteArray,
+    ): Boolean {
+        val binary = try {
+            readAsset("appine-sdcardd")
+        } catch (e: IOException) {
+            onFailure(STORAGE_DAEMON_PATH, e)
+            return false
+        }
+        runSetupStep(STORAGE_DAEMON_PATH, onFailure) {
+            writeIfChanged(access, STORAGE_DAEMON_PATH, binary, MODE_EXEC)
+        }
+        runSetupStep(STORAGE_SETUP_PATH, onFailure) {
+            writeIfChanged(access, STORAGE_SETUP_PATH, binary, MODE_EXEC)
+        }
+        return writeStep(access, StorageBridge.CONFIG_PATH, onFailure) { configuration }
     }
 
     private const val DOAS_WHEEL_PATH = "/etc/doas.d/20-wheel.conf"

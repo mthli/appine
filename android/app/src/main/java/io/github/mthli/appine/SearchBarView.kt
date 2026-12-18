@@ -183,6 +183,7 @@ internal class SearchBarView(context: Context, private val target: Target) : Lin
     /** A button as the tab bar's: a square as tall as the bar with its label centred. */
     private fun button(label: String, @StringRes description: Int, onClick: (View) -> Unit) = TextView(context).apply {
         text = label
+        typeface = context.symbolTypeface()
         contentDescription = context.getString(description)
         setTextColor(mutedColor)
         setTextSize(TypedValue.COMPLEX_UNIT_DIP, TabBarView.BAR_LABEL_DP)

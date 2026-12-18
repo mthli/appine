@@ -360,6 +360,7 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
 
     private fun label(text: String) = TextView(context).apply {
         this.text = text
+        typeface = context.symbolTypeface()
         gravity = Gravity.CENTER
         setTextColor(labelColor)
         setTextSize(TypedValue.COMPLEX_UNIT_DIP, LABEL_DP)

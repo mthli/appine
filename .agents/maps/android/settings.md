@@ -9,8 +9,9 @@
 
 `android/settings` is the app's settings screen:
 
-- displaying service-owned preferences and forwarding changes to `TerminalService` (distribution switch and reset, login account, backup export/import, screen-off running policy, external file access, terminal theme, CJK wide-cell fill, cursor shape and blinking, tab-list button visibility, volume-key tab switching, default English keyboard, execution mode, Wayland graphical display, and Vulkan GPU);
+- displaying service-owned preferences and forwarding changes to `TerminalService` (distribution switch and reset, login account, backup export/import, screen-off running policy, external file access, terminal theme, CJK wide-cell fill, cursor shape and blinking, right-to-left (bidi) text mode, tab-list button visibility, volume-key tab switching, default English keyboard, execution mode, Wayland graphical display, and Vulkan GPU);
 - reading and updating the package source preset on the running guest, confirming before overwriting custom configurations;
+- a storage-access row in the Android group (opens the system all-files-access screen; with the grant, Android shared storage is live at `/sdcard` in the terminal, owned by `android/documents`, and `appine-setup-storage` in the guest does the same flow);
 - exposing Android and debugging controls (conditional notification, battery-usage, and local-network rows, authenticated privacy mode, and authorized diagnostic log export via Save to file or Share);
 - presenting About actions (Telegram, project website, privacy policy, open-source licenses, and version / Google Play link).
 
@@ -22,7 +23,7 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 
 - `SettingsActivity` — non-exported `AppCompatActivity` implementing `Privacy.Listener` and `Privacy.ExportListener`, hosting `SettingsFragment` in `R.layout.page` (`android/terminal`) with Material 3 `DynamicColors` and edge-to-edge insets.
 - `SettingsFragment` — `PreferenceFragmentCompat` and `TerminalService.Listener` building five `PreferenceCategory` groups (`System`, `Android`, `Terminal`, `Debugging`, `About`) from nonpersistent `Preference`, `SwitchPreferenceCompat`, and `ListPreference` items with resource-name keys.
-- `ChoiceDialog` — nested `ListPreferenceDialogFragmentCompat` using `MaterialAlertDialogBuilder` and `Privacy.protect` for login account, screen-off running policy, terminal theme, and cursor shape choices.
+- `ChoiceDialog` — nested `ListPreferenceDialogFragmentCompat` using `MaterialAlertDialogBuilder` and `Privacy.protect` for login account, screen-off running policy, terminal theme, cursor shape, and bidi mode choices.
 - `PendingLogSave` — fragment-scoped `ViewModel` retaining `saveRequested` and a single-use authorized diagnostic ZIP across configuration recreation while the SAF `CreateDocument` picker is open, deleting any unconsumed archive in `onCleared`.
 - `PendingBackupExport` — fragment-scoped `ViewModel` retaining single-use backup export authorization and import-arm tokens plus picked SAF `Uri`s across picker return and `ServiceConnection` rebinding, clearing state in `onCleared`.
 
@@ -43,6 +44,7 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 - On UI-thread return from `Diagnostics.export(context, forSave)`, an unadded, non-resumed, stale-generation (`exportGeneration`), or failed-`canExport` result deletes the generated archive immediately. Otherwise:
   - Save stages the archive in `PendingLogSave` (`stage(archive)`), clears progress, and launches `CreateDocument("application/zip")`. When the picker returns, `logSave.take()` consumes the archive once and calls `Privacy.deferNextUnlock`; null URI deletes the file, while a non-null URI launches `appine-save-logs` to copy via `openOutputStream(destination, "wt")` and delete the staging file afterward (the already-authorized transfer may finish while locked/backgrounded). Save files live in `cache/diagnostic-saves`, separate from share-cache pruning and `DiagnosticProvider`.
   - Share calls `Diagnostics.shareIntent` and opens `Intent.createChooser` (deleting the archive and showing `export_logs_no_app` on `ActivityNotFoundException`).
+- Storage access (`settings_storage_access`, last in the `Android` group) opens the system per-app all-files-access screen (`ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION`, falling back to the all-apps list, with a `storage_unavailable` toast when neither exists). Its summary names the state: privacy mode (`privacy_file_access`, row disabled), granted but not yet usable in this process (`storage_access_restart`: Android applies the grant only after Appine restarts), granted (`storage_access_granted`: shared storage mounted at `/sdcard`; run `appine-setup-storage` for `~/storage` links), or denied (`storage_access_denied`). Returning on resume re-renders the summary; the service's daemon supervisor notices a fresh grant itself (`android/service`), so no sync or other action runs from Settings.
 - Privacy mode (`settings_privacy`) is nonpersistent: enabling shows a `showPrivate()` confirmation dialog before `Privacy.requestMode(activity, true)`; disabling calls `Privacy.requestMode(activity, false)` directly (which still authenticates). Cancellation or unavailable credentials leave preferences unchanged. While privacy mode is enabled, `settings_file_access` renders disabled with `privacy_file_access`.
 
 ### Service binding and service-owned rows
@@ -60,13 +62,14 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 - Android policy and access rows:
   - Screen-off running (`settings_run_policy`): `ChoiceDialog` (`Allow sleep`, `Run while busy`, `Always run`) calling `s.setRunPolicy`, always enabled when bound.
   - External file access (`settings_file_access`): enabled when bound outside privacy mode; enabling confirms the sensitive-files warning via `showPrivate()` before `s.setFileAccess(true)`, while disabling calls `s.setFileAccess(false)` immediately.
+  - Storage access (`settings_storage_access`): see the Android actions above; disabled while unbound or in privacy mode.
 - Terminal group rows (enabled whenever bound):
-  - Terminal theme (`settings_theme`, `ChoiceDialog`: `THEME_SYSTEM`, `THEME_DARK`, `THEME_LIGHT`), CJK wide-cell fill (`settings_fill_wide`), Cursor shape (`settings_cursor_style`, `ChoiceDialog`: `CURSOR_BLOCK`, `CURSOR_BAR`, `CURSOR_UNDERLINE`), Blinking cursor (`settings_cursor_blink`), Show tab list button (`settings_show_tab_list`), Volume keys switch tabs (`settings_volume_keys`), and Default English keyboard (`settings_english_keyboard`).
+  - Terminal theme (`settings_theme`, `ChoiceDialog`: `THEME_SYSTEM`, `THEME_DARK`, `THEME_LIGHT`), CJK wide-cell fill (`settings_fill_wide`), Cursor shape (`settings_cursor_style`, `ChoiceDialog`: `CURSOR_BLOCK`, `CURSOR_BAR`, `CURSOR_UNDERLINE`), Blinking cursor (`settings_cursor_blink`), Right-to-left text direction (`settings_bidi_mode`, `ChoiceDialog`: automatic per line, force left-to-right base, force right-to-left base, off — calling `s.setBidiMode`), Show tab list button (`settings_show_tab_list`), Volume keys switch tabs (`settings_volume_keys`), and Default English keyboard (`settings_english_keyboard`).
 - Debugging group rows (enabled when `running && sw == null` except export):
   - Execution mode (`settings_tier`): single-choice Tier 1 / Tier 0 dialog followed by restart confirmation calling `s.setTier`.
   - Graphical display (`settings_gui`): placed above Vulkan GPU; toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGui`.
   - Vulkan GPU (`settings_gpu`): toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpu`; summary switches to `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`.
-- When unbound (`service == null`), the 18 service-owned preferences and `privacy` (19 rows total) are disabled; permission rows, diagnostic export, and About rows remain active.
+- When unbound (`service == null`), the 20 service-owned preferences and `privacy` (21 rows total) are disabled; permission rows, diagnostic export, and About rows remain active.
 
 ### About and presentation
 
@@ -87,7 +90,7 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 - `android/reports` (`Diagnostics.export`, `Diagnostics.shareIntent`).
 - `android/privacy` (`Privacy.Listener`, `Privacy.ExportListener`, `Privacy.ExportAuthorization`, `Privacy.Purpose`, `Privacy.locked`, `Privacy.requestMode`, `Privacy.requestLogExport`, `Privacy.requestBackupExport`, `Privacy.canExport`, `Privacy.deferNextUnlock`, `Privacy.protect`).
 - `android/terminal` (`R.layout.page`, `R.layout.preference_switch`, `Ui.showPrivate`, `NotificationPermission`, `BatteryOptimization`, `LocalNetworkPermission`).
-- `android/licenses` (`LicensesActivity`), `android/vtcore` (`VtNative.CURSOR_*`), `android/vt` (`ConsolePty.LOGIN_*`).
+- `android/licenses` (`LicensesActivity`), `android/vtcore` (`VtNative.CURSOR_*`), `android/vt` (`ConsolePty.LOGIN_*`), `android/documents` (`StorageBridge.permissionGranted`/`storageUsable` for the storage-access summary), `android/vtrender` (`VtBidi.Mode`).
 - Material Components, AndroidX Preference, AndroidX Browser (`CustomTabsIntent`), AndroidX ViewModel, and `BuildConfig`.
 
 ## Invariants and gotchas

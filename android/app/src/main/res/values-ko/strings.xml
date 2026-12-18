@@ -223,6 +223,13 @@
     <string name="file_access_message">HOME 디렉터리와 시스템 디렉터리가 시스템 파일 선택기에 표시됩니다. 접근을 허용한 앱은 읽기 전용 파일에서도 SSH 개인 키, 비밀번호 등의 민감한 정보를 읽거나 복사할 수 있습니다.</string>
     <string name="file_access_enable">사용</string>
 
+    <!-- Shared folder sync -->
+    <string name="settings_storage_access">저장소 접근</string>
+    <string name="storage_access_granted">모든 파일 접근 허용됨; Android 공유 저장소가 터미널의 /sdcard에 마운트됩니다 — ~/storage 링크는 appine-setup-storage를 실행하세요</string>
+    <string name="storage_access_denied">터미널에서 /sdcard를 사용하려면 모든 파일 접근을 허용하거나 appine-setup-storage를 실행하세요</string>
+    <string name="storage_access_restart">모든 파일 접근이 허용되었지만 Appine을 다시 시작해야 적용됩니다 — Appine을 닫았다가 다시 열고 appine-setup-storage를 실행하세요</string>
+    <string name="storage_unavailable">이 기기에서는 저장소 접근 설정을 사용할 수 없습니다</string>
+
     <string name="documents_system">전체 시스템(읽기 전용) · %1$s</string>
 
     <!-- Settings: terminal -->
@@ -241,6 +248,12 @@
     <string name="cursor_block">블록</string>
     <string name="cursor_bar">세로 막대</string>
     <string name="cursor_underline">밑줄</string>
+
+    <string name="settings_bidi_mode">오른쪽에서 왼쪽 텍스트 방향</string>
+    <string name="bidi_auto">줄마다 자동</string>
+    <string name="bidi_ltr">왼쪽에서 오른쪽 기준 강제</string>
+    <string name="bidi_rtl">오른쪽에서 왼쪽 기준 강제</string>
+    <string name="bidi_off">끔(프로그램이 직접 재배열)</string>
 
     <string name="settings_cursor_blink">커서 깜박임</string>
     <string name="cursor_blink_on">기본적으로 깜박임, 프로그램에서 변경 가능</string>

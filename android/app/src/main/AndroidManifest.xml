@@ -23,6 +23,13 @@
 
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- All-files access for the live /sdcard mount in the guest (the android/documents map).
+         Google Play does not approve this for
+         terminal apps (docs/design/15-rejected.md), so builds carrying it are for sideloading;
+         the permission is only used after the user grants it in system settings. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+            tools:ignore="ScopedStorage" />
+
     <!-- localeConfig enables the system language picker on Android 13+; older versions ignore it. -->
     <application
             android:name=".MainApplication"

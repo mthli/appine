@@ -51,7 +51,9 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
     private val started = mutableSetOf<Activity>()
     private val listeners = mutableSetOf<() -> Unit>()
     private val dialogs = WeakHashMap<Dialog, Unit>()
-    private var unlocked = false
+    // Read from bridge/supervisor threads (storage gate) as well as the main thread,
+    // so the lock state must be visible across threads, not just eventually.
+    @Volatile private var unlocked = false
     private var epoch = 0
 
     fun install(app: Application) {
@@ -66,8 +68,12 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
         }, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
-    fun locked(context: Context): Boolean = Settings.privacyMode(context) &&
-        (!unlocked || !deviceAvailable(context) || gates.values.none { it.resumed })
+    fun locked(context: Context): Boolean {
+        if (!Settings.privacyMode(context)) return false
+        // Snapshot first: bridge threads call this while the main thread mutates gates.
+        val snapshot = gates.values.toList()
+        return !unlocked || !deviceAvailable(context) || snapshot.none { it.resumed }
+    }
 
     fun addListener(listener: () -> Unit) { listeners.add(listener) }
     fun removeListener(listener: () -> Unit) { listeners.remove(listener) }
@@ -194,7 +200,7 @@ internal object Privacy : Application.ActivityLifecycleCallbacks {
         private val request = ViewModelProvider(activity)[Request::class.java]
         private val content get() = activity.findViewById<View>(android.R.id.content)
         private var shield: Dialog? = null
-        var resumed = false
+        @Volatile var resumed = false
             private set
 
         private val prompt = BiometricPrompt(activity, ContextCompat.getMainExecutor(activity),

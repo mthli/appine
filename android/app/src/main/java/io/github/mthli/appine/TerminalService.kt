@@ -7,6 +7,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -25,10 +26,12 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.provider.Settings as AndroidSettings
 import android.provider.OpenableColumns
 import android.text.format.Formatter
 import android.util.Log
 import android.widget.Toast
+import androidx.core.net.toUri
 import io.github.mthli.appine.TerminalService.Companion.POLL_MS
 import io.github.mthli.appine.TerminalService.Companion.SAVE_MS
 import io.github.mthli.appine.TerminalService.Companion.TRIM_DELAY_MS
@@ -44,15 +47,18 @@ import kotlin.concurrent.thread
 import kotlin.concurrent.write
 
 /**
- * Runs per-start guest configuration around a browser endpoint: fresh imports abort on the first
- * I/O error and close the endpoint, while existing stores report each failure independently and
- * close the endpoint whenever its guest configuration could not be written.
+ * Runs per-start guest configuration around a bridge endpoint (browser or storage): fresh
+ * imports abort on the first I/O error and close the endpoint, while existing stores report
+ * each failure independently and close the endpoint whenever its guest configuration could
+ * not be written. The two bridges nest this helper so one `Rootfs.prepareStart` writes both
+ * configurations and either endpoint can fail without taking the other down.
  */
 internal fun <B : Closeable> prepareStartBridge(
     importing: Boolean,
     onFailure: (String, IOException) -> Unit,
     openBridge: () -> B,
     configure: (B?, (String, IOException) -> Unit) -> Boolean,
+    configPath: String = BrowserBridge.CONFIG_PATH,
 ): B? {
     val handleFailure: (String, IOException) -> Unit = { step, e ->
         if (importing) throw e
@@ -61,7 +67,7 @@ internal fun <B : Closeable> prepareStartBridge(
     val bridge: B? = try {
         openBridge()
     } catch (e: IOException) {
-        handleFailure(BrowserBridge.CONFIG_PATH, e)
+        handleFailure(configPath, e)
         null
     }
     try {
@@ -76,7 +82,7 @@ internal fun <B : Closeable> prepareStartBridge(
 
 internal class StartedKernel(
     val handle: Long, val browser: Closeable?, val booted: Boolean, val gpuAvailable: Boolean,
-    val setupError: String?, val guiAvailable: Boolean = false,
+    val setupError: String?, val guiAvailable: Boolean = false, val storage: Closeable? = null,
 )
 
 /** Main-thread state shared by kernel handoffs and the wake-lock policy. */
@@ -120,11 +126,13 @@ internal class ServiceLifecycle(private val updateWakeLock: () -> Unit) {
             updateWakeLock()
             result.onSuccess { kernel ->
                 kernel.browser?.close()
+                kernel.storage?.close()
                 thread(name = "appine-stop") { shutdown(kernel.handle) }
             }
         } else if (exiting) {
             val kernel = result.getOrNull()
             kernel?.browser?.close()
+            kernel?.storage?.close()
             exit(kernel)
         } else {
             result.onSuccess(started).onFailure(failed)
@@ -640,7 +648,8 @@ class TerminalService : Service() {
                                     Native.POWER_HALT, Native.POWER_OFF -> exitAll()
                                     // Tabs whose shell has ended do not count (restored ones not shown yet
                                     // do: their shell has not started)
-                                    else -> if (sessions.none { it.isRunning } && listeners.isEmpty() && processes == 0) exitAll()
+                                    else -> if (sessions.none { it.isRunning } && listeners.isEmpty() &&
+                                        processes in 0..(if (storageDaemonPid != 0) 1 else 0)) exitAll()
                                 }
                             }
                         } finally {
@@ -658,6 +667,26 @@ class TerminalService : Service() {
 
     /** The browser endpoint for the current kernel, independent of terminal sessions. */
     private var browserBridge: Closeable? = null
+
+    /** The storage endpoint for the current kernel, serving the guest `/sdcard` daemon. */
+    private var storageBridge: Closeable? = null
+
+    /**
+     * The guest `/sdcard` daemon's pid for the current kernel: 0 when none runs, -1 while
+     * the supervisor is spawning it. The poll's idle exit ignores this one process, so a
+     * lone daemon never keeps the service (and kernel) alive by itself.
+     */
+    @Volatile private var storageDaemonPid = 0
+
+    /** The daemon supervisor thread, interrupted to recheck promptly after a setup request. */
+    @Volatile private var storageSupervisor: Thread? = null
+
+    /**
+     * Supervisor generation, bumped on detach/destroy and each supervisor start, so a
+     * departing kernel's supervisor cannot clear a newer kernel's [storageDaemonPid] even
+     * when the guest reuses the same pid.
+     */
+    @Volatile private var storageGeneration = 0
 
     /** Console-lifetime epoch tracker for the current kernel's kill reports. */
     private var consoleTracker: ConsoleTracker? = null
@@ -1007,35 +1036,59 @@ class TerminalService : Service() {
         start(if (Rootfs.isReady(this)) null else Rootfs.importing(this))
     }
 
-    /** Owns the new handle and browser endpoint until both can be handed to the main thread. */
+    /** Owns the new handle and bridge endpoints until they can be handed to the main thread. */
     private fun startKernel(tier: Int, gpu: Boolean, gui: Boolean, importing: Boolean): StartedKernel {
         val store = Rootfs.store(this).path
         val distro = Rootfs.installed(this) ?: Rootfs.Distro.ALPINE
         var openRcDone = false
+        var storage: StorageBridge? = null
+        val onFailure = { step: String, e: IOException ->
+            Log.w(TAG, "cannot prepare $step; continuing startup", e)
+            Diagnostics.record("Per-start configuration skipped ($step):\n${Log.getStackTraceString(e)}")
+        }
+        // The storage bridge nests inside the browser one so a single prepareStart writes
+        // both endpoint configurations; either bridge can fail to open or be configured
+        // without closing the other (on a fresh import either failure still aborts).
         val browser = prepareStartBridge(
             importing = importing,
-            onFailure = { step, e ->
-                Log.w(TAG, "cannot prepare $step; continuing startup", e)
-                Diagnostics.record("Per-start configuration skipped ($step):\n${Log.getStackTraceString(e)}")
-            },
+            onFailure = onFailure,
             openBridge = {
                 BrowserBridge { url ->
                     machine != 0L && !lifecycle.destroyed && listeners.any { it.onOpenUrl(url) }
                 }
             },
-            configure = { bridge, onFailure ->
-                val prep = Rootfs.prepareStart(
-                    context = this,
-                    store = store,
-                    distro = distro,
-                    gpu = gpu,
-                    gui = gui,
-                    browserConfiguration = bridge?.configuration,
+            configure = { bridge, handleFailure ->
+                var browserReady = false
+                storage = prepareStartBridge(
                     importing = importing,
                     onFailure = onFailure,
+                    openBridge = {
+                        StorageBridge(
+                            permissionGranted = { StorageBridge.permissionGranted() },
+                            privacyLocked = { storagePrivacyLocked() },
+                            setup = { openIntent -> storageSetup(openIntent) },
+                            status = { storageStatus() },
+                        )
+                    },
+                    configure = { storageBridge, _ ->
+                        val prep = Rootfs.prepareStart(
+                            context = this,
+                            store = store,
+                            distro = distro,
+                            gpu = gpu,
+                            gui = gui,
+                            browserConfiguration = bridge?.configuration,
+                            storageConfiguration = storageBridge?.configuration,
+                            importing = importing,
+                            onFailure = handleFailure,
+                        )
+                        openRcDone = prep.openRcDone
+                        browserReady = prep.browserReady
+                        prep.storageReady
+                    },
+                    configPath = StorageBridge.CONFIG_PATH,
                 )
-                openRcDone = prep.openRcDone
-                prep.browserReady
+                browserReady
             },
         )
         var handle = 0L
@@ -1051,9 +1104,10 @@ class TerminalService : Service() {
                     Log.w(TAG, "OpenRC setup will retry at the next start", e)
                     setupError = e.message ?: e.toString()
                 }
-            return StartedKernel(handle, browser, booted, gpuAvailable, setupError, guiAvailable)
+            return StartedKernel(handle, browser, booted, gpuAvailable, setupError, guiAvailable, storage)
         } catch (e: Throwable) {
             browser?.close()
+            storage?.close()
             if (handle != 0L) Native.stop(handle)
             throw e
         }
@@ -1104,6 +1158,7 @@ class TerminalService : Service() {
     private fun started(kernel: StartedKernel) {
         val m = kernel.handle
         browserBridge = kernel.browser
+        storageBridge = kernel.storage
         consoleTracker = ConsoleTracker(
             takeKills = { Native.takeKills(m) },
             onDrainedKills = { kills, epoch ->
@@ -1187,9 +1242,117 @@ class TerminalService : Service() {
         }
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
         watchingNetwork = true
+        if (kernel.storage != null) startStorageSupervisor(m)
         main.post(poll)
         updateNotification()
         each { l -> l.onMachineReady(null) }
+    }
+
+    /**
+     * Keeps the guest `/sdcard` daemon (`appine-sdcardd daemon`, mounting the FUSE
+     * filesystem that talks to [StorageBridge]) running for kernel [m] while all-files
+     * access is granted and privacy mode is not locked. Granting access later, or
+     * unlocking privacy, is picked up by the two-second recheck; a setup request
+     * ([storageSetup]) interrupts the wait to recheck at once. A daemon that exits is
+     * respawned after a backoff doubling from one second to thirty, reset after a run of
+     * over a minute. The loop ends when the kernel is detached or replaced; kernel
+     * shutdown ends the daemon itself, so it is never killed from here.
+     */
+    private fun startStorageSupervisor(m: Long) {
+        val generation = ++storageGeneration
+        storageSupervisor = thread(name = "appine-sdcardd-supervisor", isDaemon = true) {
+            var backoffMs = 1000L
+            while (machine == m && generation == storageGeneration) {
+                if (storageBridge == null || !StorageBridge.permissionGranted() ||
+                    !StorageBridge.storageUsable() || storagePrivacyLocked()
+                ) {
+                    sleepStorage(2000)
+                    continue
+                }
+                val startedAt = SystemClock.elapsedRealtime()
+                // -1 marks "spawning" so the poll's idle exit does not fire in the gap
+                // between the guest process existing and its pid being recorded.
+                storageDaemonPid = -1
+                val pid = try {
+                    Native.spawn(
+                        m, -1, Rootfs.STORAGE_DAEMON_PATH,
+                        arrayOf("appine-sdcardd", "daemon"), ConsolePty.ENVIRONMENT,
+                    )
+                } catch (e: IOException) {
+                    Log.w(TAG, "cannot spawn the /sdcard daemon; retrying", e)
+                    -1
+                }
+                if (pid > 0) {
+                    storageDaemonPid = pid
+                    Native.waitFor(m, pid)
+                }
+                // Guarded by generation and value: a newer kernel's supervisor may own
+                // the slot by now, possibly with the same guest pid.
+                if (generation == storageGeneration && storageDaemonPid == pid) {
+                    storageDaemonPid = 0
+                }
+                if (machine != m || generation != storageGeneration) break
+                if (SystemClock.elapsedRealtime() - startedAt > 60_000) backoffMs = 1000
+                sleepStorage(backoffMs)
+                backoffMs = minOf(backoffMs * 2, 30_000)
+            }
+        }
+    }
+
+    /** Sleeps, returning early when interrupted for a prompt supervisor recheck. */
+    private fun sleepStorage(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            // A setup request or detach asked for a recheck; the loop condition decides.
+        }
+    }
+
+    /**
+     * Privacy lock for bridge/supervisor threads: [Privacy.locked] reads main-thread
+     * state, so a concurrent mutation fails closed (locked) instead of killing the
+     * supervisor thread or answering a setup request with an error.
+     */
+    private fun storagePrivacyLocked(): Boolean =
+        runCatching { Privacy.locked(this) }.getOrDefault(true)
+
+    /** The storage state the guest setup command reports: see [StorageBridge] statuses. */
+    private fun storageStatus(): Int = when {
+        storagePrivacyLocked() -> StorageBridge.STATUS_PRIVACY_LOCKED
+        StorageBridge.permissionGranted() -> StorageBridge.STATUS_GRANTED
+        else -> StorageBridge.STATUS_PERMISSION_MISSING
+    }
+
+    /**
+     * Answers `appine-setup-storage`: privacy-locked and granted report at once (granted
+     * also wakes the supervisor so the daemon starts without the recheck delay); missing
+     * permission opens the system all-files-access screen when [openIntent] asks, so the
+     * user can grant it and run the command again. Runs on a bridge connection thread.
+     */
+    private fun storageSetup(openIntent: Boolean): Int {
+        val status = storageStatus()
+        when (status) {
+            StorageBridge.STATUS_GRANTED -> storageSupervisor?.interrupt()
+            StorageBridge.STATUS_PERMISSION_MISSING -> if (openIntent) {
+                val perApp = Intent(
+                    AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    "package:$packageName".toUri(),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try {
+                    startActivity(perApp)
+                } catch (_: ActivityNotFoundException) {
+                    try {
+                        startActivity(
+                            Intent(AndroidSettings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    } catch (_: ActivityNotFoundException) {
+                        Log.w(TAG, "no all-files-access settings screen on this device")
+                    }
+                }
+            }
+        }
+        return status
     }
 
     /**
@@ -1671,6 +1834,13 @@ class TerminalService : Service() {
         cursorChanged()
     }
 
+    internal val bidiMode: VtBidi.Mode get() = Settings.bidiMode(this)
+
+    internal fun setBidiMode(mode: VtBidi.Mode) {
+        Settings.setBidiMode(this, mode)
+        settingsChanged()
+    }
+
     val cursorBlink: Boolean get() = Settings.cursorBlink(this)
 
     fun setCursorBlink(on: Boolean) {
@@ -2133,6 +2303,13 @@ class TerminalService : Service() {
     private fun detach(): Long {
         browserBridge?.close()
         browserBridge = null
+        storageBridge?.close()
+        storageBridge = null
+        // The supervisor loop ends when it sees the machine/generation change; kernel
+        // shutdown ends the daemon itself.
+        storageGeneration++
+        storageSupervisor?.interrupt()
+        storageSupervisor = null
         val m = machine
         if (m != 0L && guiAvailable) Native.displaySetListener(m, null)
         if (watchingNetwork) {
@@ -2176,6 +2353,11 @@ class TerminalService : Service() {
         lifecycle.destroyed = true
         browserBridge?.close()
         browserBridge = null
+        storageBridge?.close()
+        storageBridge = null
+        storageGeneration++
+        storageSupervisor?.interrupt()
+        storageSupervisor = null
         // A download still under way has nothing left to replace
         switching?.cancelled = true
         switching = null

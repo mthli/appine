@@ -10,6 +10,7 @@ import android.content.ServiceConnection
 import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.Settings as AndroidSettings
 import android.view.View
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -158,11 +159,13 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     }
     private lateinit var runPolicy: ListPreference
     private lateinit var fileAccess: SwitchPreferenceCompat
+    private lateinit var storageAccess: Preference
     private lateinit var privacy: SwitchPreferenceCompat
     private lateinit var fillWide: SwitchPreferenceCompat
     private lateinit var terminalTheme: ListPreference
     private lateinit var cursorStyle: ListPreference
     private lateinit var cursorBlink: SwitchPreferenceCompat
+    private lateinit var bidiMode: ListPreference
     private lateinit var volumeKeys: SwitchPreferenceCompat
     private lateinit var tabList: SwitchPreferenceCompat
     private lateinit var englishKeyboard: SwitchPreferenceCompat
@@ -254,6 +257,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
                 false
             }
         }
+        storageAccess = action(R.string.settings_storage_access) { onStorageAccess() }
         privacy = SwitchPreferenceCompat(requireContext()).configure(R.string.settings_privacy).apply {
             widgetLayoutResource = R.layout.preference_switch
             setOnPreferenceChangeListener { _, value ->
@@ -271,6 +275,12 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             entryValues = CURSOR_STYLES.map { it.toString() }.toTypedArray()
         }
         cursorBlink = toggle(R.string.settings_cursor_blink, TerminalService::setCursorBlink)
+        bidiMode = choice(R.string.settings_bidi_mode) { s, value ->
+            s.setBidiMode(VtBidi.Mode.valueOf(value))
+        }.apply {
+            entries = BIDI_LABELS.map { getString(it) }.toTypedArray()
+            entryValues = VtBidi.Mode.entries.map { it.name }.toTypedArray()
+        }
         volumeKeys = toggle(R.string.settings_volume_keys, TerminalService::setVolumeKeysSwitchTabs)
         tabList = toggle(R.string.settings_show_tab_list, TerminalService::setShowTabList)
         englishKeyboard = toggle(R.string.settings_english_keyboard, TerminalService::setEnglishKeyboard)
@@ -287,8 +297,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         }
 
         group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
-        group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
-        group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
+        group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess, storageAccess)
+        group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, bidiMode, tabList, volumeKeys, englishKeyboard)
         group(R.string.settings_group_debug, tier, gui, gpu, export)
         group(R.string.settings_group_about, telegram, project, privacyPolicy, licenses, version)
         render()
@@ -332,6 +342,9 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     override fun onResume() {
         super.onResume()
         updatePermissionActions()
+        // Returning from the system all-files-access screen: refresh the grant state. The
+        // service's supervisor notices a fresh grant itself and starts the /sdcard daemon.
+        render()
     }
 
     private fun updatePermissionActions() {
@@ -571,7 +584,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         val s = service
         if (s == null) {
             for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, gui, runPolicy, fileAccess, privacy,
-                terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
+                terminalTheme, fillWide, cursorStyle, cursorBlink, bidiMode, volumeKeys, tabList, englishKeyboard, storageAccess)) row.isEnabled = false
             return
         }
         val running = s.machine != 0L
@@ -611,12 +624,24 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         val privacyEnabled = Settings.privacyMode(requireContext())
         privacy.set(getString(R.string.privacy_summary), true, privacyEnabled)
         fileAccess.set(getString(if (privacyEnabled) R.string.privacy_file_access else R.string.file_access_summary), !privacyEnabled, s.fileAccess)
+        storageAccess.set(
+            when {
+                privacyEnabled -> getString(R.string.privacy_file_access)
+                StorageBridge.permissionGranted() && !StorageBridge.storageUsable() ->
+                    getString(R.string.storage_access_restart)
+                StorageBridge.permissionGranted() -> getString(R.string.storage_access_granted)
+                else -> getString(R.string.storage_access_denied)
+            },
+            !privacyEnabled,
+        )
         fillWide.set(getString(if (s.fillWide) R.string.fill_wide_on else R.string.fill_wide_off), true, s.fillWide)
         terminalTheme.value = s.terminalTheme
         terminalTheme.set(getString(THEME_LABELS[THEME_VALUES.indexOf(s.terminalTheme).coerceAtLeast(0)]), true)
         cursorStyle.value = s.cursorStyle.toString()
         cursorStyle.set(getString(CURSOR_LABELS[CURSOR_STYLES.indexOf(s.cursorStyle).coerceAtLeast(0)]), true)
         cursorBlink.set(getString(if (s.cursorBlink) R.string.cursor_blink_on else R.string.cursor_blink_off), true, s.cursorBlink)
+        bidiMode.value = s.bidiMode.name
+        bidiMode.set(getString(BIDI_LABELS[s.bidiMode.ordinal]), true)
         volumeKeys.set(
             getString(if (s.volumeKeysSwitchTabs) R.string.volume_keys_on else R.string.volume_keys_off),
             true,
@@ -690,6 +715,29 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             .setPositiveButton(R.string.file_access_enable) { _, _ -> service?.setFileAccess(true) }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
+    }
+
+    /**
+     * The storage access row: open the system all-files-access screen for this app, where
+     * the grant can be given or taken away. With the grant, Android shared storage is live
+     * at `/sdcard` in the terminal (the android/documents map); returning refreshes the
+     * summary ([onResume]) and the service starts the daemon itself.
+     */
+    private fun onStorageAccess() {
+        val perApp = Intent(
+            AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            "package:${requireContext().packageName}".toUri(),
+        )
+        try {
+            startActivity(perApp)
+        } catch (e: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(AndroidSettings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            } catch (e: ActivityNotFoundException) {
+                Toast.makeText(requireContext(), R.string.storage_unavailable, Toast.LENGTH_LONG)
+                    .show()
+            }
+        }
     }
 
     /** Serialize reads and selections across recreated pages, and ignore callbacks from old bindings. */
@@ -940,6 +988,11 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         /** The cursor shapes offered, in order, and their names. */
         private val CURSOR_STYLES = intArrayOf(VtNative.CURSOR_BLOCK, VtNative.CURSOR_BAR, VtNative.CURSOR_UNDERLINE)
         private val CURSOR_LABELS = intArrayOf(R.string.cursor_block, R.string.cursor_bar, R.string.cursor_underline)
+
+        /** The bidi modes offered, in VtBidi.Mode order, and their names. */
+        private val BIDI_LABELS = intArrayOf(
+            R.string.bidi_auto, R.string.bidi_ltr, R.string.bidi_rtl, R.string.bidi_off,
+        )
 
         /** The terminal themes offered, in order, and their names. */
         private val THEME_VALUES = arrayOf(Settings.THEME_SYSTEM, Settings.THEME_DARK, Settings.THEME_LIGHT)

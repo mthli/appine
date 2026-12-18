@@ -223,6 +223,13 @@
     <string name="file_access_message">啟用後，HOME 目錄和系統目錄會顯示在系統檔案選擇器中。獲准存取的應用程式可讀取或複製其中的 SSH 私密金鑰、密碼等敏感資訊，即使檔案為唯讀。</string>
     <string name="file_access_enable">啟用</string>
 
+    <!-- Shared folder sync -->
+    <string name="settings_storage_access">儲存空間存取</string>
+    <string name="storage_access_granted">已授予所有檔案存取權限；Android 共用儲存空間已掛載到終端機的 /sdcard——執行 appine-setup-storage 可建立 ~/storage 連結</string>
+    <string name="storage_access_denied">允許所有檔案存取權限，以便在終端機中使用 /sdcard，或執行 appine-setup-storage</string>
+    <string name="storage_access_restart">已授予所有檔案存取權限，但需重新啟動 Appine 後才會生效——請關閉並重新開啟 Appine，然後執行 appine-setup-storage</string>
+    <string name="storage_unavailable">此裝置上無法開啟儲存空間存取設定</string>
+
     <string name="documents_system">整個系統（唯讀） · %1$s</string>
 
     <!-- Settings: terminal -->
@@ -241,6 +248,12 @@
     <string name="cursor_block">方塊</string>
     <string name="cursor_bar">直線</string>
     <string name="cursor_underline">底線</string>
+
+    <string name="settings_bidi_mode">由右至左文字方向</string>
+    <string name="bidi_auto">逐行自動</string>
+    <string name="bidi_ltr">強制由左至右基準</string>
+    <string name="bidi_rtl">強制由右至左基準</string>
+    <string name="bidi_off">關閉（程式自行重排）</string>
 
     <string name="settings_cursor_blink">游標閃爍</string>
     <string name="cursor_blink_on">預設閃爍，程式可自行調整</string>

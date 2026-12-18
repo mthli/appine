@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-27 (full mapping: 4 research concerns, 14 adversarial verification claims — 14 confirmed, 0 partial, 0 refuted, 2 new confirmed bugs)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: FLAG_SKIP_ROWS on header bit 3, skipping image/search work while held, vectorized appine_vt_image, and faint-alpha modulation in VtGlyphs.block)
+> Maintained: 2026-12-13 (targeted verification only since the full mapping; latest change: draw-time bidi layout and shaped right-to-left runs in VtBidi/VtRenderer, following alef-term)
 
 ## Responsibilities
 
@@ -15,7 +15,7 @@ in-place decoder, `VtScreen`'s cell mirror, `VtRenderer`'s font metrics and per-
 rendering, `VtImages`' bitmap cache, `VtGlyphs`' procedural shapes, and the bundled JetBrains Mono
 variable fonts.
 
-Root: `VtFrame.kt`, `VtScreen.kt`, `VtRenderer.kt`, `VtImages.kt` and `VtGlyphs.kt` in
+Root: `VtFrame.kt`, `VtScreen.kt`, `VtRenderer.kt`, `VtBidi.kt`, `VtImages.kt` and `VtGlyphs.kt` in
 `android/app/src/main/java/io/github/mthli/appine/`, `android/app/src/main/assets/fonts/`
 (`JetBrainsMono.ttf`, `JetBrainsMono-Italic.ttf`), and the frame-format specification and Frames
 section of `hosts/android/src/vt.c` (including frame-driven search catch-up, viewport match
@@ -60,6 +60,14 @@ responsibilities remain in their owning modules.
   immutable `ARGB_8888` bitmaps by `(imageId, generation)` (`Picture`), copies new generations via
   `VtNative.image`, draws layer-filtered placements intersecting a row, and drops entries without
   manual `recycle()` of potentially recorded bitmaps.
+- `VtBidi` (`VtBidi.kt`) — pure-JVM (no Android types) draw-time bidi layout: segments a row into
+  fields at procedural-glyph and double-blank barriers, resolves each field with UAX #9
+  (`java.text.Bidi`) under alef-term's base-direction and structured-field policy (prompt sigils,
+  paths, editor line numbers, delimited records), permutes uniform-direction runs onto the columns
+  they own, restores Arabic presentation forms to base letters, splits RTL runs into cursive
+  phrases and slot pieces (emoji, wide and non-cursive clusters), and places phrases by words
+  into their owned columns. Also owns the copy/search spelling conversions
+  (`unshapeForCopy`, `shapeForSearch`). Returns null for rows without strong RTL text.
 - `VtGlyphs` (`VtGlyphs.kt`) — procedural pixel-aligned renderer for 164 codepoints: box drawing
   (`U+2500–U+257F`), block elements (`U+2580–U+259F`) and Powerline triangles (`U+E0B0–U+E0B3`).
 
@@ -77,8 +85,12 @@ responsibilities remain in their owning modules.
   `animationMs`), `placement`, `takeRows`, and `DIRTY_NONE` / `DIRTY_FULL`.
 - `VtScreen`: `resize`, `span`, cell/selection/mark arrays, default colours and cursor properties.
 - `VtRenderer`: `setFont`, `cellWidth`, `cellHeight`, `baseline`, `resize`, `hasGrid`, `takeRows`,
-  `invalidateRows`, `discardDisplayLists`, `drawGrid`, `drawCursor`, `advance`, `drawPreedit`, and
-  companion helpers/constants.
+  `invalidateRows`, `discardDisplayLists`, `drawGrid`, `drawCursor`, `advance`, `drawPreedit`,
+  `cursorVisualCol`, `logicalCellAt`, `visualColOf`, `isRtlCell`, `logicalPixelX`, and companion
+  helpers/constants.
+- `VtBidi`: `layout`, `words`, `placePhrase`, `unshape`, `unshapeForCopy`, `shapeForSearch`,
+  `hasPresentationForms`, `isCursive`, `isSlot`, `mayBeRtl`, `isRtlStrong` and the
+  `CellInput` / `Run` / `Word` / `Placed` / `Layout` types.
 - `VtImages`: `take`, `draw`, `drop`, `Placement`, and `LAYER_BELOW_BACKGROUND` /
   `LAYER_BELOW_TEXT` / `LAYER_ABOVE_TEXT`.
 - `VtGlyphs`: `covers`, `draw`.
@@ -305,6 +317,40 @@ responsibilities remain in their owning modules.
   trigger `VtRenderer.invalidateRows()` (`CLEAN -> DIRTY`, preserving `EMPTY` rows) so unaffected
   rows re-record on the same frame.
 
+### Bidi layout and right-to-left text
+
+- The grid stays logical: `VtScreen` cells, copying, search and column arithmetic never reorder.
+  Reordering and Arabic shaping happen only while drawing, per row, following alef-term. A row
+  without strong RTL text keeps the per-cell fast path (`VtBidi.layout` returns null after a
+  `mayBeRtl` range scan); layouts are cached per row, invalidated by `takeRows`/`resize`, and
+  survive `setFont` (they depend on cells and colours, not metrics).
+- `layoutForRow` feeds `VtBidi` each cell's codepoint, cluster, span (wide 2, spacer tail 0,
+  spacer head 1), a barrier flag (procedural `VtGlyphs` glyphs, Kitty placeholders, spacer heads)
+  and a `look` key (foreground + faint, for editor line-number detection). Backgrounds, search
+  marks, the selection highlight and decorations are then painted at visual columns from the
+  logical cells they belong to; non-run cells keep ASCII batching / `drawGlyph` at their visual
+  column.
+- Each uniform-direction run is shaped whole with `Canvas.drawTextRun` (full run as context) so
+  Arabic joins across cells and lam-alef forms; style/colour/invisible groups split the run
+  without breaking joining, and concealed groups keep advance but draw nothing. RTL cursive
+  phrases are placed by words into the columns they own (`VtBidi.placePhrase`: slack
+  between/around words, uniform narrowing only when over-full). Slot pieces inside an RTL run
+  (emoji, wide characters, Hebrew/Greek/Cyrillic and other non-cursive scripts) and whole LTR
+  runs are snapped to the grid instead: each cluster centred in its own cells at natural size,
+  wide ones at `wideScale`, over-wide ones shrunk to fit — an emoji neither enlarges with the
+  Arabic nor condenses its phrase. Arabic uses the system fallback font at `arabicScale`
+  (measured in `setFont`, 1–1.25, vertical capped at 1.15) with a `0.1em` baseline lift so
+  descenders stay inside the row clip; snapped clusters sit on the Latin baseline.
+- Copy and search spell Arabic ordinarily: `VtView.copySelection` unshapes presentation forms
+  fully (`VtBidi.unshapeForCopy`, ligatures expand), and `VtView.search` shapes the needle
+  (`VtBidi.shapeForSearch`) when the shown screen holds presentation forms, or unshapes a
+  pasted presentation-form needle over ordinary text.
+- The cursor maps to its cell's visual column (`cursorVisualCol`); a bar cursor sits on the
+  leading edge (right for RTL), and a block cursor redraws the whole containing run clipped to
+  the cell so the letter keeps its joined form. RTL IME preedit grows left from the cursor
+  cell's right edge. `logicalCellAt` / `visualColOf` / `logicalPixelX` expose the mapping to
+  `android/vtgestures` hit-testing; mouse reports to programs keep visual columns.
+
 ### Cursor, password lock and IME preedit
 
 - After `drawGrid`, `VtView` translates by `-scrollPx` and draws the cursor (unless hidden by
@@ -314,7 +360,8 @@ responsibilities remain in their owning modules.
   - `CURSOR_LOCK` (style 4, when `!composing`): a vector padlock standing on the baseline, centred
     across `span` cells (about capital height, never blinking, shown unfocused too). While
     `composing`, falls through to block/hollow like Ghostty.
-  - `CURSOR_BAR`: `2 * light` wide at the cell's left edge (single-cell width even on wide cells).
+  - `CURSOR_BAR`: `2 * light` wide at the cell's leading edge (left, or right on a right-to-left
+    cell; single-cell width even on wide cells).
   - `CURSOR_UNDERLINE`: `2 * light` tall along the bottom across `span` cells.
   - `CURSOR_HOLLOW`, or unfocused `CURSOR_BLOCK` / composing `CURSOR_LOCK`: `light`-wide stroked
     rectangle across `span` cells. Note `CURSOR_BAR` and `CURSOR_UNDERLINE` do not become hollow

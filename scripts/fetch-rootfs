@@ -16,8 +16,8 @@
 # is skipped.
 set -eu
 
-version=3.24.3
-sha256=4d3f80afaebd447c5591a63a73bde380a149fe8b2d85488cafabb2ff97551f50
+version=3.25.1
+sha256=ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964
 name=alpine-minirootfs-$version-aarch64.tar.gz
 url=https://dl-cdn.alpinelinux.org/alpine/v${version%.*}/releases/aarch64/$name
 fingerprint=0482D84022F52DF1C4E7CD43293ACD0907D9495A
@@ -28,21 +28,21 @@ fingerprint=0482D84022F52DF1C4E7CD43293ACD0907D9495A
 # the old file disappear and a fresh download fail: then pin the new file
 packages="
 doas-6.8.2-r8.apk 7d35ce1a0a76de43f7621e2099e45bfd83e6d8cf667db657633ab1f374d05f72 doas.apk
-bash-5.3.9-r1.apk 95f4f976bdf2f4ca18ff41c32916eb6d7b12a0dae12504d55d04427460d6542f bash/
+bash-5.3.9-r2.apk f66ab988732e7c6bcf2c109515be8ea88b36fa78b496a1b84aa014a2da774569 bash/
 readline-8.3.3-r1.apk 9f0ae0923c02b0d6aba62e9173542b65396ba3f0efefcbf087ea32f1120e7b34 bash/
-libncursesw-6.6_p20260516-r0.apk 51a7aa4b3ec40b144d0801c0544e0a9f62e2a41d04b6067bb5e95786040741c6 bash/ procps/
-ncurses-terminfo-base-6.6_p20260516-r0.apk e0c546b9461bdce206a90bc720cb69aa4628b5a5b8d908c3e5084e00f28f6a9d bash/ procps/
-procps-ng-4.0.6-r0.apk 15cd4bc90b35312a82b145a79bacccb2e77cb823922269e60802e16efa53c63a procps/
-libproc2-4.0.6-r0.apk 2dd4249ead21043f3efbab320540df1545b3793ca63bca6e003f262d8b734e15 procps/
+libncursesw-6.6_p20261114-r0.apk 33a6a5597ced274e2db7de049b19a186444e166b405037646bf69e2280caa170 bash/ procps/
+ncurses-terminfo-base-6.6_p20261114-r0.apk cd4968a52a48151b77f4b836dfe66e0126f84d8291c7253e2de8df69095cf478 bash/ procps/
+procps-ng-4.0.7-r2.apk 337d5b1033bc6b11e91eb811abb5b35dd8fe158d96061686d252405fa6c53d57 procps/
+libproc2-4.0.7-r2.apk e16e6a8cd2379f501a84feb9e464ccf07c0bf9dbcecaa6b3c4671e6f698c9ca7 procps/
 libintl-1.0-r0.apk d106a13e3e68103d3a8217406aae6186289baf352d0f3d10fc21938d2dd8adb1 procps/
-utmps-libs-0.1.3.3-r0.apk d6487b6f260728969191314f6706d4cc62527370e757ec3ac6f7fee8ed38cf88 procps/
-skalibs-libs-2.15.0.0-r0.apk 7ea58fb512067402b519079fcce8a48381eb2b9c690341c4a017aa15f719c198 procps/
-bubblewrap-0.12.0-r0.apk f38670cd16e15268ab2588c6b788d380fe219de74d6430f91d102c3df1652e87 bubblewrap/
-libcap2-2.78-r0.apk e13be383f18b1fcfe895361d816ff7cfd2b3c265e442bb371c4a234b29b0e4a9 bubblewrap/
+utmps-libs-0.1.3.4-r1.apk a9ce20305ac2fd890979becc568f18759903736382bcf812435b1c06b3005e41 procps/
+skalibs-libs-2.16.0.0-r0.apk 2fc1050e751a5f302862205a12056bc802a6ddda95dd3d19ca6373677e4468a8 procps/
+bubblewrap-0.13.1-r1.apk c649af771fb3258b24c74a99b7e8e75be102e3f84c0b608ad2da66fda7e34229 bubblewrap/
+libcap2-2.78-r1.apk 341fad50d0bf53b22e178590bf56b8c71f5c3500f90968351b34fb6a8a10a0d4 bubblewrap/
 bridge-1.5-r5.apk fa0aeacfdac615e8f5f782f7c638fed248fcecc8dd5e1125d6d26c4697c5f798 openrc/
 ifupdown-ng-0.13.0-r0.apk 7b97836546a587b85126aacec7d9a72496431b2f53e8dd1ec1c383d88a042a55 openrc/
-openrc-0.63.2-r0.apk 625cd378f8e26a0a559986c9647375ea77a6e6d72025b6959d60d4bf0f1a572e openrc/
-openrc-user-0.63.2-r0.apk 2a219fe5b00e3b8e7e6c69b545839f46cdaad556a9948d2df8a1c953449e3070 openrc/
+openrc-0.64.3-r1.apk 1c222aa24ba5dc8b6402c63621205f18d97294e6fea35205fb9720b0febf3266 openrc/
+openrc-user-0.64.3-r1.apk f16a16ddf43ea3a4338f577b52800dbc8b9d5fdf1b68e4d5dec0d14864deea05 openrc/
 "
 packages_url=https://dl-cdn.alpinelinux.org/alpine/v${version%.*}/main/aarch64
 
