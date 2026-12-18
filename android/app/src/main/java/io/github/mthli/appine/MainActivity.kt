@@ -407,6 +407,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     override fun onSettingsChanged() {
         if (recreateIfThemeChanged()) return
         layout.screen.setFillWide(Settings.fillWide(this))
+        layout.screen.setBidiMode(Settings.bidiMode(this))
         val englishKeyboard = Settings.englishKeyboard(this)
         layout.screen.setEnglishKeyboard(englishKeyboard)
         layout.searchBar.setEnglishKeyboard(englishKeyboard)

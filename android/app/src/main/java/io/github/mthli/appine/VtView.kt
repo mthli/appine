@@ -374,7 +374,13 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             scrollPx = 0
             VtNative.scroll(tab, autoscroll)
             val y = if (autoscroll < 0) 0 else rows - 1
-            extendTo(autoscrollX, y, (autoscrollX + 0.5f) * cellWidth, (y + 0.5f) * cellHeight)
+            // autoscrollX is a visual column; each scrolled row maps it to
+            // its own logical cell.
+            extendTo(
+                renderer.logicalCellAt(autoscrollX, y), y,
+                renderer.logicalPixelX((autoscrollX + 0.5f) * cellWidth, y),
+                (y + 0.5f) * cellHeight,
+            )
             awakenScrollBars()
             invalidate()
             postDelayed(this, AUTOSCROLL_MS)
@@ -489,6 +495,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             focusedSession = null
         }
         updateBlink()
+        renderer.invalidateLayouts()
         full = true
         invalidate()
     }
@@ -527,13 +534,36 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
     fun search(needle: String) {
         if (tab == 0L) return
         searching = true
-        VtNative.search(tab, needle)
+        VtNative.search(tab, searchNeedle(needle))
         // Another needle can find as many matches elsewhere
         matchRowsTotal = -1
         // And the next frame reports its count even when it is the last one's ("0/0" for a
         // needle that is not found, where nothing was reported before)
         searchTotal = -1
         invalidate()
+    }
+
+    /**
+     * The needle as the grid spells it. An editor that pre-shapes Arabic
+     * (vim/neovim `'arabicshape'`) leaves presentation forms in the grid, so
+     * an ordinary Arabic needle finds nothing on its screen; when the shown
+     * screen holds such forms, the needle is shaped to match them
+     * ([VtBidi.shapeForSearch]). The reverse — a pasted presentation-form
+     * needle over ordinary text — is unshaped. A screen mixing both spellings
+     * is searched in the one it shows; the scrollback's other spelling is
+     * missed, where alef-term, unshaping at ingest, needs no such choice.
+     */
+    private fun searchNeedle(needle: String): String {
+        if (needle.isEmpty()) return needle
+        val shapedScreen = screen.cp.any {
+            it in 0xFB50..0xFDFF || it in 0xFE70..0xFEFF
+        }
+        val shapedNeedle = VtBidi.hasPresentationForms(needle)
+        return when {
+            shapedScreen && !shapedNeedle -> VtBidi.shapeForSearch(needle)
+            !shapedScreen && shapedNeedle -> VtBidi.unshapeForCopy(needle)
+            else -> needle
+        }
     }
 
     /**
@@ -658,6 +688,13 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         fontPx = size
         renderer.setFont(fontPx, fillWide)
         regrid()
+    }
+
+    /** The base-direction policy for right-to-left text (the setting). */
+    fun setBidiMode(mode: VtBidi.Mode) {
+        renderer.setBidiMode(mode)
+        full = true
+        invalidate()
     }
 
     /** Enlarges glyphs in wide cells to fill them, or draws them at their size (the setting). */
@@ -1508,7 +1545,13 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         lastCursorAnchorAt = SystemClock.uptimeMillis()
         getLocationOnScreen(anchorLocation)
         anchorMatrix.setTranslate(anchorLocation[0].toFloat(), anchorLocation[1].toFloat())
-        val x = (screen.cursorX * cellWidth).toFloat() + renderer.advance(preedit)
+        // Composing text sits in the columns from the cursor (drawPreedit);
+        // the insertion marker follows its logical end.
+        val rtlPreedit = preedit.codePoints().filter { VtBidi.isRtlStrong(it) ||
+            Character.getDirectionality(it) == Character.DIRECTIONALITY_LEFT_TO_RIGHT }
+            .findFirst().let { it.isPresent && VtBidi.isRtlStrong(it.asInt) }
+        val x = ((renderer.cursorVisualCol() * cellWidth).toFloat() +
+            if (rtlPreedit) 0f else renderer.advance(preedit)).coerceAtLeast(0f)
         val top = (screen.cursorY * cellHeight - scrollPx).toFloat()
         val conn = imeConnection
         val selStart = conn?.selectionStart ?: preedit.length
@@ -1532,7 +1575,13 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
     private fun copySelection() {
         if (Privacy.locked(context)) return
         val text = VtNative.copy(tab) ?: return
-        clipboard.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.app_name), text))
+        // Ordinary Arabic on the clipboard, never the presentation forms an
+        // editor pre-shaped into the grid ([VtBidi.unshapeForCopy]).
+        clipboard.setPrimaryClip(
+            ClipData.newPlainText(
+                context.getString(R.string.app_name), VtBidi.unshapeForCopy(text),
+            ),
+        )
         clearSelection()
     }
 
@@ -1599,7 +1648,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             DRAG_END -> selEndX to selEndY
             else -> -1 to -1
         }
-        dragOffsetX = if (cx < 0) 0f else (cx + 0.5f) * cellWidth - x
+        dragOffsetX = if (cx < 0) 0f else (renderer.visualColOf(cx, cy) + 0.5f) * cellWidth - x
         dragOffsetY = if (cy < 0) 0f else (cy + 0.5f) * cellHeight - scrollPx - y
         dragCellX = -1
         dragCellY = -1
@@ -1609,7 +1658,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
     private fun dragTo(x: Float, y: Float) {
         val px = x + dragOffsetX
         val py = y + dragOffsetY
-        val cx = floor(px / cellWidth).toInt().coerceIn(0, cols - 1)
+        val visualCx = floor(px / cellWidth).toInt().coerceIn(0, cols - 1)
         val edge = when {
             py < 0 -> -1
             py >= rows * cellHeight -> 1
@@ -1620,13 +1669,14 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             removeCallbacks(autoscrollTick)
             if (edge != 0) postDelayed(autoscrollTick, AUTOSCROLL_MS)
         }
-        autoscrollX = cx
         val cy = cellY(py)
+        val cx = renderer.logicalCellAt(visualCx, cy)
+        autoscrollX = visualCx
         // A mouse's cell drag starts within its cell, once past libghostty-vt's threshold in it
         if (drag != DRAG_POINTER && cx == dragCellX && cy == dragCellY) return
         dragCellX = cx
         dragCellY = cy
-        extendTo(cx, cy, px, py + scrollPx)
+        extendTo(cx, cy, renderer.logicalPixelX(px, cy), py + scrollPx)
     }
 
     /**
@@ -1752,8 +1802,21 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
                         outRect.set(0, 0, width, cellHeight)
                         return
                     }
-                    val l = if (first == last) selFrom[first] * cellWidth else 0
-                    val r = if (first == last) (screen.selTo[last] + 1) * cellWidth else cols * cellWidth
+                    var l = 0
+                    var r = cols * cellWidth
+                    if (first == last) {
+                        l = cols * cellWidth
+                        r = 0
+                        for (cell in selFrom[first]..screen.selTo[last]) {
+                            val visual = renderer.visualColOf(cell, first)
+                            l = minOf(l, visual * cellWidth)
+                            r = maxOf(r, (visual + screen.span(first * cols + cell)) * cellWidth)
+                        }
+                        if (r <= l) {
+                            l = 0
+                            r = cols * cellWidth
+                        }
+                    }
                     outRect.set(l, first * cellHeight - scrollPx, r, (last + 1) * cellHeight - scrollPx)
                 }
             },
@@ -1798,22 +1861,26 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         val x = if (start) selStartX else selEndX
         val y = if (start) selStartY else selEndY
         if (x < 0 || y < 0 || x >= cols || y >= rows) return null
-        val edge = if (start) {
-            x * cellWidth
+        // The handle points at the end's leading edge: a right-to-left start
+        // begins at its visual cell's right edge, an end finishes at the left.
+        val leftSide = start xor renderer.isRtlCell(x, y)
+        val visual = renderer.visualColOf(x, y)
+        val edge = if (leftSide) {
+            visual * cellWidth
         } else {
-            (x + screen.span(y * cols + x)) * cellWidth
+            (visual + screen.span(y * cols + x)) * cellWidth
         }
         val left = { d: Drawable, leftHandle: Boolean ->
             // A left handle's point is at three quarters of its width, a right one's at a quarter
             if (leftHandle) edge - d.intrinsicWidth * 3 / 4 else edge - d.intrinsicWidth / 4
         }
-        val own = (if (start) handleStart else handleEnd) ?: return null
-        val other = if (start) handleEnd else handleStart
+        val own = (if (leftSide) handleStart else handleEnd) ?: return null
+        val other = if (leftSide) handleEnd else handleStart
         var d = own
-        var l = left(own, start)
-        if (other != null && (if (start) l < 0 else l + own.intrinsicWidth > width)) {
+        var l = left(own, leftSide)
+        if (other != null && (if (leftSide) l < 0 else l + own.intrinsicWidth > width)) {
             d = other
-            l = left(other, !start)
+            l = left(other, !leftSide)
         }
         val top = (y + 1) * cellHeight - scrollPx
         return d to Rect(l, top, l + d.intrinsicWidth, top + d.intrinsicHeight)
@@ -1922,10 +1989,10 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> endPress()
             }
             DRAG_MOUSE -> when (event.actionMasked) {
-                MotionEvent.ACTION_MOVE -> send(VtNative.mouse(tab, MOUSE_MOTION, MOUSE_LEFT, 0, event.x, event.y, true))
+                MotionEvent.ACTION_MOVE -> send(VtNative.mouse(tab, MOUSE_MOTION, MOUSE_LEFT, 0, renderer.logicalPixelX(event.x, cellY(event.y)), event.y, true))
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     drag = DRAG_NONE
-                    send(VtNative.mouse(tab, MOUSE_RELEASE, MOUSE_LEFT, 0, event.x, event.y, false))
+                    send(VtNative.mouse(tab, MOUSE_RELEASE, MOUSE_LEFT, 0, renderer.logicalPixelX(event.x, cellY(event.y)), event.y, false))
                 }
             }
         }
@@ -1945,7 +2012,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
                 hypot(e.x - lastTapX, e.y - lastTapY) <= doubleTapSlop
         if (!again) return false
         val behavior = if (taps + 1 == 3) VtNative.GESTURE_LINE else VtNative.GESTURE_WORD
-        if (!VtNative.gesturePress(tab, behavior, cellX(e.x), cellY(e.y), e.x, e.y + scrollPx)) return false
+        if (!VtNative.gesturePress(tab, behavior, cellX(e.x, e.y), cellY(e.y), renderer.logicalPixelX(e.x, cellY(e.y)), e.y + scrollPx)) return false
         taps++
         selected = true
         menuLink = null
@@ -1977,8 +2044,8 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         menuLink = null
         menuOutput = false
         drag = DRAG_MOUSE
-        send(VtNative.mouse(tab, MOUSE_PRESS, MOUSE_LEFT, 0, pressX, pressY, true))
-        send(VtNative.mouse(tab, MOUSE_MOTION, MOUSE_LEFT, 0, e.x, e.y, true))
+        send(VtNative.mouse(tab, MOUSE_PRESS, MOUSE_LEFT, 0, renderer.logicalPixelX(pressX, cellY(pressY)), pressY, true))
+        send(VtNative.mouse(tab, MOUSE_MOTION, MOUSE_LEFT, 0, renderer.logicalPixelX(e.x, cellY(e.y)), e.y, true))
     }
 
     /** Lifted after a long press in mouse mode without moving: the word's menu, as without mouse mode. */
@@ -2062,9 +2129,9 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
             override fun onLongPress(e: MotionEvent) {
                 if (tab == 0L || scaler.isInProgress) return
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                val word = VtNative.gesturePress(tab, VtNative.GESTURE_WORD, cellX(e.x), cellY(e.y), e.x, e.y + scrollPx)
+                val word = VtNative.gesturePress(tab, VtNative.GESTURE_WORD, cellX(e.x, e.y), cellY(e.y), renderer.logicalPixelX(e.x, cellY(e.y)), e.y + scrollPx)
                 menuLink = linkAt(e.x, e.y)
-                menuOutput = VtNative.outputAt(tab, cellX(e.x), cellY(e.y))
+                menuOutput = VtNative.outputAt(tab, cellX(e.x, e.y), cellY(e.y))
                 if (mouseTracking) {
                     // Whether this selects the word or drags for the program waits for the finger
                     selected = word
@@ -2110,8 +2177,8 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
 
     /** A left click at a tap, for a program tracking the mouse. */
     private fun click(e: MotionEvent) {
-        send(VtNative.mouse(tab, MOUSE_PRESS, MOUSE_LEFT, 0, e.x, e.y, true))
-        send(VtNative.mouse(tab, MOUSE_RELEASE, MOUSE_LEFT, 0, e.x, e.y, false))
+        send(VtNative.mouse(tab, MOUSE_PRESS, MOUSE_LEFT, 0, renderer.logicalPixelX(e.x, cellY(e.y)), e.y, true))
+        send(VtNative.mouse(tab, MOUSE_RELEASE, MOUSE_LEFT, 0, renderer.logicalPixelX(e.x, cellY(e.y)), e.y, false))
     }
 
     // ---- A mouse or touchpad ----
@@ -2138,13 +2205,13 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
                     e.buttonState and MotionEvent.BUTTON_TERTIARY != 0 -> MOUSE_MIDDLE
                     else -> MOUSE_LEFT // Also a touchpad's tap, which holds no button
                 }
-                send(VtNative.mouse(tab, MOUSE_PRESS, mouseButton, mods, e.x, e.y, true))
+                send(VtNative.mouse(tab, MOUSE_PRESS, mouseButton, mods, renderer.logicalPixelX(e.x, cellY(e.y)), e.y, true))
             }
             MotionEvent.ACTION_MOVE -> if (mouseButton != 0) {
-                send(VtNative.mouse(tab, MOUSE_MOTION, mouseButton, mods, e.x, e.y, true))
+                send(VtNative.mouse(tab, MOUSE_MOTION, mouseButton, mods, renderer.logicalPixelX(e.x, cellY(e.y)), e.y, true))
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (mouseButton != 0) {
-                send(VtNative.mouse(tab, MOUSE_RELEASE, mouseButton, mods, e.x, e.y, false))
+                send(VtNative.mouse(tab, MOUSE_RELEASE, mouseButton, mods, renderer.logicalPixelX(e.x, cellY(e.y)), e.y, false))
                 mouseButton = 0
             }
         }
@@ -2194,12 +2261,12 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         val interval = ViewConfiguration.getDoubleTapTimeout().toLong()
         pointerRectangle = rectangleHeld(e)
         startDrag(DRAG_POINTER, e.x, e.y)
-        val cx = cellX(e.x)
+        val cx = cellX(e.x, e.y)
         val cy = cellY(e.y)
         val py = e.y + scrollPx
         // Shift+press extends the selection from the last press, unless it may be its next click
         if (e.held(KeyEvent.META_SHIFT_ON) && selected && e.eventTime - lastPointerPress > interval) {
-            val extended = VtNative.mouseDrag(tab, cx, cy, e.x, py, pointerRectangle)
+            val extended = VtNative.mouseDrag(tab, cx, cy, renderer.logicalPixelX(e.x, cy), py, pointerRectangle)
             if (extended >= 0) {
                 selected = extended == 1
                 invalidate()
@@ -2208,7 +2275,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         }
         lastPointerPress = e.eventTime
         val ctrl = e.held(CTRL_OR_META)
-        val clicks = VtNative.mousePress(tab, cx, cy, e.x, py, e.eventTime * 1_000_000, interval * 1_000_000, ctrl)
+        val clicks = VtNative.mousePress(tab, cx, cy, renderer.logicalPixelX(e.x, cy), py, e.eventTime * 1_000_000, interval * 1_000_000, ctrl)
         // The button still owns the rest of its stream, which then does nothing
         if (clicks == 0) drag = DRAG_NONE
         // The next frame tells whether a word or line was there
@@ -2223,7 +2290,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         removeCallbacks(autoscrollTick)
         if (!dragging) return
         val inside = e.x >= 0 && e.y >= 0 && e.x < cols * cellWidth && e.y < rows * cellHeight
-        val clicks = VtNative.mouseRelease(tab, if (inside) cellX(e.x) else -1, if (inside) cellY(e.y) else -1)
+        val clicks = VtNative.mouseRelease(tab, if (inside) cellX(e.x, e.y) else -1, if (inside) cellY(e.y) else -1)
         // A click that did not drag: Ctrl opens a link, else as a tap
         if (clicks != 1 || e.actionMasked != MotionEvent.ACTION_UP) return
         val link = if (e.held(CTRL_OR_META)) linkAt(e.x, e.y) else null
@@ -2236,7 +2303,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
     }
 
     private fun sendPromptClick(e: MotionEvent) {
-        VtNative.promptClick(tab, cellX(e.x), cellY(e.y))?.takeIf { it.isNotEmpty() }?.let {
+        VtNative.promptClick(tab, cellX(e.x, e.y), cellY(e.y))?.takeIf { it.isNotEmpty() }?.let {
             imeConnection?.reset()
             send(it)
         }
@@ -2253,9 +2320,9 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
      * the selection holds it, and the menu comes up there once the frame has the selection.
      */
     private fun contextMenu(e: MotionEvent) {
-        selected = VtNative.selectContext(tab, cellX(e.x), cellY(e.y))
+        selected = VtNative.selectContext(tab, cellX(e.x, e.y), cellY(e.y))
         menuLink = linkAt(e.x, e.y)
-        menuOutput = VtNative.outputAt(tab, cellX(e.x), cellY(e.y))
+        menuOutput = VtNative.outputAt(tab, cellX(e.x, e.y), cellY(e.y))
         menuX = e.x
         menuY = e.y
         menuPending = true
@@ -2278,14 +2345,14 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
                     val sideways = h != 0f && mouseTracking
                     if (sideways) {
                         val button = if (h > 0) MOUSE_WHEEL_RIGHT else MOUSE_WHEEL_LEFT
-                        send(VtNative.mouse(tab, MOUSE_PRESS, button, 0, event.x, event.y, false), scrolling = true)
+                        send(VtNative.mouse(tab, MOUSE_PRESS, button, 0, renderer.logicalPixelX(event.x, cellY(event.y)), event.y, false), scrolling = true)
                     }
                     if (v != 0f || sideways) return true
                 }
                 MotionEvent.ACTION_HOVER_MOVE -> {
                     hoverAt(event.x, event.y, event.held(CTRL_OR_META))
                     if (mouseTracking) {
-                        send(VtNative.mouse(tab, MOUSE_MOTION, MOUSE_NONE, VtKeys.mods(event.metaState), event.x, event.y, false))
+                        send(VtNative.mouse(tab, MOUSE_MOTION, MOUSE_NONE, VtKeys.mods(event.metaState), renderer.logicalPixelX(event.x, cellY(event.y)), event.y, false))
                         return true
                     }
                 }
@@ -2304,7 +2371,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
      * whether it is over a link is looked up again, for the pointer.
      */
     private fun hoverAt(x: Float, y: Float, ctrl: Boolean) {
-        val cell = cellY(y) * cols + cellX(x)
+        val cell = cellY(y) * cols + cellX(x, y)
         if (cell == hoverCell && ctrl == hoverCtrl) return
         if (cell != hoverCell) {
             hoverCell = cell
@@ -2352,7 +2419,7 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
         when (scrollWay()) {
             WAY_WHEEL -> repeat(abs(n)) {
                 val button = if (n > 0) MOUSE_WHEEL_DOWN else MOUSE_WHEEL_UP
-                send(VtNative.mouse(tab, MOUSE_PRESS, button, 0, x, y, false), scrolling = true)
+                send(VtNative.mouse(tab, MOUSE_PRESS, button, 0, renderer.logicalPixelX(x, cellY(y)), y, false), scrolling = true)
             }
             WAY_ARROWS -> {
                 val arrow = VtKeys.of(if (n > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP)
@@ -2462,11 +2529,17 @@ internal class VtView(context: Context, private val host: Host) : View(context) 
      * OSC 8 link can name any, other apps' deep links among them); null for none.
      */
     private fun linkAt(x: Float, y: Float): String? {
-        val link = VtNative.link(tab, cellX(x), cellY(y)) ?: return null
+        val link = VtNative.link(tab, cellX(x, y), cellY(y)) ?: return null
         return link.takeIf { link.toUri().scheme?.lowercase(Locale.ROOT) in LINK_SCHEMES }
     }
 
-    private fun cellX(x: Float) = floor(x / cellWidth).toInt().coerceIn(0, cols - 1)
+    /**
+     * The logical cell under pixel [x] in the row at [y]: selection, links and
+     * prompt taps act on the glyph shown there, which bidi may have moved from
+     * its logical column. Mouse reports to the program keep visual columns.
+     */
+    private fun cellX(x: Float, y: Float): Int =
+        renderer.logicalCellAt(floor(x / cellWidth).toInt().coerceIn(0, cols - 1), cellY(y))
 
     /** The row of the viewport at [y], counting the [scrollPx] (the overscan row's part as the last row). */
     private fun cellY(y: Float) = floor((y + scrollPx) / cellHeight).toInt().coerceIn(0, rows - 1)

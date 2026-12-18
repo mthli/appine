@@ -2112,7 +2112,7 @@ fn one_machine_runs_several_terminal_sessions() {
         let (a, pa) = sh("tty; stty size; echo one");
         let (b, pb) = sh("read line; echo got $line; exit 3");
         machine.write_console(b, b"input\n").unwrap();
-        machine.resize_console(a, 40, 100).unwrap();
+        machine.resize_console(a, 40, 100, 0, 0).unwrap();
         let (out_a, out_b) = (read_console(&machine, a), read_console(&machine, b));
         assert!(out_a.starts_with("/dev/pts/"), "{tier:?}: {out_a}");
         assert!(out_a.ends_with("one\n"), "{tier:?}: {out_a}");

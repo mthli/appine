@@ -368,5 +368,12 @@
     "license": "Full text",
     "file": "MPL-2.0.html",
     "kind": "license"
+  },
+  {
+    "id": "gnu-freefont",
+    "name": "GNU FreeFont",
+    "version": "20120503",
+    "license": "GPL-3.0-or-later with font exception",
+    "file": "gnu-freefont.html"
   }
 ]

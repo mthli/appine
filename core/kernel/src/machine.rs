@@ -650,11 +650,21 @@ impl Machine {
     }
 
     /// The console's window size changed: the foreground process group gets SIGWINCH.
-    pub fn resize_console(&self, id: u32, rows: u16, cols: u16) -> Result<(), Errno> {
+    /// The pixel size rides along in the winsize: programs that draw images
+    /// (kitten icat) read it with TIOCGWINSZ and refuse to run when it is 0.
+    pub fn resize_console(
+        &self,
+        id: u32,
+        rows: u16,
+        cols: u16,
+        xpixel: u16,
+        ypixel: u16,
+    ) -> Result<(), Errno> {
         let w = Winsize {
             rows,
             cols,
-            ..Winsize::default()
+            xpixel,
+            ypixel,
         };
         on_console(
             &mut self.shared.lock(),

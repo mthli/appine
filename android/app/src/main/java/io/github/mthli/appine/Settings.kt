@@ -32,6 +32,7 @@ internal object Settings {
     private const val KEY_FILL_WIDE = "fill_wide"
     private const val KEY_CURSOR_STYLE = "cursor_style"
     private const val KEY_CURSOR_BLINK = "cursor_blink"
+    private const val KEY_BIDI_MODE = "bidi_mode"
     private const val KEY_VOLUME_KEYS_SWITCH_TABS = "volume_keys_switch_tabs"
     private const val KEY_SHOW_TAB_LIST = "show_tab_list"
     private const val KEY_ENGLISH_KEYBOARD = "english_keyboard"
@@ -182,6 +183,23 @@ internal object Settings {
     fun cursorBlink(context: Context): Boolean = prefs(context).getBoolean(KEY_CURSOR_BLINK, true)
 
     fun setCursorBlink(context: Context, on: Boolean) = prefs(context).edit { putBoolean(KEY_CURSOR_BLINK, on) }
+
+    /** The base-direction policy for right-to-left text (alef-term's BidiMode). */
+    fun bidiMode(context: Context): VtBidi.Mode = when (prefs(context).getString(KEY_BIDI_MODE, null)) {
+        "ltr" -> VtBidi.Mode.FORCE_LTR
+        "rtl" -> VtBidi.Mode.FORCE_RTL
+        "off" -> VtBidi.Mode.OFF
+        else -> VtBidi.Mode.AUTO
+    }
+
+    fun setBidiMode(context: Context, mode: VtBidi.Mode) = prefs(context).edit {
+        putString(KEY_BIDI_MODE, when (mode) {
+            VtBidi.Mode.FORCE_LTR -> "ltr"
+            VtBidi.Mode.FORCE_RTL -> "rtl"
+            VtBidi.Mode.OFF -> "off"
+            VtBidi.Mode.AUTO -> "auto"
+        })
+    }
 
     /**
      * Whether the volume keys switch tabs in the terminal, up to the previous and down to the next

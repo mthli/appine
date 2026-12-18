@@ -7,7 +7,10 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RenderNode
 import android.graphics.Typeface
+import android.graphics.fonts.Font
+import android.graphics.fonts.FontFamily
 import androidx.core.graphics.withClip
+import androidx.core.graphics.withScale
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -26,6 +29,12 @@ import kotlin.math.roundToInt
  * and the Powerline triangles are drawn as shapes ([VtGlyphs]). Images programs show
  * ([VtImages]) are painted into the rows they reach, below the backgrounds, below the text or above
  * it as the frame places them.
+ *
+ * A row holding right-to-left text is laid out by [VtBidi] instead: the grid keeps logical
+ * order, fields between table borders and column gutters reorder inside themselves, and each
+ * run of uniform direction is shaped whole by Android's text stack into the columns it owns,
+ * so Arabic letters join and mixed Arabic, Latin and numbers read in sentence order.
+ * Backgrounds, the selection, decorations and the cursor follow the same visual columns.
  */
 internal class VtRenderer(
     private val context: Context,
@@ -67,6 +76,34 @@ internal class VtRenderer(
      */
     private var wideScale = 1f
 
+    /**
+     * How much Arabic runs are enlarged ([setFont]): a Naskh face sets much narrower on the
+     * em than JetBrains Mono, so Arabic drawn at the Latin size looks thin and detached from
+     * its columns. Derived by measuring sample words against the columns they would occupy,
+     * then backing off — overshooting is worse than undershooting, because a word wider
+     * than its columns spills into its neighbour and swallows the space between words.
+     */
+    private var arabicScale = 1f
+
+    /** Baseline lift for right-to-left runs, whose descenders outgrow the Latin line box. */
+    private var rtlLift = 0f
+
+    /** The user's base-direction policy (alef-term's BidiMode); see [setBidiMode]. */
+    private var bidiMode = VtBidi.Mode.AUTO
+
+    /** A program turned terminal bidi off (DEC 8888); overrides [bidiMode]. */
+    private var programBidiOff = false
+
+    fun setBidiMode(mode: VtBidi.Mode) {
+        if (mode == bidiMode) return
+        bidiMode = mode
+        invalidateRows()
+    }
+
+    /** Per-row bidi layouts ([layoutForRow]), null where a row has none or is not computed. */
+    private var rowLayouts: Array<VtBidi.Layout?> = emptyArray()
+    private var rowLayoutKnown = BooleanArray(0)
+
     /** Advances of single codepoints, per paint (unboxed open-addressed cache). */
     private val widths = GlyphWidthCache()
 
@@ -86,8 +123,27 @@ internal class VtRenderer(
     private var runDecor = 0
     private var activeScale = 1f
 
-    private fun font(path: String, weight: Int): Typeface =
-        Typeface.Builder(context.assets, path).setFontVariationSettings("'wght' $weight").build()
+    /**
+     * JetBrains Mono with a bundled GNU FreeFont symbols face behind it and
+     * the system fallback last (alef-term's slot stack, in Android terms):
+     * a device fallback font may claim a symbol it draws as unrelated
+     * letters (↑ as "ij"), so arrows and other symbols resolve from the
+     * bundled face first. The subset holds no Arabic or Latin, so Arabic
+     * still reaches the system's Naskh face.
+     */
+    private fun font(path: String, weight: Int): Typeface {
+        val primary = FontFamily.Builder(
+            Font.Builder(context.assets, path)
+                .setFontVariationSettings("'wght' $weight").build(),
+        ).build()
+        val symbols = FontFamily.Builder(
+            Font.Builder(context.assets, "fonts/FreeMonoSymbols.ttf").build(),
+        ).build()
+        return Typeface.CustomFallbackBuilder(primary)
+            .addCustomFallback(symbols)
+            .setSystemFallback("sans-serif")
+            .build()
+    }
 
     private fun textPaint(typeface: Typeface) =
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
@@ -119,6 +175,18 @@ internal class VtRenderer(
         stroke.strokeWidth = light.toFloat()
         val ideograph = paints[0].measureText("水")
         wideScale = if (fillWide && ideograph > 0f) max(1f, 2 * cellWidth / ideograph) else 1f
+        // السلام عليكم without the blank, whose advance is the Latin font's: eleven
+        // letters in eleven cells.
+        val arabic = paints[0].measureText("السلام") + paints[0].measureText("عليكم")
+        arabicScale = if (arabic > 0f) {
+            (0.92f * 11 * cellWidth / arabic).coerceIn(1f, 1.25f)
+        } else {
+            1f
+        }
+        // Arabic descenders (ج ح خ ع غ ي) reach about 0.4 em below the baseline, past
+        // the 0.3 em the Latin line box leaves there; lifting the run keeps their
+        // tails inside the row, at a small cost to baseline agreement with Latin.
+        rtlLift = size * 0.1f
         widths.clear()
     }
 
@@ -136,6 +204,8 @@ internal class VtRenderer(
         gridWidth = bw
         gridHeight = bh
         rowState.resize(rows)
+        rowLayouts = arrayOfNulls(rows + 1)
+        rowLayoutKnown = BooleanArray(rows + 1)
         // Allocate fresh nodes instead of discarding the old ones in place so an active
         // height-shrink preview RenderNode referencing the prior grid stays intact until cleared.
         rowNodes = Array(rows + 1) { y ->
@@ -154,12 +224,78 @@ internal class VtRenderer(
     /** Takes [frame]'s rows into the screen and marks them dirty for the next draw. */
     fun takeRows(frame: VtFrame) {
         if (rowNodes == null) return
-        frame.takeRows(screen) { y -> rowState.markDirty(y) }
+        if (frame.bidiOff != programBidiOff) {
+            programBidiOff = frame.bidiOff
+            invalidateRows()
+        }
+        frame.takeRows(screen) { y ->
+            rowState.markDirty(y)
+            if (y in rowLayouts.indices) {
+                rowLayouts[y] = null
+                rowLayoutKnown[y] = false
+            }
+        }
+    }
+
+    /**
+     * Row [y]'s bidi layout, computed once per frame that brings the row and cached
+     * for the cursor; null when the row holds no right-to-left text. A layout depends
+     * only on the row's cells and colours, not on the font, so it survives [setFont].
+     */
+    private fun layoutForRow(y: Int): VtBidi.Layout? {
+        if (y !in rowLayouts.indices) return null
+        if (rowLayoutKnown[y]) return rowLayouts[y]
+        val cols = screen.cols
+        val base = y * cols
+        var candidate = false
+        for (x in 0 until cols) {
+            if (VtBidi.mayBeRtl(screen.cp[base + x])) {
+                candidate = true
+                break
+            }
+        }
+        if (!candidate) {
+            rowLayoutKnown[y] = true
+            return null
+        }
+        val cells = List(cols) { x ->
+            val i = base + x
+            val a = screen.attrs[i]
+            val wide = (a shr 12) and 3
+            val code = screen.cp[i]
+            val cluster = screen.clusters[i]
+            VtBidi.CellInput(
+                cp = code,
+                cluster = cluster,
+                span = when (wide) {
+                    WIDE -> 2
+                    SPACER_TAIL -> 0
+                    else -> 1
+                },
+                // A spacer head fills the column a wide character wrapped away
+                // from; it is a barrier so nothing reorders across the wrap.
+                barrier = wide == SPACER_HEAD || code == KITTY_PLACEHOLDER ||
+                    (cluster == null && glyphs.covers(code)),
+                look = (screen.fg[i] shl 1) or (if (a and FAINT != 0) 1 else 0),
+            )
+        }
+        val layout = VtBidi.layout(cells, if (programBidiOff) VtBidi.Mode.OFF else bidiMode)
+        rowLayouts[y] = layout
+        rowLayoutKnown[y] = true
+        return layout
     }
 
     /** Marks every painted row dirty so it re-records on the next draw (default colour or image changes). */
     fun invalidateRows() {
         rowState.invalidateAll()
+        // A default-colour change can flip the line-number gutter test,
+        // which reads each cell's look; recompute layouts with the rows.
+        rowLayoutKnown.fill(false)
+    }
+
+    /** Drops cached bidi layouts (tab switch: they describe another grid). */
+    fun invalidateLayouts() {
+        rowLayoutKnown.fill(false)
     }
 
     /** Discards cached row display lists so references to dropped [VtImages] bitmaps are released. */
@@ -192,17 +328,21 @@ internal class VtRenderer(
         val clusters = screen.clusters
         val base = y * cols
         val rowMarked = screen.rowHasMarks[y]
+        // Null for a row without right-to-left text, which draws exactly as before.
+        // With a layout, x below is a visual column and cell its logical cell.
+        val layout = layoutForRow(y)
         // The view canvas already holds opaque screen.defaultBg; images below the backgrounds
         // show through cells of the default one without an extra full-row background fill.
         images.draw(c, VtImages.LAYER_BELOW_BACKGROUND, top, cellHeight)
         if (cols > 0) {
+            fun cellAt(x: Int) = layout?.visualCells?.get(x) ?: x
             var x = 0
-            var color = bgOf(base, 0, rowMarked)
+            var color = bgOf(base + cellAt(0), cellAt(0), rowMarked)
             while (x < cols) {
                 var end = x + 1
                 var nextColor = color
                 while (end < cols) {
-                    nextColor = bgOf(base + end, end, rowMarked)
+                    nextColor = bgOf(base + cellAt(end), cellAt(end), rowMarked)
                     if (nextColor != color) break
                     end++
                 }
@@ -220,11 +360,28 @@ internal class VtRenderer(
             // The highlight covers a wide character whose first cell ends the selection
             val to = screen.selTo[y] + screen.span(base + screen.selTo[y])
             fill.color = SELECTION
-            c.drawRect((from * cellWidth).toFloat(), top.toFloat(), (min(to, cols) * cellWidth).toFloat(), (top + cellHeight).toFloat(), fill)
+            if (layout == null) {
+                c.drawRect((from * cellWidth).toFloat(), top.toFloat(), (min(to, cols) * cellWidth).toFloat(), (top + cellHeight).toFloat(), fill)
+            } else {
+                // A logical range is not one visual range once text reorders:
+                // highlight each visual column whose cell the selection holds.
+                var x = 0
+                while (x < cols) {
+                    if (layout.visualCells[x] !in from until to) {
+                        x++
+                        continue
+                    }
+                    var end = x + 1
+                    while (end < cols && layout.visualCells[end] in from until to) end++
+                    c.drawRect((x * cellWidth).toFloat(), top.toFloat(), (end * cellWidth).toFloat(), (top + cellHeight).toFloat(), fill)
+                    x = end
+                }
+            }
         }
 
         // Runs of plain ASCII in one style go out in one call; scaled non-ASCII glyphs share
         // one canvas scale around (0, midY) across consecutive cells with the same scale.
+        // A bidi run is shaped and drawn whole when the scan reaches its first column.
         runStart = -1
         runLength = 0
         runPaint = null
@@ -233,7 +390,16 @@ internal class VtRenderer(
         val baselineY = (top + baseline).toFloat()
         var x = 0
         while (x < cols) {
-            val i = base + x
+            val run = layout?.runsByVisualCol?.get(x)
+            if (run != null) {
+                flushRun(c, top, baselineY)
+                endScale(c)
+                drawBidiRun(c, run, layout, base, top, rowMarked, colorOverride = null)
+                x += run.columns
+                continue
+            }
+            val cell = layout?.visualCells?.get(x) ?: x
+            val i = base + cell
             val a = attrs[i]
             val wide = (a shr 12) and 3
             if (wide == SPACER_TAIL || wide == SPACER_HEAD) {
@@ -257,7 +423,7 @@ internal class VtRenderer(
                     x++
                     continue
                 }
-                val color = fgOf(i, x, rowMarked)
+                val color = fgOf(i, cell, rowMarked)
                 val paint = paints[a and (BOLD or ITALIC)]
                 if (runLength > 0 && (paint !== runPaint || color != runColor || decor != runDecor || runLength == runChars.size)) {
                     flushRun(c, top, baselineY)
@@ -277,7 +443,7 @@ internal class VtRenderer(
                 continue
             }
             flushRun(c, top, baselineY)
-            val color = fgOf(i, x, rowMarked)
+            val color = fgOf(i, cell, rowMarked)
             drawGlyph(c, i, x, span, top, color, a and (BOLD or ITALIC))
             if (decor != 0) {
                 endScale(c)
@@ -288,6 +454,288 @@ internal class VtRenderer(
         flushRun(c, top, baselineY)
         endScale(c)
         images.draw(c, VtImages.LAYER_ABOVE_TEXT, top, cellHeight)
+    }
+
+    /** A stretch of a bidi run in one style, drawn as a subset of the run's text. */
+    private class RunGroup(
+        val start: Int,
+        var end: Int,
+        val paintIdx: Int,
+        val color: Int,
+        val invisible: Boolean,
+    ) {
+        var width = 0f
+    }
+
+    /**
+     * One bidi [run], shaped whole so letters join across cells. Colour and style
+     * changes split it into groups drawn with the whole run as shaping context
+     * ([Canvas.drawTextRun]), so a colour change in the middle of a word does not
+     * break the joining; concealed cells keep their advance and draw nothing.
+     *
+     * An RTL run is placed a phrase at a time ([VtBidi.placePhrase]): cursive
+     * words share the columns they occupy, Arabic is enlarged by [arabicScale],
+     * and only a phrase with more ink than columns is narrowed. Slot pieces
+     * inside the run — emoji, wide characters, Hebrew and the other non-cursive
+     * scripts — and whole LTR runs are snapped to the grid instead (alef-term):
+     * each cluster centred in its own cells at natural size, wide ones enlarged
+     * by [wideScale] and any over-wide cluster shrunk to fit, so an emoji in an
+     * Arabic sentence neither grows with the Arabic nor condenses its phrase,
+     * and a Latin word inside Arabic keeps its letters on their columns.
+     * Decorations run under the visual columns, so an underline stays continuous
+     * under reordered text.
+     */
+    private fun drawBidiRun(
+        c: Canvas,
+        run: VtBidi.Run,
+        layout: VtBidi.Layout,
+        base: Int,
+        top: Int,
+        rowMarked: Boolean,
+        colorOverride: Int?,
+    ) {
+        val baselineY = top + baseline - if (run.rtl) rtlLift else 0f
+        // Joining context across a soft wrap (alef-term): a word broken by
+        // the margin has not ended, so the run is shaped with the tail of
+        // the row it continues / the head of the row it wraps into as
+        // context, and its letters keep their joined forms at the break.
+        val row = if (screen.cols > 0) base / screen.cols else -1
+        fun neighbourText(y: Int, tail: Boolean): String {
+            if (y < 0 || y > screen.rows) return ""
+            val cells = if (tail) {
+                (screen.cols - 1 downTo max(0, screen.cols - 8)).toList().reversed()
+            } else {
+                (0 until min(8, screen.cols)).toList()
+            }
+            val out = StringBuilder()
+            for (x in cells) {
+                val i = y * screen.cols + x
+                if ((screen.attrs[i] shr 12) and 3 == SPACER_TAIL) continue
+                val cluster = screen.clusters[i]
+                if (cluster != null) {
+                    out.append(cluster)
+                } else if (screen.cp[i] != 0) {
+                    out.appendCodePoint(screen.cp[i])
+                } else {
+                    out.append(' ')
+                }
+            }
+            return VtBidi.unshape(out.toString())
+        }
+        val pre = if (run.firstCell == 0 && row > 0 &&
+            screen.rowWrapContinuation.getOrElse(row) { false }
+        ) {
+            neighbourText(row - 1, tail = true)
+        } else {
+            ""
+        }
+        val post = if (run.lastCell >= screen.cols - 1 &&
+            screen.rowWrap.getOrElse(row) { false }
+        ) {
+            neighbourText(row + 1, tail = false)
+        } else {
+            ""
+        }
+        val ctxChars = (pre + run.text + post).toCharArray()
+        val ctxOffset = pre.length
+        val boxLeft = run.visualCol * cellWidth.toFloat()
+        val boxRight = boxLeft + run.columns * cellWidth
+
+        fun groups(from: Int, until: Int): List<RunGroup> {
+            val out = ArrayList<RunGroup>()
+            for (at in from until until) {
+                val cell = run.charCell[at]
+                val i = base + cell
+                val a = screen.attrs[i]
+                val paintIdx = a and (BOLD or ITALIC)
+                val color = colorOverride ?: fgOf(i, cell, rowMarked)
+                val invisible = !drawsForeground(a)
+                val last = out.lastOrNull()
+                if (last != null && last.paintIdx == paintIdx && last.color == color &&
+                    last.invisible == invisible
+                ) {
+                    last.end = at + 1
+                } else {
+                    out += RunGroup(at, at + 1, paintIdx, color, invisible)
+                }
+            }
+            for (group in out) {
+                group.width = paints[group.paintIdx].getTextRunAdvances(
+                    ctxChars, ctxOffset + group.start, group.end - group.start,
+                    0, ctxChars.size, run.rtl,
+                    FloatArray(group.end - group.start), 0,
+                )
+            }
+            return out
+        }
+
+        fun drawGroups(groups: List<RunGroup>, left: Float, scaleX: Float, scaleY: Float) {
+            val natural = groups.sumOf { it.width.toDouble() }.toFloat()
+            var cum = 0f
+            for (group in groups) {
+                // Groups are in logical order; in an RTL run they lay out
+                // right to left across the word.
+                val gx = if (run.rtl) natural - cum - group.width else cum
+                cum += group.width
+                if (group.invisible) continue
+                if ((group.start until group.end).all { run.text[it] == ' ' || run.text[it] == '\u00A0' }) {
+                    continue
+                }
+                val paint = paints[group.paintIdx]
+                paint.color = group.color
+                if (scaleX == 1f && scaleY == 1f) {
+                    c.drawTextRun(
+                        ctxChars, ctxOffset + group.start, group.end - group.start,
+                        0, ctxChars.size,
+                        left + gx, baselineY, run.rtl, paint,
+                    )
+                } else {
+                    c.withScale(scaleX, scaleY, left, baselineY) {
+                        drawTextRun(
+                            ctxChars, ctxOffset + group.start, group.end - group.start,
+                            0, ctxChars.size,
+                            left + gx, baselineY, run.rtl, paint,
+                        )
+                    }
+                }
+            }
+        }
+
+        // One slot piece (or a whole LTR run), cluster by cluster: each cell's
+        // text centred in the columns it owns, at natural size. The shaping
+        // context is still the whole run, so marks stay on their letter.
+        fun drawSnapped(from: Int, until: Int) {
+            var at = from
+            while (at < until) {
+                val cell = run.charCell[at]
+                var end = at + 1
+                while (end < until && run.charCell[end] == cell) end++
+                val i = base + cell
+                val a = screen.attrs[i]
+                if (drawsForeground(a) &&
+                    (at until end).any { run.text[it] != ' ' && run.text[it] != '\u00A0' }
+                ) {
+                    val paint = paints[a and (BOLD or ITALIC)]
+                    paint.color = colorOverride ?: fgOf(i, cell, rowMarked)
+                    val advance = paint.getTextRunAdvances(
+                        ctxChars, ctxOffset + at, end - at,
+                        0, ctxChars.size, run.rtl,
+                        FloatArray(end - at), 0,
+                    )
+                    val span = layout.spans[cell].coerceIn(1, 2)
+                    val width = span * cellWidth
+                    val scale = computeGlyphScale(advance, span, width, wideScale)
+                    val left = layout.columnOf[cell] * cellWidth +
+                        (width - advance * scale) / 2f
+                    val y = (top + baseline).toFloat()
+                    if (scale == 1f) {
+                        c.drawTextRun(
+                            ctxChars, ctxOffset + at, end - at,
+                            0, ctxChars.size, left, y, run.rtl, paint,
+                        )
+                    } else {
+                        c.withScale(scale, scale, left, y) {
+                            drawTextRun(
+                                ctxChars, ctxOffset + at, end - at,
+                                0, ctxChars.size, left, y, run.rtl, paint,
+                            )
+                        }
+                    }
+                }
+                at = end
+            }
+        }
+
+        if (!run.rtl && run.text.none { VtBidi.isCursive(it.code) }) {
+            drawSnapped(0, run.text.length)
+        } else if (run.rtl) {
+            val pieces = VtBidi.words(run, layout)
+            var at = 0
+            while (at < pieces.size) {
+                if (!pieces[at].cursive) {
+                    drawSnapped(pieces[at].charStart, pieces[at].charEnd)
+                    at++
+                    continue
+                }
+                // A phrase: consecutive cursive pieces, placed in the columns
+                // they own. A slot piece either side holds that edge, as text
+                // touching the run does; the run's own edges keep their policy.
+                var end = at
+                while (end < pieces.size && pieces[end].cursive) end++
+                val phrase = pieces.subList(at, end)
+                val phraseLeftCol = phrase.minOf { it.ownLeftCol }
+                val phraseRightCol = phrase.maxOf { it.ownRightCol }
+                val leads = if (at == 0) {
+                    run.leads
+                } else {
+                    pieces[at - 1].ownLeftCol == phraseRightCol
+                }
+                val heldWest = if (end == pieces.size) {
+                    run.heldWest
+                } else {
+                    pieces[end].ownRightCol == phraseLeftCol
+                }
+                val wordGroups = phrase.map { groups(it.charStart, it.charEnd) }
+                val natural = FloatArray(phrase.size) { w ->
+                    wordGroups[w].sumOf { it.width.toDouble() }.toFloat()
+                }
+                val placed = VtBidi.placePhrase(
+                    natural = natural,
+                    ownLeft = FloatArray(phrase.size) { phrase[it].ownLeftCol * cellWidth.toFloat() },
+                    ownRight = FloatArray(phrase.size) { phrase[it].ownRightCol * cellWidth.toFloat() },
+                    gapCells = IntArray(phrase.size) { if (it == 0) 0 else phrase[it].gapCells },
+                    boxLeft = phraseLeftCol * cellWidth.toFloat(),
+                    boxRight = phraseRightCol * cellWidth.toFloat(),
+                    cellWidth = cellWidth.toFloat(),
+                    desiredScale = if (run.arabic) arabicScale else 1f,
+                    leads = leads,
+                    heldWest = heldWest,
+                )
+                for (w in phrase.indices) {
+                    // Stacked harakat can outgrow the row (alef-term steps the
+                    // phrase down a size); shrink this word vertically until
+                    // its ink fits, allowing a fifth of the row to spill.
+                    var scaleY = placed[w].scaleY
+                    val word = phrase[w]
+                    val bounds = android.graphics.Rect()
+                    paints[0].getTextBounds(
+                        ctxChars, ctxOffset + word.charStart,
+                        word.charEnd - word.charStart, bounds,
+                    )
+                    val ink = bounds.height() * scaleY
+                    val room = cellHeight * 1.2f
+                    if (ink > room && ink > 0f) scaleY *= room / ink
+                    drawGroups(wordGroups[w], placed[w].left, placed[w].scaleX, scaleY)
+                }
+                at = end
+            }
+        } else {
+            // A cursive script in a left-to-right run (forced modes): shaped
+            // whole and anchored at its leading edge, narrowed on overflow.
+            val all = groups(0, run.text.length)
+            val natural = all.sumOf { it.width.toDouble() }.toFloat()
+            val scale = if (natural > boxRight - boxLeft && natural > 0f) {
+                (boxRight - boxLeft) / natural
+            } else {
+                1f
+            }
+            drawGroups(all, boxLeft, scale, scale)
+        }
+
+        for (cell in run.firstCell..run.lastCell) {
+            val i = base + cell
+            val a = screen.attrs[i]
+            val wide = (a shr 12) and 3
+            if (wide == SPACER_TAIL || wide == SPACER_HEAD) continue
+            val decor = a and DECORATIONS
+            if (decor != 0 && drawsForeground(a)) {
+                val col = layout.columnOf[cell]
+                decorate(
+                    c, decor, col, col + if (wide == WIDE) 2 else 1, top,
+                    colorOverride ?: fgOf(i, cell, rowMarked),
+                )
+            }
+        }
     }
 
     private fun endScale(c: Canvas) {
@@ -467,12 +915,51 @@ internal class VtRenderer(
      * while a password is read, unless the IME is [composing]; nothing when it is hidden or outside
      * the grid.
      */
+    /** The logical cell drawn at visual column [visualCol] of [row] (itself without bidi). */
+    fun logicalCellAt(visualCol: Int, row: Int): Int =
+        layoutForRow(row)?.visualCells?.getOrNull(visualCol) ?: visualCol
+
+    /** The visual column logical [cell] of [row] is drawn at (itself without bidi). */
+    fun visualColOf(cell: Int, row: Int): Int =
+        layoutForRow(row)?.columnOf?.getOrNull(cell) ?: cell
+
+    /** Whether logical [cell] of [row] resolved right-to-left. */
+    fun isRtlCell(cell: Int, row: Int): Boolean =
+        layoutForRow(row)?.rtlCells?.getOrNull(cell) == true
+
+    /**
+     * Pixel [x] in [row] as the native selection gesture should see it: the same
+     * offset inside the logical cell the visual column shows, so its within-cell
+     * threshold agrees with the glyph under the finger.
+     */
+    fun logicalPixelX(x: Float, row: Int): Float {
+        val visualCol = (x / cellWidth).toInt().coerceIn(0, max(0, screen.cols - 1))
+        val cell = logicalCellAt(visualCol, row)
+        val offset = (x - visualCol * cellWidth).coerceIn(0f, cellWidth.toFloat())
+        // Inside a right-to-left cell the logical start is the visual
+        // right edge, so mirror the offset: the native within-cell drag
+        // threshold then fires symmetrically in both directions.
+        return cell * cellWidth + if (isRtlCell(cell, row)) cellWidth - offset else offset
+    }
+
+    /** The visual column the cursor's cell is drawn at (its logical one without bidi). */
+    fun cursorVisualCol(): Int {
+        val s = screen
+        if (s.cursorX >= s.cols || s.cursorY >= s.rows) return s.cursorX
+        return layoutForRow(s.cursorY)?.columnOf?.get(s.cursorX) ?: s.cursorX
+    }
+
     fun drawCursor(c: Canvas, focused: Boolean, composing: Boolean) {
         val s = screen
         if (!s.cursorShown || s.cursorX >= s.cols || s.cursorY >= s.rows) return
         val i = s.cursorY * s.cols + s.cursorX
         val span = s.span(i)
-        val l = s.cursorX * cellWidth
+        // Mapped through the row's bidi layout, so the cursor sits on the glyph
+        // the program's cell was drawn as, not on its logical column.
+        val layout = layoutForRow(s.cursorY)
+        val visualCol = layout?.columnOf?.get(s.cursorX) ?: s.cursorX
+        val rtl = layout?.rtlCells?.get(s.cursorX) == true
+        val l = visualCol * cellWidth
         val t = s.cursorY * cellHeight
         val r = l + span * cellWidth
         val b = t + cellHeight
@@ -482,7 +969,12 @@ internal class VtRenderer(
         when {
             // Composing text shows a block, as in Ghostty
             s.cursorStyle == VtNative.CURSOR_LOCK && !composing -> drawLock(c, l, t, r, b, color)
-            s.cursorStyle == VtNative.CURSOR_BAR -> c.drawRect(l.toFloat(), t.toFloat(), (l + 2 * light).toFloat(), b.toFloat(), fill)
+            // A bar stands on the leading edge: the side the next character lands on
+            s.cursorStyle == VtNative.CURSOR_BAR -> if (rtl) {
+                c.drawRect((r - 2 * light).toFloat(), t.toFloat(), r.toFloat(), b.toFloat(), fill)
+            } else {
+                c.drawRect(l.toFloat(), t.toFloat(), (l + 2 * light).toFloat(), b.toFloat(), fill)
+            }
             s.cursorStyle == VtNative.CURSOR_UNDERLINE -> c.drawRect(l.toFloat(), (b - 2 * light).toFloat(), r.toFloat(), b.toFloat(), fill)
             s.cursorStyle == VtNative.CURSOR_HOLLOW || !focused ->
                 c.drawRect(l + light / 2f, t + light / 2f, r - light / 2f, b - light / 2f, stroke)
@@ -492,12 +984,22 @@ internal class VtRenderer(
                     c.drawRect(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat(), fill)
                     val a = s.attrs[i]
                     if (drawsForeground(a)) {
-                        drawGlyph(
-                            c, i, s.cursorX, span, t,
-                            bgOf(i, s.cursorX, s.rowHasMarks[s.cursorY]),
-                            a and (BOLD or ITALIC),
-                        )
-                        endScale(c)
+                        val under = bgOf(i, s.cursorX, s.rowHasMarks[s.cursorY])
+                        val run = layout?.runs?.firstOrNull {
+                            s.cursorX in it.firstCell..it.lastCell
+                        }
+                        if (layout != null && run != null) {
+                            // The whole run again in the background colour, clipped
+                            // to the cell: a lone Arabic letter would take its
+                            // isolated form and disagree with the word around it.
+                            drawBidiRun(
+                                c, run, layout, s.cursorY * s.cols, t,
+                                s.rowHasMarks[s.cursorY], colorOverride = under,
+                            )
+                        } else {
+                            drawGlyph(c, i, visualCol, span, t, under, a and (BOLD or ITALIC))
+                            endScale(c)
+                        }
                     }
                 }
             }
@@ -541,13 +1043,19 @@ internal class VtRenderer(
         if (text.isEmpty() || s.cursorY >= s.rows) return
         val p = paints[0]
         val w = p.measureText(text)
-        // Shifted left when it would run past the right edge
-        val l = min((s.cursorX * cellWidth).toFloat(), s.cols * cellWidth - w).coerceAtLeast(0f)
+        // In the columns starting at the cursor, where the text lands
+        // when committed; right-to-left text right-aligns inside that
+        // span through the shaper. Shifted to stay on screen.
+        val rtl = text.codePoints().filter { VtBidi.isRtlStrong(it) ||
+            Character.getDirectionality(it) == Character.DIRECTIONALITY_LEFT_TO_RIGHT }
+            .findFirst().let { it.isPresent && VtBidi.isRtlStrong(it.asInt) }
+        val anchor = cursorVisualCol() * cellWidth.toFloat()
+        val l = min(anchor, s.cols * cellWidth - w).coerceAtLeast(0f)
         val t = (s.cursorY * cellHeight).toFloat()
         fill.color = s.defaultBg
         c.drawRect(l, t, l + w, t + cellHeight, fill)
         p.color = s.defaultFg
-        c.drawText(text, l, t + baseline, p)
+        c.drawText(text, l, t + baseline - if (rtl) rtlLift else 0f, p)
         fill.color = s.defaultFg
         c.drawRect(l, t + underlineY, l + w, t + underlineY + light, fill)
     }

@@ -6,6 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.fonts.Font
+import android.graphics.fonts.FontFamily
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.text.SpannableString
@@ -35,6 +38,25 @@ internal const val LINE_DP = 1
 internal fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
 internal fun View.dp(v: Int): Int = context.dp(v)
+
+private var symbolTypeface: Typeface? = null
+
+/**
+ * The bundled faces for labels holding symbols (the extra keys' arrows, the
+ * search bar's): JetBrains Mono, then the bundled GNU FreeFont symbols, then
+ * the system font. A device font may claim ↑ and draw it as unrelated
+ * letters ("ij"), so the arrows must not reach it.
+ */
+internal fun Context.symbolTypeface(): Typeface = symbolTypeface ?: run {
+    fun family(path: String) = FontFamily.Builder(
+        Font.Builder(assets, path).build(),
+    ).build()
+    Typeface.CustomFallbackBuilder(family("fonts/JetBrainsMono.ttf"))
+        .addCustomFallback(family("fonts/FreeMonoSymbols.ttf"))
+        .setSystemFallback("sans-serif")
+        .build()
+        .also { symbolTypeface = it }
+}
 
 /** [LINE_DP] in whole pixels, at least one. */
 internal fun Context.line(): Int = max(1, dp(LINE_DP))

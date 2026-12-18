@@ -39,6 +39,12 @@ internal class VtScreen {
     var rowHasMarks = BooleanArray(0)
         private set
 
+    /** Whether each row soft-wraps into the next / continues the previous row's wrap. */
+    var rowWrap = BooleanArray(0)
+        private set
+    var rowWrapContinuation = BooleanArray(0)
+        private set
+
     /** Reusable little-endian word scratch for [VtFrame.takeRows] bulk buffer copies. */
     private var rowWords = IntArray(0)
 
@@ -64,6 +70,8 @@ internal class VtScreen {
         selFrom = IntArray(rows + 1) { -1 }
         selTo = IntArray(rows + 1) { -1 }
         rowHasMarks = BooleanArray(rows + 1)
+        rowWrap = BooleanArray(rows + 1)
+        rowWrapContinuation = BooleanArray(rows + 1)
     }
 
     /** How many cells the character in cell [i] takes: 2 when it is wide, else 1. */
