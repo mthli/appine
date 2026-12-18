@@ -1564,7 +1564,13 @@ pub extern "system" fn Java_io_github_mthli_appine_VtNative_resize<'l>(
             term.take_replies()
         };
         if let Some(m) = tab.machine() {
-            let _ = m.resize_console(tab.console, rows, cols);
+            let _ = m.resize_console(
+                tab.console,
+                rows,
+                cols,
+                (u32::from(cols) * cw).min(0xffff) as u16,
+                (u32::from(rows) * ch).min(0xffff) as u16,
+            );
         }
         bytes_array(&mut env, &replies)
     })

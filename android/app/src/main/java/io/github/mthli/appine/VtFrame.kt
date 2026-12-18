@@ -79,6 +79,9 @@ internal value class VtFrame(private val b: ByteBuffer) {
     /** When to draw again for an animated image's next frame, 0 when none plays. */
     val animationMs: Int get() = b.getInt(60)
 
+    /** A program turned terminal bidi off (DEC private mode 8888). */
+    val bidiOff: Boolean get() = b.get(64).toInt() != 0
+
     /** Reads image placement [k] into [p]. */
     fun placement(k: Int, p: VtImages.Placement) {
         val o = HEADER_BYTES + k * IMAGE_BYTES
@@ -137,6 +140,7 @@ internal value class VtFrame(private val b: ByteBuffer) {
             val w2 = words[pos + 2]
             val from = decodeCoordinate(w2 and 0xffff)
             val to = decodeCoordinate(w2 ushr 16)
+            val wrapFlags = words[pos + 3] and 0xffff
             pos += ROW_HEADER_INTS
             var e = pos + n * CELL_INTS
             if (y <= maxRow) {
@@ -178,6 +182,8 @@ internal value class VtFrame(private val b: ByteBuffer) {
                     clusters[i] = null
                 }
                 rowHasMarks[y] = (rowAttrsOr and MARK_MASK) != 0
+                screen.rowWrap[y] = wrapFlags and 1 != 0
+                screen.rowWrapContinuation[y] = wrapFlags and 2 != 0
                 painted(y)
             }
             pos += n * CELL_INTS + extra
@@ -195,9 +201,9 @@ internal value class VtFrame(private val b: ByteBuffer) {
         const val DIRTY_NONE = 0
         const val DIRTY_FULL = 2
 
-        private const val HEADER_BYTES = 64
+        private const val HEADER_BYTES = 68
         private const val IMAGE_BYTES = 56
-        private const val ROW_HEADER_INTS = 3
+        private const val ROW_HEADER_INTS = 4
         private const val CELL_INTS = 4
         private const val MARK_MASK = 3 shl 14
         private const val FLAG_MOUSE = 1

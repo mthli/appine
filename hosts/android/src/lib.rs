@@ -1790,6 +1790,8 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_resize<'l>(
                 console as u32,
                 rows.clamp(1, 0xffff) as u16,
                 cols.clamp(1, 0xffff) as u16,
+                0,
+                0,
             );
         }
     })

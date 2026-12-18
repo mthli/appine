@@ -55,6 +55,9 @@
 //                          GhosttyMouseShape), text (an I-beam) by default
 //     u32 animation_ms     when to draw again for the next frame of an animated image, 0 when
 //                          none plays
+//     u8  bidi_off         1 when a program turned terminal bidi off (DEC private mode 8888,
+//                          alef-term's opt-out for programs that reorder text themselves)
+//     u8  reserved[3]
 //   image_count image placements (Kitty graphics), in drawing order, 56 bytes each:
 //     u32 image_id         the image to draw, whose pixels appine_vt_image gives
 //     u8  layer            0 below the cell backgrounds, 1 below the text, 2 above it
@@ -76,6 +79,9 @@
 //     u16 cell_count, u32 extra_count
 //     u16 selection_from, u16 selection_to
 //                          the row's selected columns (inclusive), 0xffff for both when none
+//     u16 wrap_flags       bit 0 this row soft-wraps into the next, bit 1 it continues the
+//                          previous row's soft wrap (Arabic joining context across the break)
+//     u16 reserved
 //     cell_count cells of 16 bytes:
 //       u32 codepoint      first codepoint of the cell's grapheme, 0 for an empty cell
 //       u32 fg             0xAARRGGBB, 0 for the default foreground
@@ -119,9 +125,9 @@
 #define WUFFS_CONFIG__MODULE__ZLIB
 #include "wuffs-v0.4.c"
 
-#define HEADER_BYTES 64
+#define HEADER_BYTES 68
 #define IMAGE_BYTES 56
-#define ROW_HEADER_BYTES 12
+#define ROW_HEADER_BYTES 16
 #define CELL_BYTES 16
 
 #define FLAG_MOUSE 0x01
@@ -444,6 +450,7 @@ typedef struct {
   uint32_t search_total;
   uint32_t search_selected;
   uint32_t animation_ms;
+  bool bidi_off;
   GhosttyColorRgb default_fg;
   GhosttyColorRgb default_bg;
 } FrameSnap;
@@ -534,6 +541,12 @@ typedef struct AppineVt {
   // The OSC string the output is in (appine_vt_feed): its first OSC_HEAD bytes, and its length so
   // far (which may be larger)
   bool osc_open;
+  // DEC private mode 8888 (bidi opt-out) and its CSI scan state across chunks
+  bool bidi_off;
+  uint8_t bidi_scan;
+  uint16_t bidi_param;
+  bool bidi_param_seen;
+  bool bidi_has_8888;
   uint8_t osc_head[OSC_HEAD];
   size_t osc_len;
   // The DCS string the output is in (appine_vt_feed): its first DCS_HEAD bytes and its length so
@@ -1390,7 +1403,42 @@ static void aside_end(AppineVt *vt, GhosttyTrackedGridRef before) {
 // not read so: they end no input. At the prompt they are marked as output themselves, between an
 // output start before them and INPUT_RESUMED after them, so the cursor stays at the prompt, what
 // is typed after them is still input, and they are selected with the output around them.
+// Watches the output for DEC private mode 8888 (CSI ? 8888 h/l), alef-term's
+// opt-out: a program that does its own bidi turns the terminal's off. The
+// sequence also reaches libghostty-vt, which ignores the unknown mode.
+static void scan_bidi_mode(AppineVt *vt, const uint8_t *data, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    uint8_t b = data[i];
+    switch (vt->bidi_scan) {
+      case 0: vt->bidi_scan = b == 0x1b ? 1 : 0; break;
+      case 1: vt->bidi_scan = b == '[' ? 2 : (b == 0x1b ? 1 : 0); break;
+      case 2:
+        vt->bidi_scan = b == '?' ? 3 : (b == 0x1b ? 1 : 0);
+        vt->bidi_param = 0;
+        vt->bidi_param_seen = false;
+        vt->bidi_has_8888 = false;
+        break;
+      default:
+        if (b >= '0' && b <= '9') {
+          if (vt->bidi_param < 10000) vt->bidi_param = vt->bidi_param * 10 + (b - '0');
+          vt->bidi_param_seen = true;
+        } else if (b == ';') {
+          if (vt->bidi_param_seen && vt->bidi_param == 8888) vt->bidi_has_8888 = true;
+          vt->bidi_param = 0;
+          vt->bidi_param_seen = false;
+        } else {
+          bool has_8888 = vt->bidi_has_8888 ||
+                          (vt->bidi_param_seen && vt->bidi_param == 8888);
+          if (has_8888 && (b == 'h' || b == 'l')) vt->bidi_off = b == 'l';
+          vt->bidi_scan = b == 0x1b ? 1 : 0;
+        }
+        break;
+    }
+  }
+}
+
 void appine_vt_feed(AppineVt *vt, const uint8_t *data, size_t len, bool background) {
+  scan_bidi_mode(vt, data, len);
   uint32_t want = GHOSTTY_TERMINAL_BOUNDARY_OSC_START | GHOSTTY_TERMINAL_BOUNDARY_OSC_END |
                   GHOSTTY_TERMINAL_BOUNDARY_DCS_START | GHOSTTY_TERMINAL_BOUNDARY_DCS_END;
   size_t off = 0;
@@ -1714,15 +1762,20 @@ static bool put_row(AppineVtRender *render, uint16_t y, const uint8_t *marks) {
   // Batch CELLS (always present) and SELECTION (optional: returns GHOSTTY_NO_VALUE when the row
   // has no selection). SELECTION is last because get_multi stops at the first failing key.
   static const GhosttyRenderStateRowData row_keys[] = {
+      GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
       GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
       GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION,
   };
+  GhosttyRow raw_row = 0;
   GhosttyRenderStateRowSelection sel = GHOSTTY_INIT_SIZED(GhosttyRenderStateRowSelection);
-  void *row_vals[] = {&render->cells, &sel};
+  void *row_vals[] = {&raw_row, &render->cells, &sel};
   size_t row_written = 0;
   GhosttyResult row_res =
-      ghostty_render_state_row_get_multi(render->rows, 2, row_keys, row_vals, &row_written);
-  if (row_written < 1) return false;
+      ghostty_render_state_row_get_multi(render->rows, 3, row_keys, row_vals, &row_written);
+  if (row_written < 2) return false;
+  bool wrap = false, wrap_continuation = false;
+  ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP, &wrap);
+  ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &wrap_continuation);
   bool selected = row_res == GHOSTTY_SUCCESS;
 
   if (!buf_reserve(&render->frame, ROW_HEADER_BYTES + (size_t)cols * CELL_BYTES)) return false;
@@ -1857,6 +1910,8 @@ static bool put_row(AppineVtRender *render, uint16_t y, const uint8_t *marks) {
   put_u32(h + 4, (uint32_t)(render->extras.len / 4));
   put_u16(h + 8, selected ? sel.start_x : NONE16);
   put_u16(h + 10, selected ? sel.end_x : NONE16);
+  put_u16(h + 12, (uint16_t)((wrap ? 1 : 0) | (wrap_continuation ? 2 : 0)));
+  put_u16(h + 14, 0);
   return true;
 }
 
@@ -1988,6 +2043,7 @@ bool appine_vt_frame_begin(AppineVt *vt, AppineVtRender *render, bool full) {
       .search_total = search_total,
       .search_selected = search_selected,
       .animation_ms = animation_ms,
+      .bidi_off = vt->bidi_off,
       .default_fg = vt->fg,
       .default_bg = vt->bg,
   };
@@ -2071,6 +2127,7 @@ const uint8_t *appine_vt_frame_end(AppineVtRender *render, size_t *len) {
   h[58] = captured.below > 0;
   h[59] = snap->pointer;
   put_u32(h + 60, snap->animation_ms);
+  h[64] = snap->bidi_off;
   render->frame.len = HEADER_BYTES;
 
   if (!buf_reserve(&render->frame, images * IMAGE_BYTES)) return NULL;
