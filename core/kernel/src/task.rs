@@ -318,6 +318,11 @@ pub(crate) struct Task {
     pub(crate) native_exec: Cell<bool>,
     /// Per-thread native execution handle (accessed only by the owning thread).
     pub(crate) native: std::cell::RefCell<Option<crate::native::NativeThread>>,
+    /// True while a native `RPC_SYSCALL` has active inline I/O staging buffers.
+    pub(crate) native_inline_active: Cell<bool>,
+    /// Host-owned inline I/O staging buffers for native syscalls (lazily allocated per native
+    /// thread; `None` for DBT tasks).
+    pub(crate) native_inline_io: std::cell::RefCell<Option<Box<crate::native::NativeInlineIo>>>,
     /// State accessed only by the thread itself.
     pub state: std::cell::RefCell<TaskState>,
 }
@@ -443,6 +448,8 @@ impl Task {
             last_ro_regular_fd: Cell::new(None),
             native_exec: Cell::new(false),
             native: std::cell::RefCell::new(None),
+            native_inline_active: Cell::new(false),
+            native_inline_io: std::cell::RefCell::new(None),
             state: std::cell::RefCell::new(state),
         }))
     }

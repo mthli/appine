@@ -3106,11 +3106,11 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
     };
     let mut buf = vec![0u8; size];
     if !out {
-        cx.mm().read(UserSlice::new(arg, size), &mut buf)?;
+        cx.read_user(UserSlice::new(arg, size), &mut buf)?;
     }
     let rc = appine_hal::ioctl(host_fd, request as u64, &mut buf).map_err(Errno)?;
     if out {
-        cx.mm().write(UserSlice::new(arg, size), &buf)?;
+        cx.write_user(UserSlice::new(arg, size), &buf)?;
     }
     Ok(rc as u64)
 }
@@ -8357,7 +8357,7 @@ pub(super) fn getcwd(cx: &mut Cx<'_>, buf: u64, size: u64) -> SysResult {
     if (size as usize) < path.len() {
         return Err(Errno::ERANGE);
     }
-    cx.mm().write(UserSlice::new(buf, path.len()), &path)?;
+    cx.write_user(UserSlice::new(buf, path.len()), &path)?;
     Ok(path.len() as u64)
 }
 
@@ -8389,7 +8389,7 @@ pub(super) fn readlinkat(
         r => r?,
     };
     let n = target.len().min(size);
-    cx.mm().write(UserSlice::new(buf, n), &target[..n])?;
+    cx.write_user(UserSlice::new(buf, n), &target[..n])?;
     Ok(n as u64)
 }
 
