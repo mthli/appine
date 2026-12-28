@@ -124,6 +124,12 @@
     <string name="settings_group_system">系统</string>
 
     <string name="settings_distro">发行版</string>
+    <string name="settings_github_proxy">GitHub 代理</string>
+    <string name="github_proxy_direct">直连</string>
+    <string name="github_proxy_gh_proxy">gh-proxy（https://gh-proxy.com）</string>
+    <string name="github_proxy_custom">自定义地址</string>
+    <string name="github_proxy_custom_hint">https://proxy.example.com/ 或 https://proxy.example.com/%s</string>
+    <string name="github_proxy_invalid">只允许 https:// 代理地址</string>
     <string name="switch_title">换成 %1$s？</string>
     <string name="switch_message">所有会话都会结束，rootfs 里的所有文件（包括 /root）都会删除，然后导入 %1$s。</string>
     <string name="switch_message_download">先在后台下载 %1$s（%2$d MB），这期间照常可以用现在的系统。下载好之后所有会话都会结束，rootfs 里的所有文件（包括 /root）都会删除。</string>
