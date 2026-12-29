@@ -5,6 +5,7 @@ import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.provider.DocumentsContract
 import android.system.Os
+import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
@@ -61,7 +62,12 @@ class MachineTest {
         machines.forEach(Native::stop)
     }
 
-    private fun supportedTiers(): IntArray = if (Settings.isTier2Supported()) intArrayOf(0, 1, 2) else intArrayOf(0, 1)
+    private fun supportedTiers(): IntArray = buildList {
+        add(0)
+        add(1)
+        if (Settings.isTier2Supported()) add(2)
+        if (Settings.isTier3Supported()) add(3)
+    }.toIntArray()
 
     private fun assumeTier2() = assumeTrue(Settings.isTier2Supported())
 
@@ -116,9 +122,17 @@ class MachineTest {
     }
 
     /** Runs `program` on a new console; returns the output and the result of [Native.waitFor]. */
-    private fun run(machine: Long, program: String, vararg argv: String): Pair<String, Int> {
+    private fun run(machine: Long, program: String, vararg argv: String): Pair<String, Int> =
+        runWithEnv(machine, ConsolePty.ENVIRONMENT, program, *argv)
+
+    private fun runWithEnv(
+        machine: Long,
+        envp: Array<String>,
+        program: String,
+        vararg argv: String,
+    ): Pair<String, Int> {
         val console = Native.openConsole(machine, 24, 80)
-        val pid = Native.spawn(machine, console, program, arrayOf(*argv), ConsolePty.ENVIRONMENT)
+        val pid = Native.spawn(machine, console, program, arrayOf(*argv), envp)
         val out = readAll(machine, console)
         val code = Native.waitFor(machine, pid)
         Native.closeConsole(machine, console)
@@ -220,8 +234,14 @@ class MachineTest {
             assertEquals(out, 0, code)
             val lines = out.lines()
             assertEquals(out, "hello", lines[0])
-            // The guest's page size does not depend on the host's (which may be 16K)
-            assertEquals(out, "4096", lines[1])
+            // DBT/interpreter expose 4 KiB pages regardless of host page size; Tier 3 exposes the
+            // host page size to native binaries while lightweight busybox stays in DBT (4 KiB).
+            val expectedPageSizes = if (tier == 3) {
+                setOf("4096", Os.sysconf(OsConstants._SC_PAGESIZE).toString())
+            } else {
+                setOf("4096")
+            }
+            assertTrue(out, lines[1] in expectedPageSizes)
             assertTrue(out, lines[2].startsWith("3."))
             assertEquals(out, "73cb3858a687a849", lines[3])
             assertTrue(out, lines[5].startsWith("/dev/pts/"))
@@ -2286,7 +2306,23 @@ class MachineTest {
         for ((name, code) in GUESTS) Native.writeFile(store, "/tmp/$name", elf(code), 0x1ed, true)
         for (tier in supportedTiers()) {
             val machine = start(tier)
-            assertEquals("tier $tier", -SIGSEGV, run(machine, "/tmp/engine-fault", "engine-fault").second)
+            // engine-fault poisons the soft-MMU page table used by DBT/interpreter; on Tier 3,
+            // force DBT fallback so the engine-fault hook still exercises soft-MMU containment
+            // while kernel-panic and host-call run on the Tier 3 native path.
+            if (tier == 3) {
+                assertEquals(
+                    "tier $tier",
+                    -SIGSEGV,
+                    runWithEnv(
+                        machine,
+                        ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=0",
+                        "/tmp/engine-fault",
+                        "engine-fault",
+                    ).second,
+                )
+            } else {
+                assertEquals("tier $tier", -SIGSEGV, run(machine, "/tmp/engine-fault", "engine-fault").second)
+            }
             assertEquals("tier $tier", -SIGSEGV, run(machine, "/tmp/kernel-panic", "kernel-panic").second)
             // The kernel layer panics while the console is read: the read gets -1, the session
             // leader gets SIGHUP
@@ -2361,7 +2397,12 @@ class MachineTest {
     /** Releasing caches (onTrimMemory) leaves running processes alone; new ones start as usual. */
     @Test
     fun trimMemoryKeepsTheMachineWorking() {
-        for (tier in if (Settings.isTier2Supported()) intArrayOf(1, 2) else intArrayOf(1)) {
+        val tiers = buildList {
+            add(1)
+            if (Settings.isTier2Supported()) add(2)
+            if (Settings.isTier3Supported()) add(3)
+        }
+        for (tier in tiers) {
             val machine = start(tier)
             assertEquals("ok\n" to 0, sh(machine, "echo ok"))
             var result = "" to -1

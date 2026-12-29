@@ -53,12 +53,26 @@ if [ "${1:-}" = --one ]; then
     # Appine has no disk filesystems, so the device's filesystem is tmpfs (LTP then skips mkfs
     # and mounts a tmpfs instead, as Starnix runs LTP), and tests that need a particular one
     # report TCONF
-    timeout 900 "$run" --tier "$tier" --rootfs "$store" \
-        --env PATH=/opt/ltp/testcases/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-        --env LTPROOT=/opt/ltp --env TMPDIR=/tmp --env LTP_TIMEOUT_MUL=5 --env LTP_RUNTIME_MUL=0.1 \
-        --env LTP_COLORIZE_OUTPUT=0 --env KCONFIG_PATH=/opt/ltp/appine.config \
-        --env LTP_DEV_FS_TYPE=tmpfs \
-        -- /bin/sh -c "cd /tmp && exec $*" </dev/null >"$log" 2>&1
+    if [ "$tier" = 3 ]; then
+        native_guest=${APPINE_NATIVE_GUEST:-$(dirname "$run")/libappine_native_guest.so}
+        if [ ! -x "$native_guest" ]; then
+            echo "ltp: missing Tier 3 helper at $native_guest" >&2
+            exit 1
+        fi
+        timeout 900 "$run" --tier "$tier" --native-guest "$native_guest" --rootfs "$store" \
+            --env PATH=/opt/ltp/testcases/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            --env LTPROOT=/opt/ltp --env TMPDIR=/tmp --env LTP_TIMEOUT_MUL=5 --env LTP_RUNTIME_MUL=0.1 \
+            --env LTP_COLORIZE_OUTPUT=0 --env KCONFIG_PATH=/opt/ltp/appine.config \
+            --env LTP_DEV_FS_TYPE=tmpfs \
+            -- /bin/sh -c "cd /tmp && exec $*" </dev/null >"$log" 2>&1
+    else
+        timeout 900 "$run" --tier "$tier" --rootfs "$store" \
+            --env PATH=/opt/ltp/testcases/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            --env LTPROOT=/opt/ltp --env TMPDIR=/tmp --env LTP_TIMEOUT_MUL=5 --env LTP_RUNTIME_MUL=0.1 \
+            --env LTP_COLORIZE_OUTPUT=0 --env KCONFIG_PATH=/opt/ltp/appine.config \
+            --env LTP_DEV_FS_TYPE=tmpfs \
+            -- /bin/sh -c "cd /tmp && exec $*" </dev/null >"$log" 2>&1
+    fi
     code=$?
     case $code in
     0) result=PASS ;;
@@ -100,6 +114,21 @@ fi
 if [ ! -x "$run" ]; then
     echo "ltp: no appine-run at $run" >&2
     exit 1
+fi
+if [ "$tier" = 3 ]; then
+    if [ -n "${APPINE_NATIVE_GUEST:-}" ]; then
+        native_guest=$APPINE_NATIVE_GUEST
+    else
+        native_guest=$(dirname "$run")/libappine_native_guest.so
+        if [ -z "${APPINE_RUN:-}" ]; then
+            "$root/scripts/build-native-guest" -o "$native_guest"
+        fi
+    fi
+    if [ ! -x "$native_guest" ]; then
+        echo "ltp: missing Tier 3 helper at $native_guest (run scripts/build-native-guest -o $native_guest or set APPINE_NATIVE_GUEST)" >&2
+        exit 1
+    fi
+    export APPINE_NATIVE_GUEST="$native_guest"
 fi
 
 # A store with LTP installed, made again whenever the LTP tarball or the rootfs changes (the stamp

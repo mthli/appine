@@ -6,12 +6,17 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
+import kotlin.concurrent.thread
 
 /**
  * Verifies the ARM64 Native Execution Backend on a real Android device with
@@ -56,6 +61,36 @@ class NativeExecTest {
 
     private fun checkedShell(machine: Long, script: String): String =
         checkedExec(machine, "/bin/sh", arrayOf("sh", "-c", script), label = script)
+
+    private fun runExec(
+        machine: Long,
+        program: String,
+        argv: Array<String>,
+        envp: Array<String> = ConsolePty.ENVIRONMENT,
+    ): Pair<String, Int> {
+        val console = Native.openConsole(machine, 24, 120)
+        try {
+            val pid = Native.spawn(machine, console, program, argv, envp)
+            val output = readAll(machine, console)
+            val status = Native.waitFor(machine, pid)
+            return output to status
+        } finally {
+            Native.closeConsole(machine, console)
+        }
+    }
+
+    private fun withTempAlpineStore(name: String, block: (File) -> Unit) {
+        val store = File(context.cacheDir, name)
+        store.deleteRecursively()
+        try {
+            Rootfs.prepare(context, Rootfs.Distro.ALPINE, store = store)
+            block(store)
+        } finally {
+            store.deleteRecursively()
+        }
+    }
+
+    private fun depth(n: Int): Int = if (n < 0) 0 else depth(n + 1) + 1
 
     @Test
     fun nativeGuestLaunchesInPlaceFromUncompressedApkViaLinker64() {
@@ -194,7 +229,207 @@ class NativeExecTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun nativePoolSaturationFallsBackCleanlyToDbtAndReclaimsSlots() {
+        assumeTrue(Settings.isTier3Supported())
+        withTempAlpineStore("native-exec-pool-test") { store ->
+            val machine = Native.start(store.path, 3, false)
+            try {
+                // Direct fork+execve mode (APPINE_NATIVE_ZYGOTE=0) must work cleanly.
+                val noZygoteMaps = checkedShell(
+                    machine,
+                    "APPINE_NATIVE_EXEC=1 APPINE_NATIVE_ZYGOTE=0 /bin/busybox head -n 1 /proc/self/maps",
+                )
+                assertTrue(
+                    "expected native 16 GiB base with APPINE_NATIVE_ZYGOTE=0:\n$noZygoteMaps",
+                    noZygoteMaps.contains(NATIVE_ET_DYN_BASE_PREFIX),
+                )
+
+                // Saturate APPINE_NATIVE_MAX_PROCS=2 with 4 concurrent non-lightweight helpers and
+                // verify excess processes fall back to DBT without hanging or leaking slots.
+                val satOut = checkedShell(
+                    machine,
+                    """
+                    set -eu
+                    cp /bin/busybox /tmp/slotprobe
+                    chmod +x /tmp/slotprobe
+                    rm -rf /tmp/slot-out /tmp/slot-go
+                    mkdir -p /tmp/slot-out
+                    for i in 1 2 3 4; do
+                        APPINE_NATIVE_EXEC=1 APPINE_NATIVE_MAX_PROCS=2 /tmp/slotprobe sh -c '
+                            head -n 1 /proc/self/maps > /tmp/slot-out/m'"${'$'}i"'
+                            touch /tmp/slot-out/r'"${'$'}i"'
+                            while [ ! -f /tmp/slot-go ]; do sleep 0.02; done
+                        ' &
+                    done
+                    t=0
+                    while [ "${'$'}t" -lt 200 ]; do
+                        cnt=$(ls /tmp/slot-out/r* 2>/dev/null | wc -l)
+                        [ "${'$'}cnt" -ge 4 ] && break
+                        sleep 0.02
+                        t=$((t + 1))
+                    done
+                    touch /tmp/slot-go
+                    wait
+                    native_cnt=$(grep -l '^400000000-' /tmp/slot-out/m* 2>/dev/null | wc -l)
+                    total_cnt=$(ls /tmp/slot-out/m* 2>/dev/null | wc -l)
+                    echo "SAT:${'$'}native_cnt:${'$'}total_cnt"
+                    """.trimIndent(),
+                )
+                val satLine = satOut.lines().firstOrNull { it.startsWith("SAT:") }
+                assertTrue("missing SAT summary:\n$satOut", satLine != null)
+                val parts = satLine!!.split(':')
+                val nativeCount = parts[1].toInt()
+                val totalCount = parts[2].toInt()
+                assertEquals("expected all 4 concurrent workers to complete:\n$satOut", 4, totalCount)
+                assertTrue(
+                    "expected 1..2 native helpers under APPINE_NATIVE_MAX_PROCS=2, got $nativeCount:\n$satOut",
+                    nativeCount in 1..2,
+                )
+
+                // After all 4 exit, slots must be fully reclaimed so fresh native runs succeed.
+                val afterMaps = checkedShell(
+                    machine,
+                    "APPINE_NATIVE_EXEC=1 APPINE_NATIVE_MAX_PROCS=2 /tmp/slotprobe head -n 1 /proc/self/maps",
+                )
+                assertTrue(
+                    "expected native slot reclaimed after saturation:\n$afterMaps",
+                    afterMaps.contains(NATIVE_ET_DYN_BASE_PREFIX),
+                )
+                assertNull("unexpected BKL stall", Native.bklStall(machine))
+                assertTrue("unexpected kernel kills", Native.takeKills(machine).isNullOrEmpty())
+            } finally {
+                Native.stop(machine)
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun nativeFaultIsolationUnderArtLibsigchain() {
+        assumeTrue(Settings.isTier3Supported())
+        withTempAlpineStore("native-exec-fault-test") { store ->
+            Native.writeFile(store.path, "/tmp/t3-null-segv", staticElf(T3_NULL_SEGV), 0x1ed, true)
+            Native.writeFile(store.path, "/tmp/t3-udf-sigill", staticElf(T3_UDF_SIGILL), 0x1ed, true)
+            val machine = Native.start(store.path, 3, false)
+            try {
+                val nativeEnv = ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=1"
+                val (_, segvCode) = runExec(machine, "/tmp/t3-null-segv", arrayOf("t3-null-segv"), nativeEnv)
+                assertEquals("expected SIGSEGV from null deref", -SIGSEGV, segvCode)
+                val (_, illCode) = runExec(machine, "/tmp/t3-udf-sigill", arrayOf("t3-udf-sigill"), nativeEnv)
+                assertEquals("expected SIGILL from udf #0", -SIGILL, illCode)
+
+                assertTrue("guest faults must not be reported as kernel kills", Native.takeKills(machine).isNullOrEmpty())
+                assertNull("unexpected BKL stall after guest faults", Native.bklStall(machine))
+
+                // ART libsigchain must remain intact: GC and StackOverflowError still work.
+                Runtime.getRuntime().gc()
+                assertTrue(runCatching { depth(0) }.exceptionOrNull() is StackOverflowError)
+
+                // Subsequent native execution on the same machine continues working normally.
+                val maps = checkedShell(
+                    machine,
+                    "APPINE_NATIVE_EXEC=1 /bin/busybox head -n 1 /proc/self/maps",
+                )
+                assertTrue("expected native execution after faults:\n$maps", maps.contains(NATIVE_ET_DYN_BASE_PREFIX))
+            } finally {
+                Native.stop(machine)
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun nativeConcurrentForkAndTrimMemoryRecovery() {
+        assumeTrue(Settings.isTier3Supported())
+        withTempAlpineStore("native-exec-trim-test") { store ->
+            val machine = Native.start(store.path, 3, false)
+            try {
+                checkedShell(
+                    machine,
+                    "cp /bin/busybox /tmp/nworker && chmod +x /tmp/nworker && rm -f /tmp/t3-wake /tmp/t3-wake.out && mkfifo /tmp/t3-wake",
+                )
+                val sleeperPid = Native.spawn(
+                    machine,
+                    -1,
+                    "/tmp/nworker",
+                    arrayOf("nworker", "sh", "-c", "read line < /tmp/t3-wake && echo \"woke:\$line\" > /tmp/t3-wake.out"),
+                    ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=1",
+                )
+                assertTrue("failed to spawn sleeping native helper", sleeperPid > 0)
+
+                var workerResult = "" to -1
+                val forkLoop = thread {
+                    workerResult = runExec(
+                        machine,
+                        "/bin/sh",
+                        arrayOf(
+                            "sh",
+                            "-c",
+                            "set -eu; for n in 1 2 3 4 5 6; do " +
+                                "APPINE_NATIVE_EXEC=1 /tmp/nworker awk 'BEGIN{s=0; for(i=1;i<=4000;i++) s+=i; print s}' >/dev/null & " +
+                                "APPINE_NATIVE_EXEC=1 /tmp/nworker head -n 1 /proc/self/maps | grep -q '^400000000-' & " +
+                                "wait; done; echo FORK_TRIM_OK",
+                        ),
+                    )
+                }
+                repeat(5) {
+                    Thread.sleep(60)
+                    Native.trimMemory(machine)
+                }
+                forkLoop.join(30_000)
+                assertEquals("concurrent native fork loop failed:\n${workerResult.first}", 0, workerResult.second)
+                assertTrue("missing FORK_TRIM_OK:\n${workerResult.first}", workerResult.first.contains("FORK_TRIM_OK"))
+
+                checkedShell(machine, "printf 'tier3-ok\\n' > /tmp/t3-wake")
+                assertEquals(0, Native.waitFor(machine, sleeperPid))
+                assertEquals("woke:tier3-ok\n", checkedShell(machine, "cat /tmp/t3-wake.out"))
+
+                // Fresh native launch after trimMemory drops ExecMemfdCache must still run natively.
+                Native.trimMemory(machine)
+                val afterMaps = checkedShell(
+                    machine,
+                    "APPINE_NATIVE_EXEC=1 /tmp/nworker head -n 1 /proc/self/maps",
+                )
+                assertTrue("expected native execution after trimMemory:\n$afterMaps", afterMaps.contains(NATIVE_ET_DYN_BASE_PREFIX))
+                assertNull("unexpected BKL stall", Native.bklStall(machine))
+                assertTrue("unexpected kernel kills", Native.takeKills(machine).isNullOrEmpty())
+            } finally {
+                Native.stop(machine)
+            }
+        }
+    }
+
     private companion object {
         const val NATIVE_ET_DYN_BASE_PREFIX = "400000000-"
+        const val SIGILL = 4
+        const val SIGSEGV = 11
+        val SVC = 0xd4000001L.toInt()
+
+        val T3_NULL_SEGV = intArrayOf(
+            0xd2800000L.toInt(), // movz x0, #0
+            0xf9400000L.toInt(), // ldr x0, [x0] -> SIGSEGV
+            0xd2800bc8L.toInt(), // movz x8, #94 (__NR_exit_group)
+            SVC,
+        )
+
+        val T3_UDF_SIGILL = intArrayOf(
+            0x00000000,          // udf #0 -> SIGILL
+            0xd2800bc8L.toInt(), // movz x8, #94 (__NR_exit_group)
+            SVC,
+        )
+
+        fun staticElf(code: IntArray): ByteArray {
+            val base = 0x400000L
+            val headers = 64 + 56
+            val size = (headers + 4 * code.size).toLong()
+            val b = ByteBuffer.allocate(size.toInt()).order(ByteOrder.LITTLE_ENDIAN)
+            b.put(byteArrayOf(0x7f, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0))
+            b.put(ByteArray(8))
+            b.putShort(2).putShort(183).putInt(1).putLong(base + headers).putLong(64).putLong(0).putInt(0)
+            b.putShort(64).putShort(56).putShort(1).putShort(64).putShort(0).putShort(0)
+            // 64 KiB alignment satisfies both 4 KiB and 16 KiB Android page sizes.
+            b.putInt(1).putInt(5).putLong(0).putLong(base).putLong(base).putLong(size).putLong(size).putLong(0x10000)
+            code.forEach { b.putInt(it) }
+            return b.array()
+        }
     }
 }

@@ -113,6 +113,16 @@ class GpuTest {
 
     @Test(timeout = 300000)
     fun distributionVenus() {
+        runDistributionVenus(tier = 1)
+    }
+
+    @Test(timeout = 300000)
+    fun tier3DistributionVenus() {
+        assumeTrue(Settings.isTier3Supported())
+        runDistributionVenus(tier = 3)
+    }
+
+    private fun runDistributionVenus(tier: Int) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val cache = app.cacheDir
         val distro = InstrumentationRegistry.getArguments().getString("gpuDistro")
@@ -125,7 +135,7 @@ class GpuTest {
         try {
             Native.importRootfs(dir.path, tar.path)
             Rootfs.ensureGpuCommand(app, dir.path)
-            machine = Native.start(dir.path, 1, true)
+            machine = Native.start(dir.path, tier, true)
             assertTrue(Native.hasGpu(machine))
             val discovery = run(machine, "set -e; id; /tmp/lifetime; vulkaninfo --summary; /tmp/compute")
             assertOutputContains(discovery, "uid=1000", "DRIVER_ID_MESA_VENUS", "llvmpipe", "verified=65536")
@@ -145,7 +155,7 @@ class GpuTest {
             Native.stop(machine)
             machine = 0
             reclaimed()
-            machine = Native.start(dir.path, 1, true)
+            machine = Native.start(dir.path, tier, true)
             assertTrue(Native.hasGpu(machine))
             assertOutputContains(run(machine, "/tmp/compute"), "verified=65536")
         } finally {

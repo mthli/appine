@@ -255,10 +255,99 @@ fn find_alpine_tarball() -> Option<PathBuf> {
     found.pop()
 }
 
+fn find_c_compiler() -> Option<String> {
+    if let Ok(cc) = std::env::var("CC")
+        && !cc.is_empty()
+        && std::process::Command::new(&cc)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        return Some(cc);
+    }
+    for candidate in ["cc", "gcc", "clang"] {
+        if std::process::Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+fn native_guest_helper() -> Option<&'static Path> {
+    static HELPER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            if let Ok(path) = std::env::var("APPINE_NATIVE_GUEST")
+                && !path.is_empty()
+            {
+                let p = PathBuf::from(path);
+                assert!(
+                    p.is_file(),
+                    "APPINE_NATIVE_GUEST {} does not exist",
+                    p.display()
+                );
+                return Some(p);
+            }
+            let cc = find_c_compiler()?;
+            let native_guest_dir =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
+            let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/wayland-apps");
+            std::fs::create_dir_all(&out_dir).expect("create target/wayland-apps");
+            let out_path = out_dir.join("libappine_native_guest.so");
+            let tmp_path = out_dir.join(format!(
+                "libappine_native_guest.tmp.{}.so",
+                std::process::id()
+            ));
+            let output = std::process::Command::new(&cc)
+                .args([
+                    "-O2",
+                    "-nostdlib",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-fno-stack-protector",
+                    "-mno-outline-atomics",
+                    "-fno-jump-tables",
+                    "-fvisibility=hidden",
+                    "-fPIE",
+                    "-pie",
+                    "-Wl,--no-dynamic-linker",
+                    "-Wl,-Bsymbolic",
+                    "-Wl,-z,max-page-size=16384",
+                    "-Wl,--build-id=none",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                ])
+                .arg(native_guest_dir.join("guest.c"))
+                .arg(native_guest_dir.join("guest_asm.S"))
+                .arg("-o")
+                .arg(&tmp_path)
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run {cc} for native guest helper: {e}"));
+            assert!(
+                output.status.success(),
+                "compiling native guest helper failed:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::rename(&tmp_path, &out_path).expect("install native guest helper");
+            Some(out_path)
+        })
+        .as_deref()
+}
+
 fn machine_options(store: &Path, tier: Tier) -> MachineOptions {
     MachineOptions {
         tier,
-        native_guest: None,
+        native_guest: tier.uses_native().then(|| {
+            native_guest_helper()
+                .expect("Tier::Native helper")
+                .to_path_buf()
+        }),
         rootfs: Some(store.to_path_buf()),
         dbt_cache_dir: None,
         memory_limit: None,
@@ -562,19 +651,31 @@ fn type_ascii_keys(comp: &Compositor, text: &str, ts: &mut u32) {
 }
 
 fn tiers() -> &'static [Tier] {
-    if appine_kernel::direct_arena_supported() {
-        &[Tier::Interpreter, Tier::Dbt, Tier::DirectArena]
-    } else {
-        &[Tier::Interpreter, Tier::Dbt]
-    }
+    static TIERS: OnceLock<Vec<Tier>> = OnceLock::new();
+    TIERS.get_or_init(|| {
+        let mut out = vec![Tier::Interpreter, Tier::Dbt];
+        if appine_kernel::direct_arena_supported() {
+            out.push(Tier::DirectArena);
+        }
+        if native_guest_helper().is_some() {
+            out.push(Tier::Native);
+        }
+        out
+    })
 }
 
 fn dbt_tiers() -> &'static [Tier] {
-    if appine_kernel::direct_arena_supported() {
-        &[Tier::Dbt, Tier::DirectArena]
-    } else {
-        &[Tier::Dbt]
-    }
+    static TIERS: OnceLock<Vec<Tier>> = OnceLock::new();
+    TIERS.get_or_init(|| {
+        let mut out = vec![Tier::Dbt];
+        if appine_kernel::direct_arena_supported() {
+            out.push(Tier::DirectArena);
+        }
+        if native_guest_helper().is_some() {
+            out.push(Tier::Native);
+        }
+        out
+    })
 }
 
 // ---- Test 1: weston-simple-shm (Tier 0 + Tier 1 + Tier 2) ----

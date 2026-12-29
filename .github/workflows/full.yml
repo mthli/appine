@@ -12,6 +12,12 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      native_exec:
+        description: "Optional APPINE_NATIVE_EXEC override for Tier 3 difftest shards (empty = default auto; set 1 for forced native)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -111,13 +117,17 @@ jobs:
           key: ${{ steps.gvisor-cache.outputs.cache-primary-key }}
 
       # scripts/difftest does not build: it runs target/release/appine-run, which no other step builds
-      - name: Build appine-run
-        run: cargo build --release -p appine-run
+      - name: Build appine-run and Tier 3 native guest helper
+        run: |
+          cargo build --release -p appine-run
+          scripts/build-native-guest -o target/release/libappine_native_guest.so
 
       - uses: actions/upload-artifact@v7
         with:
           name: appine-run
-          path: target/release/appine-run
+          path: |
+            target/release/appine-run
+            target/release/libappine_native_guest.so
           retention-days: 7
           overwrite: true
 
@@ -207,17 +217,19 @@ jobs:
       - name: Lockstep (extended)
         run: cargo run --release -p appine-lockstep -- --iterations 200000
 
-      # The Android NDK compiles the C engine with clang: run its tests built that way too
-      - name: Engine and oracle with clang
+      # The Android NDK compiles the C engine and native guest helper with clang: test both that way too
+      - name: Engine, oracle and native guest helper with clang
         env:
           CC: clang
           CARGO_TARGET_DIR: target/clang
-        run: cargo test -p appine-engine -p appine-lockstep
+        run: |
+          cargo test -p appine-engine -p appine-lockstep
+          scripts/build-native-guest -o target/clang/libappine_native_guest.so
 
-  # M7's exit criterion: the same scripts give the same output on Appine (Tier 1 and Tier 2 Direct
-  # Arena) and on native Alpine in Docker. Each runner uses one lane and installs the suite its
-  # shard needs. The gVisor filesystem and device groups run together, in parallel with the
-  # remaining groups.
+  # M7's exit criterion: the same scripts give the same output on Appine (Tier 1, Tier 2 Direct
+  # Arena, and Tier 3 Native Execution) and on native Alpine in Docker. Each runner uses one lane
+  # and installs the suite its shard needs. The gVisor filesystem and device groups run together,
+  # in parallel with the remaining groups.
   difftest:
     name: Differential tests (Tier ${{ matrix.tier }}, ${{ matrix.shard }})
     needs: [changed, build]
@@ -226,7 +238,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tier: [1, 2]
+        tier: [1, 2, 3]
         shard:
           - gvisor-process
           - gvisor
@@ -248,8 +260,8 @@ jobs:
           name: appine-run
           path: target/release
 
-      - name: Mark appine-run executable
-        run: chmod +x target/release/appine-run
+      - name: Mark appine-run and native guest helper executable
+        run: chmod +x target/release/appine-run target/release/libappine_native_guest.so
 
       - uses: actions/cache/restore@v6
         with:
@@ -286,8 +298,13 @@ jobs:
       # runs only. -R runs a failed group once more, so a group that fails only sometimes is
       # reported as flaky instead of failing the run
       - name: Differential tests
+        env:
+          INPUT_NATIVE_EXEC: ${{ inputs.native_exec }}
         run: |
           sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          if [ "${{ matrix.tier }}" = "3" ] && [ -n "${INPUT_NATIVE_EXEC:-}" ]; then
+            export APPINE_NATIVE_EXEC="$INPUT_NATIVE_EXEC"
+          fi
           rm -rf target/difftest
           mapfile -t all_cases < <(cd tests/diff && LC_ALL=C ls *.sh | sed 's/\.sh$//')
           cases=()

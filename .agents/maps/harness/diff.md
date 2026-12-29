@@ -4,6 +4,8 @@
 > See `.agents/decisions/harness/diff.md` for the paired decision history (pre-split decisions D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34, D36–D41 stay in `.agents/decisions/harness.md`).
 >
 > Verified: 2026-12-16 (full mapping, 10 claims independently verified; 9 confirmed, 1 partial patched)
+>
+> Maintained: 2026-12-29 (targeted verification only since the full mapping; latest change: added Tier 3 helper build/discovery, --native-guest forwarding, and APPINE_NATIVE_* container env passthrough in scripts/difftest)
 
 ## Responsibilities
 
@@ -26,7 +28,7 @@ Owns native arm64 Linux vs Appine differential testing (`scripts/difftest`, 130 
 
 ### Store setup, image export and differential execution
 
-- Takes exclusive `perl` `flock` on `target/difftest` (inherited by `-G` workers) + `.lock` symlink. On `Linux aarch64`, `appine-run` runs in `APPINE_IMAGE` (`debian:trixie-slim`, `--security-opt seccomp=unconfined`, caller uid/gid, `--ulimit nice=40:40`) while store installs run on host; elsewhere both use `scripts/dev`. Only `APPINE_DBT_REGS` is forwarded.
+- Takes exclusive `perl` `flock` on `target/difftest` (inherited by `-G` workers) + `.lock` symlink. On `Linux aarch64`, `appine-run` runs in `APPINE_IMAGE` (`debian:trixie-slim`, `--security-opt seccomp=unconfined`, caller uid/gid, `--ulimit nice=40:40`) while store installs run on host; elsewhere both use `scripts/dev`. `APPINE_DBT_REGS` and `APPINE_NATIVE_{EXEC,FAST_SVC,ZYGOTE,MAX_PROCS}` are forwarded. For `-t 3`, the parent run resolves `APPINE_NATIVE_GUEST` or sibling `libappine_native_guest.so` (building it once via `scripts/build-native-guest` when `APPINE_RUN` and `APPINE_NATIVE_GUEST` are unset and the helper is missing or older than `core/kernel/native_guest/{guest.c,guest_asm.S,protocol.h}`), fails loudly if missing, bind-mounts external paths `:ro` on `Linux aarch64`, exports `APPINE_NATIVE_GUEST` for `-G` lanes, and passes `--native-guest` to case runs.
 - Missing `store` imports newest `alpine-minirootfs-*-aarch64.tar.gz` and installs 22 Alpine packages (`<= 3` `apk add` attempts); top-level runs verify 17 tools + util-linux `nsenter`/`dmesg`, install newer `starnix`/`gvisor` tarballs into `/usr/lib/<suite>-tests`, and export `appine-difftest` image on creation, `-r`, label/version mismatch, or missing image.
 - Missing `tests/diff/<name>.sh` fails; gtest cases `SKIP` if suite tarball missing (and `run.sh` pre-checks program presence in tarball/`SKIPPED.txt`); `# difftest-files: <dir>` packs base64 tar into `/tmp/difftest-files/<dir>` (`>= 128 KiB` `MAX_ARG_STRLEN` fails). Native (`docker run --security-opt seccomp=unconfined`) and Appine reset `/root` (`700`) and `/tmp` (`1777`), capture stdout+stderr+`exit <code>`, and require byte-identical output, no `^appine: internal error` in `.appine.err`, and `native_exit == 0` for `selected.sh`. `-j` defaults to 4 (macOS) or 1 (else), clones `<store>-w<n>` (`cp -cR` / `--reflink=auto`), orders slowest-first from `durations-t<tier>.txt`, catches dead lanes, and `-R` retries failures sequentially as `flaky`.
 

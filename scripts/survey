@@ -81,10 +81,46 @@ fi
 
 # Run directly on Linux arm64; on other hosts the whole script is rerun through scripts/dev
 if [ "$(uname -sm)" != "Linux aarch64" ]; then
+    if [ -n "${APPINE_NATIVE_GUEST:-}" ]; then
+        case $APPINE_NATIVE_GUEST in
+        "$root"/*)
+            APPINE_NATIVE_GUEST=${APPINE_NATIVE_GUEST#"$root"/}
+            export APPINE_NATIVE_GUEST
+            ;;
+        /*)
+            echo "survey: APPINE_NATIVE_GUEST must be inside $root when running via scripts/dev: $APPINE_NATIVE_GUEST" >&2
+            exit 1
+            ;;
+        esac
+    fi
     exec scripts/dev env SURVEY_TIMEOUT="$limit" scripts/survey -t "$tier" -s "$store" "$@"
 fi
 run=${APPINE_RUN:-target/linux-arm64/release/appine-run}
 [ -x "$run" ] || run=target/release/appine-run
+if [ ! -x "$run" ]; then
+    echo "survey: no appine-run at $run" >&2
+    exit 1
+fi
+native_guest=""
+if [ "$tier" = 3 ]; then
+    if [ -n "${APPINE_NATIVE_GUEST:-}" ]; then
+        native_guest=$APPINE_NATIVE_GUEST
+    else
+        native_guest=$(dirname "$run")/libappine_native_guest.so
+        if [ -z "${APPINE_RUN:-}" ]; then
+            if [ ! -x "$native_guest" ] ||
+                [ core/kernel/native_guest/guest.c -nt "$native_guest" ] ||
+                [ core/kernel/native_guest/guest_asm.S -nt "$native_guest" ] ||
+                [ core/kernel/native_guest/protocol.h -nt "$native_guest" ]; then
+                "$root/scripts/build-native-guest" -o "$native_guest"
+            fi
+        fi
+    fi
+    if [ ! -x "$native_guest" ]; then
+        echo "survey: missing Tier 3 helper at $native_guest (run scripts/build-native-guest -o $native_guest or set APPINE_NATIVE_GUEST)" >&2
+        exit 1
+    fi
+fi
 proxy() {
     for kv in "http_proxy=${http_proxy:-}" "https_proxy=${https_proxy:-}"; do
         [ -n "${kv#*=}" ] && printf -- '--env %s ' "$kv"
@@ -122,10 +158,18 @@ for name in "$@"; do
     start=$(date +%s)
     set +e
     # shellcheck disable=SC2046
-    APPINE_LOG=1 timeout "$limit" "$run" --tier "$tier" --rootfs "$store" \
-        --env PATH=/usr/sbin:/usr/bin:/sbin:/bin --env HOME=/root --env TERM=xterm $(proxy) \
-        -- /bin/sh -c 'cat > /tmp/survey.sh && exec sh /tmp/survey.sh </dev/null' \
-        <"tests/survey/$name.sh" >"$out/$name.out" 2>"$out/$name.err"
+    if [ "$tier" = 3 ]; then
+        APPINE_LOG=1 timeout "$limit" "$run" --tier "$tier" --native-guest "$native_guest" \
+            --rootfs "$store" \
+            --env PATH=/usr/sbin:/usr/bin:/sbin:/bin --env HOME=/root --env TERM=xterm $(proxy) \
+            -- /bin/sh -c 'cat > /tmp/survey.sh && exec sh /tmp/survey.sh </dev/null' \
+            <"tests/survey/$name.sh" >"$out/$name.out" 2>"$out/$name.err"
+    else
+        APPINE_LOG=1 timeout "$limit" "$run" --tier "$tier" --rootfs "$store" \
+            --env PATH=/usr/sbin:/usr/bin:/sbin:/bin --env HOME=/root --env TERM=xterm $(proxy) \
+            -- /bin/sh -c 'cat > /tmp/survey.sh && exec sh /tmp/survey.sh </dev/null' \
+            <"tests/survey/$name.sh" >"$out/$name.out" 2>"$out/$name.err"
+    fi
     code=$?
     set -e
     # The kernel layer writes one line the first time each path is reached

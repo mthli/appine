@@ -1,9 +1,11 @@
-//! M2 performance probe: runs the benchmark programs natively, under Tier 0, Tier 1, and (on
-//! 4 KiB-page hosts) Tier 2, and compares the times (design doc §14).
+//! M2 performance probe: runs the benchmark programs natively, under Tier 0, Tier 1,
+//! (on 4 KiB-page hosts) Tier 2, and (when `libappine_native_guest.so` is available) Tier 3
+//! (`APPINE_NATIVE_EXEC=1`), and compares the times (design doc §14).
 //!
 //! ```text
 //! cargo build --release -p appine-run -p appine-bench
-//! target/release/appine-bench [--runs N] [--quick] [--skip-tier0] [--skip-tier2] [--only NAME] [--stats]
+//! scripts/build-native-guest
+//! target/release/appine-bench [--runs N] [--quick] [--skip-tier0] [--skip-tier2] [--skip-tier3] [--native-guest PATH] [--only NAME] [--stats]
 //! ```
 //!
 //! Needs a Linux aarch64 host: the benchmark programs must run natively. Each way takes the
@@ -16,13 +18,15 @@ use std::time::{Duration, Instant};
 
 use appine_bench::{PROGRAMS, Program, build, host_cpu};
 
-const USAGE: &str = "usage: appine-bench [--runs N] [--quick] [--skip-tier0] [--skip-tier2] [--only NAME] [--stats]";
+const USAGE: &str = "usage: appine-bench [--runs N] [--quick] [--skip-tier0] [--skip-tier2] [--skip-tier3] [--native-guest PATH] [--only NAME] [--stats]";
 
 struct Options {
     runs: usize,
     quick: bool,
     skip_tier0: bool,
     skip_tier2: bool,
+    skip_tier3: bool,
+    native_guest: Option<PathBuf>,
     only: Option<String>,
     stats: bool,
 }
@@ -72,19 +76,35 @@ fn main() -> ExitCode {
     }
 
     let run_tier2 = !o.skip_tier2 && tier2_supported();
+    let native_guest = match resolve_native_guest(&exe_dir, &o) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("appine-bench: {msg}");
+            return ExitCode::from(2);
+        }
+    };
     println!("host: {}", host_cpu());
     println!(
-        "{:<8} {:<38} {:>9} {:>18} {:>16} {:>16}",
-        "program", "workload", "native", "tier 0", "tier 1", "tier 2"
+        "{:<8} {:<38} {:>9} {:>18} {:>16} {:>16} {:>16}",
+        "program", "workload", "native", "tier 0", "tier 1", "tier 2", "tier 3"
     );
-    let (mut log0, mut log1, mut log2, mut n0, mut n1, mut n2) = (0.0f64, 0.0f64, 0.0f64, 0, 0, 0);
+    let (mut log0, mut log1, mut log2, mut log3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut n0, mut n1, mut n2, mut n3) = (0, 0, 0, 0);
     for program in PROGRAMS {
         if o.only.as_deref().is_some_and(|n| n != program.name) {
             continue;
         }
-        let result = build(program, &out_dir)
-            .and_then(|exe| run_program(program, &exe, &appine_run, &o, run_tier2));
-        let (native, tier0, tier1, tier2) = match result {
+        let result = build(program, &out_dir).and_then(|exe| {
+            run_program(
+                program,
+                &exe,
+                &appine_run,
+                &o,
+                run_tier2,
+                native_guest.as_deref(),
+            )
+        });
+        let (native, tier0, tier1, tier2, tier3) = match result {
             Ok(r) => r,
             Err(msg) => {
                 eprintln!("appine-bench: {msg}");
@@ -110,14 +130,23 @@ fn main() -> ExitCode {
             }
             None => "-".into(),
         };
+        let t3 = match tier3 {
+            Some(t) => {
+                log3 += ratio(t).ln();
+                n3 += 1;
+                format!("{:.3}s ({:.2}x)", t.as_secs_f64(), ratio(t))
+            }
+            None => "-".into(),
+        };
         println!(
-            "{:<8} {:<38} {:>8.3}s {:>18} {:>16} {:>16}",
+            "{:<8} {:<38} {:>8.3}s {:>18} {:>16} {:>16} {:>16}",
             program.name,
             program.workload,
             native.as_secs_f64(),
             t0,
             format!("{:.3}s ({:.2}x)", tier1.as_secs_f64(), ratio(tier1)),
-            t2
+            t2,
+            t3
         );
     }
     let geomean = |sum: f64, n: i32| {
@@ -128,15 +157,44 @@ fn main() -> ExitCode {
         }
     };
     println!(
-        "{:<8} {:<38} {:>9} {:>18} {:>16} {:>16}",
+        "{:<8} {:<38} {:>9} {:>18} {:>16} {:>16} {:>16}",
         "geomean",
         "",
         "",
         geomean(log0, n0),
         geomean(log1, n1),
-        geomean(log2, n2)
+        geomean(log2, n2),
+        geomean(log3, n3)
     );
     ExitCode::SUCCESS
+}
+
+fn resolve_native_guest(exe_dir: &Path, o: &Options) -> Result<Option<PathBuf>, String> {
+    if o.skip_tier3 {
+        return Ok(None);
+    }
+    if let Some(path) = &o.native_guest {
+        if path.is_file() {
+            return Ok(Some(path.clone()));
+        }
+        return Err(format!("--native-guest {} not found", path.display()));
+    }
+    if let Some(env_path) = std::env::var_os("APPINE_NATIVE_GUEST").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(env_path);
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+        return Err(format!("APPINE_NATIVE_GUEST {} not found", path.display()));
+    }
+    let sibling = exe_dir.join("libappine_native_guest.so");
+    if sibling.is_file() {
+        return Ok(Some(sibling));
+    }
+    eprintln!(
+        "appine-bench: skipping tier 3 ({} not found; build with scripts/build-native-guest)",
+        sibling.display()
+    );
+    Ok(None)
 }
 
 fn parse_options() -> Result<Options, String> {
@@ -145,6 +203,8 @@ fn parse_options() -> Result<Options, String> {
         quick: false,
         skip_tier0: false,
         skip_tier2: false,
+        skip_tier3: false,
+        native_guest: None,
         only: None,
         stats: false,
     };
@@ -161,6 +221,14 @@ fn parse_options() -> Result<Options, String> {
             "--quick" => o.quick = true,
             "--skip-tier0" => o.skip_tier0 = true,
             "--skip-tier2" => o.skip_tier2 = true,
+            "--skip-tier3" => o.skip_tier3 = true,
+            "--native-guest" => {
+                let path = args
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("--native-guest expects a path")?;
+                o.native_guest = Some(PathBuf::from(path));
+            }
             "--stats" => o.stats = true,
             "--only" => {
                 let name = args.next().ok_or("--only expects a program name")?;
@@ -175,13 +243,22 @@ fn parse_options() -> Result<Options, String> {
     Ok(o)
 }
 
+type ProgramTimings = (
+    Duration,
+    Option<Duration>,
+    Duration,
+    Option<Duration>,
+    Option<Duration>,
+);
+
 fn run_program(
     program: &Program,
     exe: &Path,
     appine_run: &Path,
     o: &Options,
     run_tier2: bool,
-) -> Result<(Duration, Option<Duration>, Duration, Option<Duration>), String> {
+    native_guest: Option<&Path>,
+) -> Result<ProgramTimings, String> {
     let rounds = if o.quick {
         (program.rounds / 20).max(1)
     } else {
@@ -220,6 +297,31 @@ fn run_program(
     } else {
         None
     };
+    let tier3 = if let Some(helper) = native_guest {
+        let (t, out) = measure(
+            &os(&[
+                &appine_run,
+                &"--tier",
+                &"3",
+                &"--native-guest",
+                &helper,
+                &"--env",
+                &"APPINE_NATIVE_EXEC=1",
+                &exe,
+                &rounds,
+            ]),
+            o.runs,
+        )?;
+        if out != expected {
+            return Err(format!(
+                "{}: tier 3 output differs from native",
+                program.name
+            ));
+        }
+        Some(t)
+    } else {
+        None
+    };
     if o.stats {
         for tier in if run_tier2 {
             &["1", "2"][..]
@@ -234,8 +336,19 @@ fn run_program(
                 .map_err(|e| e.to_string())?;
             eprint!("{}", String::from_utf8_lossy(&out.stderr));
         }
+        if let Some(helper) = native_guest {
+            let out = Command::new(appine_run)
+                .args(["--tier", "3", "--native-guest"])
+                .arg(helper)
+                .args(["--env", "APPINE_NATIVE_EXEC=1", "--stats"])
+                .arg(exe)
+                .arg(&rounds)
+                .output()
+                .map_err(|e| e.to_string())?;
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        }
     }
-    Ok((native, tier0, tier1, tier2))
+    Ok((native, tier0, tier1, tier2, tier3))
 }
 
 /// Runs `runs` times and returns the shortest time and the standard output; every run must succeed

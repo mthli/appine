@@ -51,7 +51,11 @@
 # be older than the one on the host that built appine-run), and the environment variable APPINE_RUN
 # can name the appine-run to use; on other hosts it goes through scripts/dev. The environment
 # variable APPINE_DBT_REGS is passed on to appine-run as well (with APPINE_DBT_REGS=go every program
-# uses the register set Tier 1 has for Go).
+# uses the register set Tier 1 has for Go), as are APPINE_NATIVE_EXEC, APPINE_NATIVE_FAST_SVC,
+# APPINE_NATIVE_ZYGOTE and APPINE_NATIVE_MAX_PROCS for Tier 3. With -t 3, APPINE_NATIVE_GUEST names
+# libappine_native_guest.so; otherwise difftest uses the sibling beside appine-run (building it with
+# scripts/build-native-guest when APPINE_RUN is unset and it is missing or older than its sources)
+# and fails if it is missing.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -148,6 +152,11 @@ if [ "$(uname -sm)" = "Linux aarch64" ]; then
     appine() {
         docker run --rm --platform linux/arm64 --security-opt seccomp=unconfined \
             ${APPINE_DBT_REGS:+-e APPINE_DBT_REGS} \
+            ${APPINE_NATIVE_EXEC:+-e APPINE_NATIVE_EXEC} \
+            ${APPINE_NATIVE_FAST_SVC:+-e APPINE_NATIVE_FAST_SVC} \
+            ${APPINE_NATIVE_ZYGOTE:+-e APPINE_NATIVE_ZYGOTE} \
+            ${APPINE_NATIVE_MAX_PROCS:+-e APPINE_NATIVE_MAX_PROCS} \
+            ${native_guest_mount:+-v "$native_guest_mount:$native_guest_mount:ro"} \
             --user "$(id -u):$(id -g)" --ulimit nice=40:40 -v "$root:$root" -w "$root" \
             "${APPINE_IMAGE:-debian:trixie-slim}" "$run" "$@"
     }
@@ -155,6 +164,51 @@ else
     run=target/linux-arm64/release/appine-run
     linux() { scripts/dev sh -c "$1"; }
     appine() { scripts/dev "$run" "$@"; }
+fi
+
+native_guest=""
+native_guest_mount=""
+if [ "$tier" = 3 ]; then
+    if [ -n "${APPINE_NATIVE_GUEST:-}" ]; then
+        native_guest=$APPINE_NATIVE_GUEST
+    else
+        native_guest=$(dirname "$run")/libappine_native_guest.so
+    fi
+    if [ "$(uname -sm)" = "Linux aarch64" ]; then
+        case $native_guest in
+        /*) ;;
+        *) native_guest=$root/$native_guest ;;
+        esac
+    else
+        case $native_guest in
+        "$root"/*) native_guest=${native_guest#"$root"/} ;;
+        /*)
+            echo "difftest: APPINE_NATIVE_GUEST must be inside $root when running via scripts/dev: $native_guest" >&2
+            exit 1
+            ;;
+        esac
+    fi
+    # Build the sibling helper once in the parent run when using the default appine-run and the
+    # helper is absent or older than its sources; -G lanes inherit the validated path.
+    if [ -z "$group" ] && [ -z "${APPINE_NATIVE_GUEST:-}" ] && [ -z "${APPINE_RUN:-}" ]; then
+        if [ ! -x "$native_guest" ] ||
+            [ core/kernel/native_guest/guest.c -nt "$native_guest" ] ||
+            [ core/kernel/native_guest/guest_asm.S -nt "$native_guest" ] ||
+            [ core/kernel/native_guest/protocol.h -nt "$native_guest" ]; then
+            "$root/scripts/build-native-guest" -o "$native_guest"
+        fi
+    fi
+    if [ ! -x "$native_guest" ]; then
+        echo "difftest: missing Tier 3 helper at $native_guest (run scripts/build-native-guest -o $native_guest or set APPINE_NATIVE_GUEST)" >&2
+        exit 1
+    fi
+    if [ "$(uname -sm)" = "Linux aarch64" ]; then
+        case $native_guest in
+        "$root"/*) ;;
+        *) native_guest_mount=$native_guest ;;
+        esac
+    fi
+    export APPINE_NATIVE_GUEST="$native_guest"
 fi
 
 if [ -z "$group" ]; then
@@ -317,8 +371,14 @@ run_group() {
     echo "exit $native_exit" >>"$out/$name.native"
     t1=$(date +%s)
     # shellcheck disable=SC2086 # the options must be split on whitespace
-    appine --tier "$tier" --rootfs "$store" --env "$env_path" --env HOME=/root $appine_options -- \
-        /bin/sh -c "cd / && $script" >"$out/$name.appine" 2>"$out/$name.appine.err"
+    if [ "$tier" = 3 ]; then
+        appine --tier "$tier" --native-guest "$native_guest" --rootfs "$store" \
+            --env "$env_path" --env HOME=/root $appine_options -- \
+            /bin/sh -c "cd / && $script" >"$out/$name.appine" 2>"$out/$name.appine.err"
+    else
+        appine --tier "$tier" --rootfs "$store" --env "$env_path" --env HOME=/root $appine_options -- \
+            /bin/sh -c "cd / && $script" >"$out/$name.appine" 2>"$out/$name.appine.err"
+    fi
     echo "exit $?" >>"$out/$name.appine"
     t2=$(date +%s)
     set -e

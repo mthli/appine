@@ -29,10 +29,14 @@ done
 docker build --quiet --platform linux/arm64 -t "$image" $proxy_build \
     -f "$root/scripts/dev.Dockerfile" "$root/scripts" >/dev/null
 
-# Test switches passed into the container: APPINE_DBT_REGS makes every program use one of Tier 1's
-# register sets (loader.rs)
+# Test switches passed into the container: APPINE_DBT_REGS selects Tier 1's register set
+# (loader.rs), and APPINE_NATIVE_* control Tier 3 native execution (native.rs) and helper path.
 env_run=""
-[ -z "${APPINE_DBT_REGS:-}" ] || env_run="-e APPINE_DBT_REGS"
+for var in APPINE_DBT_REGS APPINE_NATIVE_EXEC APPINE_NATIVE_FAST_SVC \
+    APPINE_NATIVE_ZYGOTE APPINE_NATIVE_MAX_PROCS APPINE_NATIVE_GUEST; do
+    eval "val=\${$var:-}"
+    [ -z "$val" ] || env_run="$env_run -e $var"
+done
 
 tty_flags=""
 if [ -t 0 ] && [ -t 1 ]; then

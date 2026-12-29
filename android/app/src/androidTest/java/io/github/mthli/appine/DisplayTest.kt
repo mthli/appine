@@ -301,6 +301,16 @@ class DisplayTest {
 
     @Test(timeout = 60_000)
     fun lazyThreadLifecycleAndProfileEnv() {
+        runLazyThreadLifecycleAndProfileEnv(tier = 1)
+    }
+
+    @Test(timeout = 60_000)
+    fun tier3LazyThreadLifecycleAndProfileEnv() {
+        assumeTrue(Settings.isTier3Supported())
+        runLazyThreadLifecycleAndProfileEnv(tier = 3)
+    }
+
+    private fun runLazyThreadLifecycleAndProfileEnv(tier: Int) {
         withTempAlpineStore(gui = true) { store ->
             var machine = 0L
             try {
@@ -308,7 +318,7 @@ class DisplayTest {
                 app.assets.open("profile.sh").use { input ->
                     Native.writeFile(store, "/etc/profile.d/appine.sh", input.readBytes(), 0b110_100_100, true)
                 }
-                machine = Native.start(store, 1, false, true)
+                machine = Native.start(store, tier, false, true)
                 assertTrue(Native.hasGui(machine))
                 // Compositor worker runs lazily without EGL/GLES thread until a Surface attaches.
                 assertTrue("Expected appine-wayland thread", countThreads("appine-wayland") >= 1)
@@ -362,6 +372,14 @@ class DisplayTest {
                 )
                 assertTrue("login.sh should prepare /run/user/\$uid", "/run/user/\$uid" in loginScript)
                 assertTrue(uid1000Out, "UID1000_OK:/run/user/1000:wayland-0" in uid1000Out)
+                if (tier == 3) {
+                    val nativeOut = runGuest(
+                        machine,
+                        "APPINE_NATIVE_EXEC=1 /bin/busybox sh -c 'test -S /run/appine/wayland-0 && head -n 1 /proc/self/maps'",
+                        user = "root",
+                    )
+                    assertTrue("expected native Tier 3 guest to see Wayland socket:\n$nativeOut", nativeOut.contains("400000000-"))
+                }
                 assertNull("Unexpected BKL stall", Native.bklStall(machine))
             } finally {
                 if (machine != 0L) Native.stop(machine)
@@ -370,14 +388,17 @@ class DisplayTest {
         }
     }
 
-    private fun withBoundService(initialGui: Boolean, block: (TerminalService) -> Unit) {
+    private fun withBoundService(initialGui: Boolean, tier: Int? = null, block: (TerminalService) -> Unit) {
         val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val hadGui = prefs.contains("gui")
         val previousGui = prefs.getBoolean("gui", false)
+        val hadTier = prefs.contains("tier")
+        val previousTier = prefs.getInt("tier", 1)
         val previousPrivacy = Settings.privacyMode(app)
         prefs.edit(commit = true) {
             putBoolean("privacy_mode", false)
             putBoolean("gui", initialGui)
+            if (tier != null) putInt("tier", tier)
         }
 
         val bound = CountDownLatch(1)
@@ -400,6 +421,15 @@ class DisplayTest {
             assertTrue("TerminalService failed to bind", bound.await(15, TimeUnit.SECONDS))
             val s = service!!
             instrumentation.runOnMainSync { s.addListener(keepAlive) }
+            if (tier != null) {
+                var m = awaitMachine(s)
+                if (s.tier != tier) {
+                    instrumentation.runOnMainSync { s.setTier(tier) }
+                    m = awaitMachine(s, m)
+                }
+                assertEquals("Expected service tier $tier", tier, s.tier)
+                assertTrue(m != 0L)
+            }
             block(s)
         } finally {
             service?.let { s ->
@@ -421,6 +451,9 @@ class DisplayTest {
             prefs.edit(commit = true) {
                 putBoolean("privacy_mode", previousPrivacy)
                 if (hadGui) putBoolean("gui", previousGui) else remove("gui")
+                if (tier != null) {
+                    if (hadTier) putInt("tier", previousTier) else remove("tier")
+                }
             }
         }
     }
@@ -643,7 +676,18 @@ class DisplayTest {
     @Test(timeout = 600_000)
     fun alpineWestonSimpleShmAndFootRenderPixels() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
-        withBoundService(initialGui = true) { s ->
+        runAlpineWestonSimpleShmAndFootRenderPixels(tier = null)
+    }
+
+    @Test(timeout = 600_000)
+    fun tier3AlpineWestonSimpleShmAndFootRenderPixels() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        assumeTrue(Settings.isTier3Supported())
+        runAlpineWestonSimpleShmAndFootRenderPixels(tier = 3)
+    }
+
+    private fun runAlpineWestonSimpleShmAndFootRenderPixels(tier: Int?) {
+        withBoundService(initialGui = true, tier = tier) { s ->
             val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
 
             // Ensure Alpine packages and a UID 1000 user exist.
@@ -1844,8 +1888,19 @@ class DisplayTest {
     fun alpineFirefoxWayland() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
         assumeTrue(InstrumentationRegistry.getArguments().getString("guiHeavy") == "true")
+        runAlpineFirefoxWayland(tier = null)
+    }
 
-        withBoundService(initialGui = true) { s ->
+    @Test(timeout = 900_000)
+    fun tier3AlpineFirefoxWayland() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        assumeTrue(InstrumentationRegistry.getArguments().getString("guiHeavy") == "true")
+        assumeTrue(Settings.isTier3Supported())
+        runAlpineFirefoxWayland(tier = 3)
+    }
+
+    private fun runAlpineFirefoxWayland(tier: Int?) {
+        withBoundService(initialGui = true, tier = tier) { s ->
             val m = ensureDistroWithGui(s, Rootfs.Distro.ALPINE)
 
             runGuest(

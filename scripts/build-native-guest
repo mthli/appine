@@ -1,0 +1,245 @@
+#!/bin/sh
+# Builds the freestanding Bionic-free static-PIE ARM64 native guest helper
+# (libappine_native_guest.so) used by Tier 3 (`--tier 3`) and verifies its ELF invariants
+# (matching BuildNativeGuestTask::verifyNativeGuestElf in android/app/build.gradle.kts).
+#
+#   scripts/build-native-guest [-o <output>] [--cc <compiler>]
+#
+# Runs directly on Linux aarch64; on other hosts (e.g. macOS) it re-execs inside scripts/dev.
+# Default output is target/linux-arm64/release/libappine_native_guest.so on non-Linux-aarch64
+# hosts, or ${CARGO_TARGET_DIR:-target}/release/libappine_native_guest.so on Linux aarch64.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=""
+cc_arg=""
+
+usage() {
+    cat <<'EOF'
+usage: scripts/build-native-guest [-o <output>] [--cc <compiler>]
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case $1 in
+    -o|--output)
+        [ $# -ge 2 ] || { usage >&2; exit 2; }
+        out=$2
+        shift 2
+        ;;
+    --output=*)
+        out=${1#*=}
+        shift
+        ;;
+    --cc)
+        [ $# -ge 2 ] || { usage >&2; exit 2; }
+        cc_arg=$2
+        shift 2
+        ;;
+    --cc=*)
+        cc_arg=${1#*=}
+        shift
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        echo "build-native-guest: unknown argument: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+done
+
+if [ "$(uname -sm)" != "Linux aarch64" ]; then
+    if [ -z "$out" ]; then
+        out=target/linux-arm64/release/libappine_native_guest.so
+    else
+        case $out in
+        "$root"/*) out=${out#"$root"/} ;;
+        /*)
+            echo "build-native-guest: output path must be inside $root when building via scripts/dev: $out" >&2
+            exit 1
+            ;;
+        esac
+    fi
+    # Forward an explicit --cc, or a bare compiler name from $CC (e.g. CC=clang), without leaking a
+    # macOS host compiler path into the Linux container.
+    if [ -z "$cc_arg" ] && [ -n "${CC:-}" ]; then
+        case $CC in
+        */*) ;;
+        *) cc_arg=$CC ;;
+        esac
+    fi
+    if [ -n "$cc_arg" ]; then
+        exec "$root/scripts/dev" scripts/build-native-guest -o "$out" --cc "$cc_arg"
+    fi
+    exec "$root/scripts/dev" scripts/build-native-guest -o "$out"
+fi
+
+if [ -z "$out" ]; then
+    target_dir=${CARGO_TARGET_DIR:-$root/target}
+    out=$target_dir/release/libappine_native_guest.so
+fi
+case $out in
+/*) ;;
+*) out=$root/$out ;;
+esac
+
+cc=${cc_arg:-${CC:-}}
+if [ -z "$cc" ]; then
+    for candidate in cc gcc clang; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            cc=$candidate
+            break
+        fi
+    done
+fi
+if [ -z "$cc" ] || ! command -v "$cc" >/dev/null 2>&1; then
+    echo "build-native-guest: no C compiler found${cc:+ ($cc)}" >&2
+    exit 1
+fi
+
+src_dir=$root/core/kernel/native_guest
+guest_c=$src_dir/guest.c
+guest_s=$src_dir/guest_asm.S
+if [ ! -f "$guest_c" ] || [ ! -f "$guest_s" ]; then
+    echo "build-native-guest: missing sources under $src_dir" >&2
+    exit 1
+fi
+
+out_dir=$(dirname "$out")
+mkdir -p "$out_dir"
+tmp=$out.tmp.$$
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+"$cc" \
+    -O2 \
+    -nostdlib \
+    -ffreestanding \
+    -fno-builtin \
+    -fno-stack-protector \
+    -mno-outline-atomics \
+    -fno-jump-tables \
+    -fvisibility=hidden \
+    -fPIE \
+    -pie \
+    -Wl,--no-dynamic-linker \
+    -Wl,-Bsymbolic \
+    -Wl,-z,max-page-size=16384 \
+    -Wl,--build-id=none \
+    -Wall \
+    -Wextra \
+    -Werror \
+    "$guest_c" \
+    "$guest_s" \
+    -o "$tmp"
+
+perl -e '
+use strict;
+use warnings;
+
+my $path = shift @ARGV;
+open my $fh, "<:raw", $path or die "build-native-guest: open $path: $!\n";
+local $/;
+my $b = <$fh>;
+close $fh;
+
+sub fail { die "build-native-guest: $path: $_[0]\n"; }
+
+my $len = length($b);
+$len >= 64 or fail("truncated ELF64 header ($len bytes)");
+substr($b, 0, 4) eq "\x7fELF" or fail("invalid ELF magic");
+my ($cls, $data, $iver) = unpack("CCC", substr($b, 4, 3));
+$cls == 2 or fail("expected ELFCLASS64 (2), got $cls");
+$data == 1 or fail("expected ELFDATA2LSB (1), got $data");
+$iver == 1 or fail("expected EV_CURRENT (1), got $iver");
+
+my ($e_type, $e_machine, $e_version) = unpack("vvV", substr($b, 16, 8));
+my $e_phoff = unpack("Q<", substr($b, 32, 8));
+my ($e_phentsize, $e_phnum) = unpack("vv", substr($b, 54, 4));
+$e_type == 3 or fail("expected ET_DYN (3), got $e_type");
+$e_machine == 183 or fail("expected EM_AARCH64 (183), got $e_machine");
+$e_version == 1 or fail("expected ELF version 1, got $e_version");
+($e_phentsize >= 56 && $e_phnum != 0 && $e_phnum != 0xffff)
+    or fail("invalid program header table (e_phentsize=$e_phentsize, e_phnum=$e_phnum)");
+
+my $ph_size = $e_phnum * $e_phentsize;
+($e_phoff <= $len - $ph_size)
+    or fail("program header table out of bounds (off=$e_phoff, size=$ph_size, file=$len)");
+
+my ($load_count, $has_dyn, $dyn_off, $dyn_filesz) = (0, 0, 0, 0);
+for my $i (0 .. $e_phnum - 1) {
+    my $off = $e_phoff + $i * $e_phentsize;
+    my $p_type = unpack("V", substr($b, $off, 4));
+    if ($p_type == 3) {
+        fail("must not contain PT_INTERP (phdr #$i)");
+    } elsif ($p_type == 1) {
+        $load_count++;
+        my $p_align = unpack("Q<", substr($b, $off + 48, 8));
+        $p_align >= 16384 or fail("PT_LOAD #$i has p_align=$p_align (< 16384)");
+    } elsif ($p_type == 2) {
+        $has_dyn = 1;
+        $dyn_off = unpack("Q<", substr($b, $off + 8, 8));
+        $dyn_filesz = unpack("Q<", substr($b, $off + 32, 8));
+    }
+}
+$load_count > 0 or fail("expected at least one PT_LOAD segment");
+$has_dyn or fail("missing PT_DYNAMIC segment (needed to verify DF_1_PIE)");
+($dyn_filesz >= 16 && $dyn_off <= $len - $dyn_filesz)
+    or fail("PT_DYNAMIC out of bounds (off=$dyn_off, filesz=$dyn_filesz, file=$len)");
+
+my %reloc = map {
+    $_ => { present => 0, size => undef, count => 0 }
+} qw(DT_RELA DT_REL DT_RELR DT_JMPREL DT_ANDROID_REL DT_ANDROID_RELA DT_ANDROID_RELR);
+my ($flags1, $needed) = (0, 0);
+
+my $pos = $dyn_off;
+my $end = $dyn_off + $dyn_filesz;
+while ($pos + 16 <= $end) {
+    my ($tag, $val) = unpack("Q<Q<", substr($b, $pos, 16));
+    $pos += 16;
+    last if $tag == 0;
+    if    ($tag == 1)          { $needed++; }
+    elsif ($tag == 2)          { $reloc{DT_JMPREL}{size} = $val; }
+    elsif ($tag == 7)          { $reloc{DT_RELA}{present} = 1; }
+    elsif ($tag == 8)          { $reloc{DT_RELA}{size} = $val; }
+    elsif ($tag == 17)         { $reloc{DT_REL}{present} = 1; }
+    elsif ($tag == 18)         { $reloc{DT_REL}{size} = $val; }
+    elsif ($tag == 23)         { $reloc{DT_JMPREL}{present} = 1; }
+    elsif ($tag == 35)         { $reloc{DT_RELR}{size} = $val; }
+    elsif ($tag == 36)         { $reloc{DT_RELR}{present} = 1; }
+    elsif ($tag == 0x6000000f) { $reloc{DT_ANDROID_REL}{present} = 1; }
+    elsif ($tag == 0x60000010) { $reloc{DT_ANDROID_REL}{size} = $val; }
+    elsif ($tag == 0x60000011) { $reloc{DT_ANDROID_RELA}{present} = 1; }
+    elsif ($tag == 0x60000012) { $reloc{DT_ANDROID_RELA}{size} = $val; }
+    elsif ($tag == 0x6fffe000) { $reloc{DT_ANDROID_RELR}{present} = 1; }
+    elsif ($tag == 0x6fffe001) { $reloc{DT_ANDROID_RELR}{size} = $val; }
+    elsif ($tag == 0x6ffffff9) { $reloc{DT_RELA}{count} = $val; }
+    elsif ($tag == 0x6ffffffa) { $reloc{DT_REL}{count} = $val; }
+    elsif ($tag == 0x6ffffffb) { $flags1 = $val; }
+}
+
+($flags1 & 0x08000000) != 0
+    or fail(sprintf("missing DF_1_PIE in DT_FLAGS_1 (got 0x%x)", $flags1));
+$needed == 0 or fail("expected 0 DT_NEEDED entries, found $needed");
+
+my @errs;
+for my $name (qw(DT_RELA DT_REL DT_RELR DT_JMPREL DT_ANDROID_REL DT_ANDROID_RELA DT_ANDROID_RELR)) {
+    my $r = $reloc{$name};
+    my $has_count = ($name eq "DT_RELA" || $name eq "DT_REL");
+    my $bad = (defined($r->{size}) && $r->{size} != 0)
+           || ($has_count && $r->{count} != 0)
+           || ($r->{present} && !defined($r->{size}));
+    if ($bad) {
+        my $sz = defined($r->{size}) ? $r->{size} : "undef";
+        push @errs, $has_count ? "$name(sz=$sz, count=$r->{count})" : "$name(sz=$sz)";
+    }
+}
+@errs == 0 or fail("expected 0 dynamic relocations, found " . join(", ", @errs));
+' "$tmp"
+
+chmod +x "$tmp"
+mv -f "$tmp" "$out"
+trap - EXIT INT TERM

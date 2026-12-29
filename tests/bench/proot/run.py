@@ -24,6 +24,10 @@ from pathlib import Path
 WORK = Path("/work")
 BENCH = Path("/bench")
 APPINE_RUN = WORK / "target/linux-arm64/release/appine-run"
+NATIVE_GUEST = Path(
+    os.environ.get("APPINE_NATIVE_GUEST")
+    or str(APPINE_RUN.parent / "libappine_native_guest.so")
+)
 PROOT_BIN = Path("/usr/local/bin/proot")
 OUT_DIR = WORK / "target/proot-bench"
 
@@ -442,9 +446,17 @@ def setup_environments(rebuild=False):
 def engine_cmd(engine, guest_argv):
     if engine == "native":
         return ["chroot", str(BENCH / "rootfs"), "/usr/bin/env", "-i", *BASE_ENV, *guest_argv]
-    if engine in ("appine", "appine-t2"):
-        tier = "2" if engine == "appine-t2" else "1"
-        cmd = [str(APPINE_RUN), "--tier", tier, "--rootfs", str(BENCH / "appine")]
+    if engine in ("appine", "appine-t2", "appine-t3", "appine-t3-all"):
+        if engine == "appine-t2":
+            tier = "2"
+        elif engine in ("appine-t3", "appine-t3-all"):
+            tier = "3"
+        else:
+            tier = "1"
+        cmd = [str(APPINE_RUN), "--tier", tier]
+        if tier == "3":
+            cmd.extend(["--native-guest", str(NATIVE_GUEST)])
+        cmd.extend(["--rootfs", str(BENCH / "appine")])
         for kv in BASE_ENV:
             cmd.extend(["--env", kv])
         cmd.extend(guest_argv)
@@ -512,6 +524,12 @@ def engine_host_env(engine):
         env["PROOT_NO_SECCOMP"] = "1"
     else:
         env.pop("PROOT_NO_SECCOMP", None)
+    if engine == "appine-t3":
+        env["APPINE_NATIVE_EXEC"] = "auto"
+    elif engine == "appine-t3-all":
+        env["APPINE_NATIVE_EXEC"] = "1"
+    else:
+        env.pop("APPINE_NATIVE_EXEC", None)
     return env
 
 
@@ -852,6 +870,11 @@ def main():
     )
     ap.add_argument("--tier2", action="store_true", help="Include Appine Tier 2 (Direct Arena) alongside Tier 1")
     ap.add_argument(
+        "--tier3",
+        action="store_true",
+        help="Include Appine Tier 3 (appine-t3=auto and appine-t3-all=APPINE_NATIVE_EXEC=1)",
+    )
+    ap.add_argument(
         "--output",
         type=Path,
         default=OUT_DIR / "results.json",
@@ -861,13 +884,23 @@ def main():
 
     if not APPINE_RUN.exists():
         sys.exit(f"ERROR: {APPINE_RUN} not found. Build release appine-run first.")
+    if args.tier3 and not (NATIVE_GUEST.is_file() and os.access(NATIVE_GUEST, os.X_OK)):
+        sys.exit(
+            f"ERROR: {NATIVE_GUEST} not found or not executable. "
+            "Build it with scripts/build-native-guest first."
+        )
 
     setup_environments(rebuild=args.rebuild)
     if args.setup_only:
         return
 
     selected = set(args.only) if args.only else set(ALL_GROUPS)
-    engines = ["native", "appine", "appine-t2", "proot", "proot-l"] if args.tier2 else ["native", "appine", "proot", "proot-l"]
+    engines = ["native", "appine"]
+    if args.tier2:
+        engines.append("appine-t2")
+    if args.tier3:
+        engines.extend(["appine-t3", "appine-t3-all"])
+    engines.extend(["proot", "proot-l"])
     runs_fast = 2 if args.quick else 5
     runs_med = 2 if args.quick else 3
 

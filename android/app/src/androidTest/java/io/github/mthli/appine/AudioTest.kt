@@ -95,10 +95,20 @@ class AudioTest {
 
     @Test(timeout = 60000)
     fun audioDevicesAndCleanShutdown() {
+        runAudioDevicesAndCleanShutdown(tier = 1)
+    }
+
+    @Test(timeout = 60000)
+    fun tier3AudioDevicesAndCleanShutdown() {
+        assumeTrue(Settings.isTier3Supported())
+        runAudioDevicesAndCleanShutdown(tier = 3)
+    }
+
+    private fun runAudioDevicesAndCleanShutdown(tier: Int) {
         withAlpineStore { store ->
             var machine = 0L
             try {
-                machine = Native.start(store, 1, false)
+                machine = Native.start(store, tier, false)
                 val out = run(
                     machine,
                     """
@@ -164,6 +174,14 @@ class AudioTest {
                     """.trimIndent()
                 }
                 run(machine, captureOpenScript, user = "nobody")
+                if (tier == 3) {
+                    val nativeOut = run(
+                        machine,
+                        "APPINE_NATIVE_EXEC=1 /bin/busybox sh -c 'test -c /dev/snd/pcmC0D0p && head -n 1 /proc/self/maps'",
+                        user = "nobody",
+                    )
+                    assertOutputContains(nativeOut, "400000000-")
+                }
                 assertNull("Unexpected BKL stall", Native.bklStall(machine))
             } finally {
                 if (machine != 0L) Native.stop(machine)
@@ -175,13 +193,24 @@ class AudioTest {
     @Test(timeout = 300000)
     fun alpineAlsaPlaybackMixerConcurrentAndKill() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        runAlpineAlsaPlaybackMixerConcurrentAndKill(tier = 1)
+    }
+
+    @Test(timeout = 300000)
+    fun tier3AlpineAlsaPlaybackMixerConcurrentAndKill() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        assumeTrue(Settings.isTier3Supported())
+        runAlpineAlsaPlaybackMixerConcurrentAndKill(tier = 3)
+    }
+
+    private fun runAlpineAlsaPlaybackMixerConcurrentAndKill(tier: Int) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val initialSystemVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
 
         withAlpineStore { store ->
             var machine = 0L
             try {
-                machine = Native.start(store, 1, false)
+                machine = Native.start(store, tier, false)
                 run(
                     machine,
                     """
@@ -307,7 +336,7 @@ class AudioTest {
                 machine = 0L
                 assertAudioThreadsReclaimed()
 
-                machine = Native.start(store, 1, false)
+                machine = Native.start(store, tier, false)
                 run(machine, "timeout 15 aplay -q /tmp/tone48.wav", user = "listener")
                 assertNull("Unexpected BKL stall after restart", Native.bklStall(machine))
             } finally {

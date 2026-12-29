@@ -142,7 +142,7 @@ Benchmark Tier 3 (`auto` and `APPINE_NATIVE_EXEC=1`) head-to-head against Native
 
 *Record dated runs, commits, measurements, bugs found/fixed, and gate sign-offs below as each phase completes.*
 
-- **Phase 0 (Harness & CI wiring)**: Open
+- **Phase 0 (Harness & CI wiring)**: Done (2026-12-29) — **0.1** (`scripts/build-native-guest` with GCC/Clang + Perl ELF64 verification, `APPINE_NATIVE_*` forwarding in `scripts/dev`/`scripts/difftest`, and `-t 3` helper build/discovery/fail-loudly in `scripts/difftest`, `scripts/ltp`, `scripts/survey`); **0.2** (`--tier3` recording `appine-t3` (`auto`) + `appine-t3-all` (`=1`) in `scripts/bench-proot` / `tests/bench/proot/run.py`, and Tier 3 column in `tests/bench/src/main.rs`); **0.3** (`Tier::Native` in `hosts/cli/tests/wayland_apps.rs` and Tier 3 helper + 10-shard matrix + Clang check in `.github/workflows/full.yml`); **0.4** (`MachineTest::supportedTiers()` + `trimMemory`, expanded `NativeExecTest` (4 cases), and Tier 3 cases in `DisplayTest`, `GpuTest`, `AudioTest`).
 - **Gate 1 (Unit, compiler & toggle matrix)**: Open
 - **Gate 2 (`difftest` + full LTP)**: Open
 - **Gate 3 (`survey`, large-VA, sandboxes, isolation)**: Open

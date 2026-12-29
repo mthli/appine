@@ -3,7 +3,7 @@
 # Exports appine-difftest:latest onto a VM-local Docker volume (`appine-proot-bench`),
 # prepares identical rootfs/store copies, and runs tests/bench/proot/run.py.
 #
-# Usage: scripts/bench-proot [--rebuild] [--quick] [--setup-only] [--only GROUP]
+# Usage: scripts/bench-proot [--rebuild] [--quick] [--setup-only] [--tier2] [--tier3] [--only GROUP]
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -31,9 +31,20 @@ docker volume create "$volume" >/dev/null
 
 # Export the base rootfs tar onto host target dir (saves VM volume space) once or on --rebuild.
 need_export=0
+need_tier3=0
 for arg in "$@"; do
     [ "$arg" != "--rebuild" ] || need_export=1
+    [ "$arg" != "--tier3" ] || need_tier3=1
 done
+if [ "$need_tier3" -eq 1 ]; then
+    native_guest=$root/target/linux-arm64/release/libappine_native_guest.so
+    if [ ! -x "$native_guest" ] ||
+        [ "$root/core/kernel/native_guest/guest.c" -nt "$native_guest" ] ||
+        [ "$root/core/kernel/native_guest/guest_asm.S" -nt "$native_guest" ] ||
+        [ "$root/core/kernel/native_guest/protocol.h" -nt "$native_guest" ]; then
+        "$root/scripts/build-native-guest" -o "$native_guest"
+    fi
+fi
 if [ "$need_export" -eq 0 ]; then
     if ! docker run --rm --platform linux/arm64 -v "$volume:/bench" "$image" test -f "$stamp"; then
         need_export=1
