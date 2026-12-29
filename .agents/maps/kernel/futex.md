@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/futex.md` for the paired decision history.
 >
 > Verified: 2026-12-29 (Phase 1 research across keys/classic, futex2/PI, and robust/fast paths; Phase 2 verification 7 confirmed, 1 partial patched, 1 confirmed bug recorded)
+>
+> Maintained: 2026-12-30 (targeted verification only since the full mapping; latest change: Tier 3 native `exit_robust_list` cross-process CAS + host wake return, `HDR_FLAG_KERNEL_FUTEX`, and single-owner `clear_child_tid`)
 
 ## Responsibilities
 
@@ -64,7 +66,7 @@ Userspace synchronization primitives across classic `futex(2)`, `futex2` (`futex
 ### Robust lists, `clear_child_tid`, and BKL-free fast path
 
 - `set_robust_list` (`len == 24` only) stores `(head, len)` on `Task::robust_list`; `get_robust_list` translates `pid` via `pid_args` (`INIT` returns `(0, 0)` with `ruid == 0 || CAP_SYS_PTRACE`).
-- `task::release_mm` clears `task.robust_list` and `st.clear_child_tid`, running `exit_robust_list` (`ROBUST_LIST_LIMIT = 2048`, deferred `pending` skipped on unreadable `next`, `FUTEX_OWNER_DIED` CAS + wake on non-PI waiters) and `clear_child_tid` zero + wake(1) **only when `!st.mm.borrow().is_native()`**. In `Tier::Native`, `guest.c` executes `#98` and `ACT_EXIT_THREAD` `clear_child_tid` on the host kernel, skipping `exit_robust_list`.
+- `task::release_mm` clears `task.robust_list` and `st.clear_child_tid` and runs `exit_robust_list` (`ROBUST_LIST_LIMIT = 2048`, deferred `pending` skipped on unreadable `next`, `FUTEX_OWNER_DIED` CAS + wake on non-PI waiters; returns `Vec<u64>` guest wake addresses for native `Mm` so the exiting helper can also wake host-kernel waiters) for both soft-MMU and Tier 3 native tasks. In `Tier::Native`, `futex2`/PI calls set `HDR_FLAG_KERNEL_FUTEX` (via `enable_kernel_futex`) to share the kernel wait queue; `prepare_exit` zeroes and wakes `clear_child_tid` kernel-side when `NativeProc::uses_kernel_futex()` holds, otherwise delegates it once to `ACT_EXIT_THREAD` on the host kernel.
 - `Fast::dispatch` routes DBT syscall `#98` to `fast::futex` when `FUTEX_PRIVATE_FLAG` is set (skipping `shared_maps.read()`) or `!in_shared_map(uaddr)` for `WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET` on 4-byte-aligned writable pages (`Key::Private`). `WAKE*` calls `kernel::flush_signals()` staying `InGuest`; `WAIT*` calls `fast::sleep` (writing `KernelEntry` before clearing `in_guest`) and falls back to `misc::futex` via `TaskState::fast_sleep` on signal/clock-jump/EINTR (`task::handle` clears unconsumed `fast_sleep`).
 
 ## Dependencies (inbound / outbound)
@@ -86,12 +88,12 @@ Userspace synchronization primitives across classic `futex(2)`, `futex2` (`futex
 - **Private vs shared key & `MAP_GROWSDOWN`**: `Mm::futex_key(..., true)` checks only VA bounds (so private `FUTEX_WAKE` on unmapped VA returns `0` and private `FUTEX_WAIT` can grow stacks in `get`), whereas `private == false` requires `translate(READ)` (`EFAULT` on unmapped pages or un-grown stacks). Shared VMAs without `file_id` map to `Key::Host`.
 - **Restart & error-ordering quirks**: Classic timed waits use `ERESTART_RESTARTBLOCK` (`Restart::Futex`); `futex2` `futex_wait`/`futex_waitv` use `ERESTARTSYS`; `futex_lock_pi` uses `ERESTARTNOINTR` (even when timed). `FUTEX_WAKE_OP` returns `ENOSYS` *after* updating `*uaddr2` on invalid `cmp`. `FUTEX_REQUEUE` returns `woken + moved`. `FUTEX_LOCK_PI` `ESRCH` leaves `FUTEX_WAITERS` set. `futex_waitv`/`futex_wait` ignore `clock` when `timeout == 0` (running `futex2_deadline` before `mask == 0`). `pi_owners_exited` makes one non-retrying CAS per head waiter.
 - **Unwrapped `exit_robust_list` offsets & panic recovery**: `exit_robust_list` reads `head + 8`/`head + 16` without `checked_add`, and `task::exit` panic recovery skips `exit_robust_list`/`clear_child_tid` while still running `pi_owners_exited`.
-- **Tier 3 native `set_robust_list` asymmetry**: `guest.c` executes native `SYS_futex` (`#98`) and `ACT_EXIT_THREAD` `clear_child_tid` directly on the host kernel without intercepting `#99`/`#100`, while `task::release_mm` skips `exit_robust_list` when `mm.is_native()`.
+- **Tier 3 native futex coordination**: `writable_word` supports native `Mm` cross-process reads/CAS; once `HDR_FLAG_KERNEL_FUTEX` (or `HDR_FLAG_NO_LOCAL_SYSCALLS`) is set, native `SYS_futex` routes through `core/kernel` and `prepare_exit` clears `clear_child_tid` kernel-side (passing `0` to `ACT_EXIT_THREAD`) so `clear_child_tid` is never zeroed twice.
 
 ## Confirmed bugs / technical debt
 
-- Under `Tier::Native`, `set_robust_list` (`#99`) and `get_robust_list` (`#100`) are not intercepted by `guest.c` and route over RPC to `misc::set_robust_list`/`get_robust_list` (succeeding and storing `(head, len)` on `Task::robust_list`), while `task::release_mm` clears `task.robust_list` and skips `exit_robust_list` when `mm.is_native()`, silently dropping native robust-list exit/exec cleanup and leaving waiters on robust futexes hung on owner death.
+None.
 
 ## Open questions
 
-- Is native-mode `set_robust_list` (`#99`) / `get_robust_list` (`#100`) intended to stay unintercepted in `guest.c` (dropping robust-list cleanup in `Tier::Native`), or should it forward to the host kernel?
+None.

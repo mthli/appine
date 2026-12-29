@@ -944,7 +944,11 @@ impl<'a> Prepared<'a> {
                     memsz: s.memsz,
                     file_off: s.offset as u64,
                     filesz: s.filesz as u64,
-                    prot: s.prot,
+                    prot: if s.filesz == 0 {
+                        prot::READ | prot::WRITE | (s.prot & prot::EXEC)
+                    } else {
+                        s.prot
+                    },
                     is_interp,
                     host_file,
                     fallback_bytes,

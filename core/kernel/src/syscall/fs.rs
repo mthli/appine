@@ -5823,6 +5823,33 @@ fn write_file_inner(
             UserSlice::new(buf.wrapping_add(done as u64), n),
             &mut chunk[..n],
         );
+        if let Err(Errno::EFAULT) = copied
+            && cx.mm().is_native()
+        {
+            let prefix = cx.mm().read_partial(
+                UserSlice::new(buf.wrapping_add(done as u64), n),
+                &mut chunk[..n],
+            );
+            if prefix > 0 {
+                let k = write_bytes_with_flags(
+                    cx,
+                    file,
+                    &chunk[..prefix],
+                    offset.map(|o| o + done as u64),
+                    io,
+                    held,
+                    prechecked_flags.take(),
+                );
+                if let Ok(k) = k {
+                    done += k;
+                    break;
+                }
+            }
+            if done > 0 {
+                break;
+            }
+            return Err(Errno::EFAULT);
+        }
         let step = copied.and_then(|()| {
             write_bytes_with_flags(
                 cx,

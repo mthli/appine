@@ -668,11 +668,18 @@ const ROBUST_LIST_LIMIT: usize = 2048;
 /// Processes a thread's robust futex list (set_robust_list) when it exits or calls execve, the
 /// same as Linux's `exit_robust_list`: locks it still holds are marked `FUTEX_OWNER_DIED`, and if
 /// there are waiters one is woken, which thereby gets EOWNERDEAD. `head` is the address of the
-/// `struct robust_list_head`.
+/// `struct robust_list_head`. Returns any guest futex addresses woken for a native `Mm` so the
+/// exiting helper can also wake waiters parked on the host kernel's futex queue.
 #[allow(clippy::needless_pass_by_ref_mut)] // preserves caller signature in task.rs
-pub(crate) fn exit_robust_list(futexes: &mut FutexesRef<'_>, mm: &Mm, head: u64, tid: u32) {
+pub(crate) fn exit_robust_list(
+    futexes: &mut FutexesRef<'_>,
+    mm: &Mm,
+    head: u64,
+    tid: u32,
+) -> Vec<u64> {
+    let mut native_wakes = Vec::new();
     if head == 0 {
-        return;
+        return native_wakes;
     }
     let word = |addr: u64| {
         let mut b = [0u8; 8];
@@ -684,14 +691,14 @@ pub(crate) fn exit_robust_list(futexes: &mut FutexesRef<'_>, mm: &Mm, head: u64,
     let (Some(mut entry), Some(offset), Some(pending)) =
         (word(head), word(head + 8), word(head + 16))
     else {
-        return;
+        return native_wakes;
     };
     for _ in 0..ROBUST_LIST_LIMIT {
         if entry & !1 == head {
             break;
         }
         let Some(next) = word(entry & !1) else {
-            return;
+            return native_wakes;
         };
         // The entry being locked or unlocked is handled separately at the end
         if entry & !1 != pending & !1 {
@@ -702,32 +709,55 @@ pub(crate) fn exit_robust_list(futexes: &mut FutexesRef<'_>, mm: &Mm, head: u64,
                 tid,
                 entry & 1 != 0,
                 false,
+                &mut native_wakes,
             );
         }
         entry = next;
     }
     if pending & !1 != 0 {
         let addr = (pending & !1).wrapping_add(offset);
-        owner_died(futexes, mm, addr, tid, pending & 1 != 0, true);
+        owner_died(
+            futexes,
+            mm,
+            addr,
+            tid,
+            pending & 1 != 0,
+            true,
+            &mut native_wakes,
+        );
     }
+    native_wakes
 }
 
 /// Linux's `handle_futex_death`: if the lock at `addr` is held by `tid`, marks it
 /// `FUTEX_OWNER_DIED` (keeping `FUTEX_WAITERS`), and wakes one waiter if there are any. Other
 /// threads may be changing it with atomic operations in guest code, so a compare-and-swap is used.
-fn owner_died(futexes: &Futexes, mm: &Mm, addr: u64, tid: u32, pi: bool, pending: bool) {
+fn owner_died(
+    futexes: &Futexes,
+    mm: &Mm,
+    addr: u64,
+    tid: u32,
+    pi: bool,
+    pending: bool,
+    native_wakes: &mut Vec<u64>,
+) {
     if !addr.is_multiple_of(4) {
         return;
     }
     let Some(lock) = writable_word(mm, addr) else {
         return;
     };
-    let mut cur = lock.load(Ordering::SeqCst);
+    let Ok(mut cur) = lock.load(Ordering::SeqCst) else {
+        return;
+    };
     // As Linux's handle_futex_death, a shared wake (glibc's robust mutexes use shared operations
     // for this reason)
-    let wake = |futexes: &Futexes| {
+    let mut wake = |futexes: &Futexes| {
         if let Some(key) = mm.futex_key(addr, false) {
             futexes.wake(key, 1, u32::MAX);
+        }
+        if mm.is_native() {
+            native_wakes.push(addr);
         }
     };
     // Exited after unlocking but before waking the waiters: the lock is already 0, so wake one
@@ -742,8 +772,9 @@ fn owner_died(futexes: &Futexes, mm: &Mm, addr: u64, tid: u32, pi: bool, pending
         }
         let new = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
         match lock.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => break,
-            Err(v) => cur = v,
+            Ok(Ok(_)) => break,
+            Ok(Err(v)) => cur = v,
+            Err(_) => return,
         }
     }
     if !pi && cur & FUTEX_WAITERS != 0 {
@@ -784,7 +815,9 @@ pub(crate) fn pi_owners_exited(
             let (Some(word), Some(me)) = (writable_word(&mm, w.addr), ns.vnr(w.tid)) else {
                 continue;
             };
-            let cur = word.load(Ordering::SeqCst);
+            let Ok(cur) = word.load(Ordering::SeqCst) else {
+                continue;
+            };
             let owner = cur & FUTEX_TID_MASK;
             if owner != 0
                 && ns
@@ -794,11 +827,77 @@ pub(crate) fn pi_owners_exited(
                 continue;
             }
             let new = FUTEX_OWNER_DIED | me as u32 | FUTEX_WAITERS;
-            if word
-                .compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
+            if matches!(
+                word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst),
+                Ok(Ok(_))
+            ) {
                 guard.hand_over(id);
+            }
+        }
+    }
+}
+
+/// A writable 32-bit futex word in guest memory: direct atomic pointer for soft-MMU address
+/// spaces (Tiers 0–2) or `Mm::read`/`Mm::write` for Tier 3 native helper processes.
+pub(crate) enum GuestWord<'a> {
+    Direct(&'a AtomicU32),
+    Native { mm: &'a Mm, addr: u64 },
+}
+
+impl GuestWord<'_> {
+    pub(crate) fn load(&self, order: Ordering) -> Result<u32, Errno> {
+        match *self {
+            Self::Direct(a) => Ok(a.load(order)),
+            Self::Native { mm, addr } => {
+                let mut b = [0u8; 4];
+                mm.read(UserSlice::new(addr, 4), &mut b)?;
+                Ok(u32::from_le_bytes(b))
+            }
+        }
+    }
+
+    pub(crate) fn compare_exchange(
+        &self,
+        current: u32,
+        new: u32,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<Result<u32, u32>, Errno> {
+        match *self {
+            Self::Direct(a) => Ok(a.compare_exchange(current, new, success, failure)),
+            Self::Native { mm, addr } => {
+                let mut b = [0u8; 4];
+                mm.read(UserSlice::new(addr, 4), &mut b)?;
+                let observed = u32::from_le_bytes(b);
+                if observed != current {
+                    return Ok(Err(observed));
+                }
+                mm.write(UserSlice::new(addr, 4), &new.to_le_bytes())?;
+                Ok(Ok(observed))
+            }
+        }
+    }
+
+    pub(crate) fn fetch_update<F>(
+        &self,
+        set_order: Ordering,
+        fetch_order: Ordering,
+        mut f: F,
+    ) -> Result<Result<u32, u32>, Errno>
+    where
+        F: FnMut(u32) -> Option<u32>,
+    {
+        match *self {
+            Self::Direct(a) => Ok(a.fetch_update(set_order, fetch_order, f)),
+            Self::Native { mm, addr } => {
+                let mut b = [0u8; 4];
+                mm.read(UserSlice::new(addr, 4), &mut b)?;
+                let old = u32::from_le_bytes(b);
+                let Some(new) = f(old) else {
+                    return Ok(Err(old));
+                };
+                mm.write(UserSlice::new(addr, 4), &new.to_le_bytes())?;
+                Ok(Ok(old))
             }
         }
     }
@@ -808,7 +907,18 @@ pub(crate) fn pi_owners_exited(
 /// threads may be changing it too, or None when it cannot be written. A copy-on-write page not
 /// written since fork, or one without an entry yet, is made writable first, as for any kernel
 /// write (`Mm::write`), and as Linux faults it in.
-pub(crate) fn writable_word(mm: &Mm, addr: u64) -> Option<&AtomicU32> {
+pub(crate) fn writable_word(mm: &Mm, addr: u64) -> Option<GuestWord<'_>> {
+    if !addr.is_multiple_of(4) {
+        return None;
+    }
+    if mm.is_native() {
+        if addr.checked_add(4)? > crate::native::GUEST_VA_LIMIT {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        mm.read(UserSlice::new(addr, 4), &mut b).ok()?;
+        return Some(GuestWord::Native { mm, addr });
+    }
     let need = prot::READ | prot::WRITE;
     let host = match mm.translate(addr, need) {
         Some(host) => host,
@@ -817,7 +927,9 @@ pub(crate) fn writable_word(mm: &Mm, addr: u64) -> Option<&AtomicU32> {
     };
     // SAFETY: 4-byte-aligned, writable guest memory; the host memory is held by the address space,
     // which the caller borrows for as long as it uses the word
-    Some(unsafe { AtomicU32::from_ptr(host.as_ptr().cast()) })
+    Some(GuestWord::Direct(unsafe {
+        AtomicU32::from_ptr(host.as_ptr().cast())
+    }))
 }
 
 #[cfg(test)]

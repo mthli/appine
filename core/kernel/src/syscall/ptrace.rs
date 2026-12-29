@@ -198,6 +198,10 @@ fn traceme(cx: &mut Cx<'_>) -> SysResult {
     }
     t.tracer = Some(ppid);
     t.cred = Some(tracer);
+    drop(t);
+    if let Some(nt) = cx.task.native.borrow().as_ref() {
+        nt.proc().disable_local_syscalls();
+    }
     Ok(0)
 }
 
@@ -252,6 +256,9 @@ fn attach(cx: &mut Cx<'_>, pid: i32, seize: bool, addr: u64, data: u64) -> SysRe
     }
     if !seize {
         signal::send_to_task(cx.kr(), &task, Signal::STOP, SigInfo::kernel());
+    }
+    if let Some(np) = group.borrow().native_proc.as_ref() {
+        np.disable_local_syscalls();
     }
     // A thread waiting in a group-stop must switch to waiting in a ptrace-stop
     signal::wake(&task);

@@ -1924,8 +1924,9 @@ pub struct Mm {
     /// Per-`128 MiB` high-VA guest segment unified backing `memfd`s (weakly held so each `128 MiB`
     /// mapping unmaps automatically off-BKL once the last `HostRegion` in that segment drops).
     seg_memfds: RefCell<HashMap<u64, std::sync::Weak<SegMemfd>>>,
-    /// Host helper PID when this address space runs under the Native Execution Backend.
-    native_pid: Option<i32>,
+    /// Live host helper TID when this address space runs under the Native Execution Backend
+    /// (tracks a live helper thread even after slot 0 exits via `pthread_exit` / `SYS_exit`).
+    native_tid: Option<Arc<std::sync::atomic::AtomicI32>>,
     /// Lightweight guest metadata & pinned GPU/audio mappings for native processes (keyed by start VA).
     native_maps: BTreeMap<u64, NativeMapEntry>,
     /// Bounded recent `(start, end, unmap_seq)` tombstones recorded by `native_unmap_up_to` so an
@@ -1937,7 +1938,21 @@ pub struct Mm {
     /// another thread's live hold).
     native_ovl_holds: HashMap<u64, Arc<crate::syscall::fast::OvlWritableMapHold>>,
     native_next_hold_id: u64,
+    /// Per-segment `(va_start, file_len, file_off)` for main + interpreter ELFs loaded by Tier 3,
+    /// consumed by `label_image` so `/proc/<pid>/maps` reports exact file offsets and leaves
+    /// anonymous BSS tails unlabeled.
+    native_image_segs: NativeImageSegs,
+    /// Fallback flag set by `mlockall(MCL_CURRENT)` on Tier 3 when an unprivileged host container
+    /// declines `SYS_mlockall` due to host `RLIMIT_MEMLOCK` after guest limits already passed.
+    pub(crate) native_all_locked: bool,
 }
+
+type NativeImageSegs = (Vec<(u64, u64, u64)>, Vec<(u64, u64, u64)>);
+
+pub(crate) const NATIVE_MAP_NO_EXEC: u8 = 1 << 0;
+pub(crate) const NATIVE_MAP_NO_WRITE: u8 = 1 << 1;
+pub(crate) const NATIVE_MAP_WRITABLE_SHARED: u8 = 1 << 2;
+pub(crate) const NATIVE_MAP_SHMEM: u8 = 1 << 3;
 
 /// Metadata for a guest-visible file/memfd/GPU/image mapping in a native helper process.
 /// Keeps `pinned` (`Arc<dyn Mapping>`) alive until `munmap` or address space teardown, and
@@ -1950,6 +1965,15 @@ pub(crate) struct NativeMapEntry {
     pub ino: u64,
     pub map_seq: u64,
     pub pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+    /// `(host_st_dev, host_st_ino)` for `MAP_SHARED` file/memfd/SysV-shm mappings so `futex_key`
+    /// matches across read-only/read-write aliases and peer processes.
+    pub shared_file_id: Option<(u64, u64)>,
+    /// System V shared memory attachment `(ShmKey, attach_base)` for `shmdt` / `shm_attachments`.
+    pub shm: Option<(crate::ipc::ShmKey, u64)>,
+    /// `NATIVE_MAP_*` bitmask for `smaps` VmFlags, `writably_maps`, and `RssShmem` classification.
+    pub flags: u8,
+    /// Mount hosting the mapped file (for `umount2` busy checks and `MS_RDONLY` remount checks).
+    pub mnt: Option<crate::vfs::MountId>,
 }
 
 struct ArenaCowInterval {
@@ -2052,11 +2076,13 @@ impl Mm {
             parent_fork_stats: None,
             has_private_file_memfds: false,
             seg_memfds: RefCell::new(HashMap::new()),
-            native_pid: None,
+            native_tid: None,
             native_maps: BTreeMap::new(),
             native_unmap_tombstones: std::collections::VecDeque::new(),
             native_ovl_holds: HashMap::new(),
             native_next_hold_id: 0,
+            native_image_segs: (Vec::new(), Vec::new()),
+            native_all_locked: false,
         }
     }
 
@@ -2070,20 +2096,26 @@ impl Mm {
     }
 
     /// Marks this address space as backed by native helper process `host_pid`.
+    #[cfg(test)]
     pub(crate) fn set_native(&mut self, host_pid: i32) {
-        self.native_pid = Some(host_pid);
+        self.native_tid = Some(Arc::new(std::sync::atomic::AtomicI32::new(host_pid)));
     }
 
-    /// Host helper PID when this address space runs natively.
+    /// Binds this address space to a `NativeProc`'s shared live-TID atomic.
+    pub(crate) fn set_native_tid(&mut self, tid: Arc<std::sync::atomic::AtomicI32>) {
+        self.native_tid = Some(tid);
+    }
+
+    /// Live host helper TID when this address space runs natively.
     #[inline]
     pub(crate) fn native_pid(&self) -> Option<i32> {
-        self.native_pid
+        self.native_tid.as_ref().map(|a| a.load(Ordering::Acquire))
     }
 
     /// Whether this address space runs under the Native Execution Backend.
     #[inline]
     pub(crate) fn is_native(&self) -> bool {
-        self.native_pid.is_some()
+        self.native_tid.is_some()
     }
 
     /// Allocates a unique monotonic `hold_id` (`>= 1`) and stores `hold` until the native helper
@@ -2180,6 +2212,26 @@ impl Mm {
         pinned: Option<Arc<dyn crate::gpu::Mapping>>,
         map_seq: u64,
     ) {
+        self.native_record_map_full(
+            start, len, offset, name, ino, pinned, map_seq, None, None, 0, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn native_record_map_full(
+        &mut self,
+        start: u64,
+        len: u64,
+        offset: u64,
+        name: Option<Vec<u8>>,
+        ino: u64,
+        pinned: Option<Arc<dyn crate::gpu::Mapping>>,
+        map_seq: u64,
+        shared_file_id: Option<(u64, u64)>,
+        shm: Option<(crate::ipc::ShmKey, u64)>,
+        flags: u8,
+        mnt: Option<crate::vfs::MountId>,
+    ) {
         let Some(end) = start.checked_add(len) else {
             return;
         };
@@ -2196,6 +2248,10 @@ impl Mm {
                 ino,
                 map_seq,
                 pinned,
+                shared_file_id,
+                shm,
+                flags,
+                mnt,
             },
         );
     }
@@ -2313,6 +2369,9 @@ impl Mm {
                         cloned.offset = cloned.offset.saturating_add(old - s);
                         cloned.map_seq = remap_seq;
                         cloned.end = new_end;
+                        if let Some((key, _)) = cloned.shm {
+                            cloned.shm = Some((key, new_addr));
+                        }
                         cloned
                     })
                 });
@@ -2394,12 +2453,26 @@ impl Mm {
         spawned: &crate::native::SpawnedNative,
     ) -> (Mm, crate::loader::Image) {
         let mut mm = Mm::new();
-        mm.set_native(spawned.host_pid);
+        mm.set_native_tid(spawned.proc.live_host_tid());
+        let host_page = crate::native::host_page_size();
+        mm.brk_start = spawned
+            .main_range
+            .1
+            .checked_next_multiple_of(host_page)
+            .unwrap_or(spawned.main_range.1);
+        mm.brk = mm.brk_start;
+        mm.start_stack = spawned.sp;
         mm.code = spawned.code;
         mm.data = spawned.data;
         mm.args = spawned.args_range;
         mm.env = spawned.env_range;
         mm.auxv = spawned.auxv.clone();
+        mm.vdso = spawned.vdso_base;
+        mm.vdso_svc = spawned.vdso_base != 0;
+        mm.native_image_segs = (
+            spawned.main_file_segs.clone(),
+            spawned.interp_file_segs.clone(),
+        );
         mm.native_record_map(
             crate::native::STACK_TOP - crate::native::STACK_SIZE,
             crate::native::STACK_SIZE,
@@ -2408,6 +2481,26 @@ impl Mm {
             0,
             None,
         );
+        if spawned.vvar_len > 0 {
+            mm.native_record_map(
+                spawned.vvar_base,
+                spawned.vvar_len,
+                0,
+                Some(b"[vvar]".to_vec()),
+                0,
+                None,
+            );
+        }
+        if spawned.vdso_len > 0 {
+            mm.native_record_map(
+                spawned.vdso_base,
+                spawned.vdso_len,
+                0,
+                Some(b"[vdso]".to_vec()),
+                0,
+                None,
+            );
+        }
         let image = crate::loader::Image {
             entry: spawned.entry,
             sp: spawned.sp,
@@ -2418,22 +2511,34 @@ impl Mm {
         (mm, image)
     }
 
+    /// Takes the per-segment `(va_start, file_len, file_off)` lists for the main and interpreter
+    /// ELFs loaded by Tier 3 (consumed once by `syscall::label_image`).
+    pub(crate) fn take_native_image_segs(&mut self) -> NativeImageSegs {
+        std::mem::take(&mut self.native_image_segs)
+    }
+
     /// Creates a forked native-execution `Mm` inheriting VMA metadata, pinned mappings, and
     /// layout metadata from `self`.
-    pub(crate) fn fork_native(&self, child_host_pid: i32) -> Mm {
+    pub(crate) fn fork_native(&self, child_live_tid: Arc<std::sync::atomic::AtomicI32>) -> Mm {
         let mut child = Mm::new();
-        child.set_native(child_host_pid);
+        child.set_native_tid(child_live_tid);
         child.native_maps = self.native_maps.clone();
         child.native_unmap_tombstones = self.native_unmap_tombstones.clone();
         child.native_ovl_holds = self.native_ovl_holds.clone();
         child.native_next_hold_id = self.native_next_hold_id;
         child.brk_start = self.brk_start;
         child.brk = self.brk;
+        child.start_stack = self.start_stack;
         child.code = self.code;
         child.data = self.data;
         child.args = self.args;
         child.env = self.env;
         child.auxv = self.auxv.clone();
+        child.vdso = self.vdso;
+        child.vdso_svc = self.vdso_svc;
+        child.membarrier = self.membarrier;
+        child.mdwe = self.inherited_mdwe();
+        child.memory_merge = self.memory_merge;
         child.exe = self.exe;
         child.exe_open = self.exe_open.clone();
         child
@@ -2750,6 +2855,11 @@ impl Mm {
                 out.insert(m.0);
             }
         }
+        for e in self.native_maps.values() {
+            if let Some(m) = e.mnt {
+                out.insert(m);
+            }
+        }
     }
 
     /// Inserts the store inode numbers of file-backed VMAs in this address space into `out`
@@ -2758,6 +2868,11 @@ impl Mm {
         for v in self.vmas.values() {
             if v.ino != 0 && v.fill.is_none() {
                 out.insert(v.ino);
+            }
+        }
+        for e in self.native_maps.values() {
+            if e.ino != 0 {
+                out.insert(e.ino);
             }
         }
     }
@@ -2779,12 +2894,28 @@ impl Mm {
                 store_out.push((m.0, v.ino));
             }
         }
+        for e in self.native_maps.values() {
+            if let Some(m) = e.mnt
+                && e.ino != 0
+            {
+                store_out.push((m, e.ino));
+            }
+        }
     }
 
     /// Whether any non-FUSE file-backed VMA in this address space maps store inode `ino`.
     pub fn maps_ino(&self, ino: u64) -> bool {
         if ino == 0 {
             return false;
+        }
+        if self.is_native() {
+            if self.exe == Some(ino) {
+                return true;
+            }
+            return self
+                .native_maps
+                .values()
+                .any(|e| e.ino == ino && crate::vfs::fuse::id_of(e.ino).is_none());
         }
         if is_ephemeral_ino(ino) {
             return self.ephemeral_inos.contains(ino);
@@ -2801,6 +2932,26 @@ impl Mm {
         mut done: impl FnMut(u64) -> bool,
     ) -> bool {
         if min_ino > max_ino {
+            return false;
+        }
+        if self.is_native() {
+            if let Some(exe) = self.exe
+                && exe >= min_ino
+                && exe <= max_ino
+                && crate::vfs::fuse::id_of(exe).is_none()
+                && done(exe)
+            {
+                return true;
+            }
+            for e in self.native_maps.values() {
+                if e.ino >= min_ino
+                    && e.ino <= max_ino
+                    && crate::vfs::fuse::id_of(e.ino).is_none()
+                    && done(e.ino)
+                {
+                    return true;
+                }
+            }
             return false;
         }
         if is_ephemeral_ino(min_ino) && is_ephemeral_ino(max_ino) {
@@ -6239,7 +6390,7 @@ impl Mm {
     /// with `CAP_IPC_LOCK`) when the grows-down VMA is locked (`VM_LOCKED`, Linux's
     /// `acct_stack_growth`).
     pub fn grow_down_limited(&mut self, addr: u64, limit: u64, memlock_limit: u64) -> bool {
-        if self.native_pid.is_some() {
+        if self.is_native() {
             return false;
         }
         let page = addr & !(PAGE_SIZE - 1);
@@ -6371,7 +6522,7 @@ impl Mm {
         limit: u64,
         memlock_limit: u64,
     ) -> bool {
-        if self.native_pid.is_some() {
+        if self.is_native() {
             return false;
         }
         let end = addr.saturating_add(len as u64);
@@ -6399,6 +6550,9 @@ impl Mm {
 
     /// Whether some mapping ends above a guest address (Linux's `find_vma` finds one).
     pub fn mapped_above(&self, addr: u64) -> bool {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::proc_maps_has_vma(pid, |s, e| e > addr && s < e);
+        }
         self.vmas
             .iter()
             .next_back()
@@ -6407,6 +6561,9 @@ impl Mm {
 
     /// Whether a guest address falls in some mapping (telling SEGV_MAPERR from SEGV_ACCERR).
     pub fn is_mapped(&self, addr: u64) -> bool {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::proc_maps_has_vma(pid, |s, e| addr >= s && addr < e);
+        }
         self.vmas
             .range(..=addr)
             .next_back()
@@ -6418,7 +6575,10 @@ impl Mm {
     /// Reads from guest memory (like Linux's `copy_from_user`); every page must be readable.
     pub fn read(&self, src: UserSlice, dst: &mut [u8]) -> Result<(), Errno> {
         assert_eq!(src.len, dst.len());
-        if let Some(pid) = self.native_pid {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if let Some(pid) = self.native_pid() {
             return crate::native::vm_read(pid, src.addr, dst);
         }
         self.for_each_page(src.addr, src.len, prot::READ, |host, done, chunk| unsafe {
@@ -6426,11 +6586,22 @@ impl Mm {
         })
     }
 
+    /// Reads the longest readable leading prefix of `src` into `dst` (used by `write` / `pwritev`
+    /// on Tier 3 after a full-chunk `EFAULT` so valid pages preceding an unmapped/truncated page
+    /// are still written, matching Linux's page-by-page `copy_from_user`).
+    pub fn read_partial(&self, src: UserSlice, dst: &mut [u8]) -> usize {
+        assert_eq!(src.len, dst.len());
+        if let Some(pid) = self.native_pid() {
+            return crate::native::vm_read_partial(pid, src.addr, dst);
+        }
+        0
+    }
+
     /// Reads guest memory for a debugger (Linux's FOLL_FORCE). Guest access permissions and
     /// page-table entries stay untouched, including for CoW loans hidden by PROT_NONE.
     pub(crate) fn read_force(&mut self, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
-        if let Some(pid) = self.native_pid {
-            return crate::native::vm_read(pid, addr, dst);
+        if let Some(pid) = self.native_pid() {
+            return crate::native::vm_read_force(pid, addr, dst);
         }
         let mut done = 0;
         while done < dst.len() {
@@ -6480,7 +6651,10 @@ impl Mm {
     /// Writes to guest memory (like Linux's `copy_to_user`); every page must be writable.
     pub fn write(&self, dst: UserSlice, data: &[u8]) -> Result<(), Errno> {
         assert_eq!(dst.len, data.len());
-        if let Some(pid) = self.native_pid {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if let Some(pid) = self.native_pid() {
             return crate::native::vm_write(pid, dst.addr, data);
         }
         self.for_each_page(dst.addr, dst.len, prot::WRITE, |host, done, chunk| unsafe {
@@ -6659,7 +6833,7 @@ impl Mm {
     /// When `write` is false (host `pwrite` reading from guest memory), it stops before any
     /// `cow.borrowed` page so an owner's concurrent CoW recall cannot overwrite pinned bytes.
     pub(crate) fn pin_io(&self, addr: u64, len: usize, write: bool) -> PinnedRange {
-        if self.native_pid.is_some() {
+        if self.is_native() {
             return PinnedRange {
                 io: PinnedIo::new(write),
                 len: 0,
@@ -6791,7 +6965,7 @@ impl Mm {
         buf: &mut [u8],
         max: usize,
     ) -> Result<Option<usize>, Errno> {
-        if let Some(pid) = self.native_pid {
+        if let Some(pid) = self.native_pid() {
             return crate::native::vm_read_cstr_into(pid, addr, buf, max);
         }
         let cap = buf.len().min(max);
@@ -6831,7 +7005,7 @@ impl Mm {
     /// Reads a NUL-terminated string (without the NUL), at most `max` bytes; ENAMETOOLONG if
     /// longer.
     pub fn read_cstr(&self, addr: u64, max: usize) -> Result<Vec<u8>, Errno> {
-        if let Some(pid) = self.native_pid {
+        if let Some(pid) = self.native_pid() {
             return crate::native::vm_read_cstr(pid, addr, max);
         }
         let mut out = Vec::new();
@@ -6864,7 +7038,7 @@ impl Mm {
     /// memory is found by VMA: `PROT_NONE` pages are not in the page table. The part of a file
     /// mapping past the end of the file cannot be written.
     pub(crate) fn write_kernel(&mut self, addr: u64, data: &[u8]) -> Result<(), Errno> {
-        if let Some(pid) = self.native_pid {
+        if let Some(pid) = self.native_pid() {
             return crate::native::vm_write(pid, addr, data);
         }
         // Write the VMA's own host memory directly: copy-on-write pages are first replaced by our
@@ -7014,8 +7188,8 @@ impl Mm {
         data: &[u8],
         current: &Arc<TaskSync>,
     ) -> Result<(), Errno> {
-        if let Some(pid) = self.native_pid {
-            return crate::native::vm_write(pid, addr, data);
+        if let Some(pid) = self.native_pid() {
+            return crate::native::vm_write_force(pid, addr, data);
         }
         let end = addr.checked_add(data.len() as u64).ok_or(Errno::EFAULT)?;
         let mut cur = addr;
@@ -7047,6 +7221,37 @@ impl Mm {
     /// offset, which every process mapping them sees alike.
     pub fn futex_key(&self, addr: u64, private: bool) -> Option<crate::futex::Key> {
         use crate::futex::Key;
+        if let Some(pid) = self.native_pid() {
+            if private {
+                return (addr.checked_add(4)? <= crate::native::GUEST_VA_LIMIT).then_some(
+                    Key::Private {
+                        mm: self.id,
+                        addr,
+                        shared: false,
+                    },
+                );
+            }
+            // Non-private futex on a native process: verify the word is readable in the helper
+            // (so unmapped addresses return EFAULT) and key shared file/memfd/SysV-shm aliases by
+            // `(dev, ino, offset)` when recorded in `native_maps`.
+            let mut probe = [0u8; 4];
+            crate::native::vm_read(pid, addr, &mut probe).ok()?;
+            if let Some((&start, e)) = self.native_maps.range(..=addr).next_back()
+                && addr < e.end
+                && let Some((dev, ino)) = e.shared_file_id
+            {
+                return Some(Key::File {
+                    dev,
+                    ino,
+                    offset: e.offset + (addr - start),
+                });
+            }
+            return Some(Key::Private {
+                mm: self.id,
+                addr,
+                shared: true,
+            });
+        }
         if private {
             return (addr.checked_add(4)? <= 1 << VA_BITS).then_some(Key::Private {
                 mm: self.id,
@@ -8600,12 +8805,43 @@ impl Mm {
         Ok(id)
     }
 
+    /// Detaches a native System V shared memory mapping starting at `addr`, returning
+    /// `(shm_key, total_len)` so the caller can issue `ACT_UNMAP` to the helper.
+    pub(crate) fn native_detach_shm(
+        &mut self,
+        addr: u64,
+    ) -> Result<(crate::ipc::ShmKey, u64), Errno> {
+        let id = self
+            .native_maps
+            .get(&addr)
+            .and_then(|e| e.shm)
+            .filter(|&(_, base)| base == addr)
+            .map(|(id, _)| id)
+            .ok_or(Errno::EINVAL)?;
+        let parts: Vec<(u64, u64)> = self
+            .native_maps
+            .range(addr..)
+            .take_while(|(_, e)| e.shm == Some((id, addr)))
+            .map(|(&s, e)| (s, e.end))
+            .collect();
+        let end = parts.last().map_or(addr, |&(_, e)| e);
+        for (s, _) in parts {
+            self.native_maps.remove(&s);
+        }
+        Ok((id, end.saturating_sub(addr)))
+    }
+
     /// How many times shared memory segment `id` is attached in this address space.
     pub fn shm_attachments(&self, id: crate::ipc::ShmKey) -> usize {
         let mut bases: Vec<u64> = self
             .vmas
             .values()
             .filter_map(|v| v.shm.filter(|&(i, _)| i == id).map(|(_, b)| b))
+            .chain(
+                self.native_maps
+                    .values()
+                    .filter_map(|e| e.shm.filter(|&(i, _)| i == id).map(|(_, b)| b)),
+            )
             .collect();
         bases.sort_unstable();
         bases.dedup();
@@ -9823,6 +10059,11 @@ impl Mm {
     /// mappings are left alone: the former's translations would have to be invalidated (the vDSO
     /// among them), the latter hold nothing.
     pub fn release(&mut self) {
+        if let Some(pid) = self.native_pid() {
+            crate::native::release_proc_memory(pid);
+            self.native_ovl_holds.clear();
+            return;
+        }
         self.native_maps.clear();
         self.native_unmap_tombstones.clear();
         self.native_ovl_holds.clear();
@@ -10095,6 +10336,13 @@ impl Mm {
     /// Bytes already locked in `[addr, addr + len)` (mlock counts only the newly locked part).
     pub fn locked_in(&self, addr: u64, len: u64) -> u64 {
         let end = addr.saturating_add(len);
+        if let Some(pid) = self.native_pid() {
+            return crate::native::parse_proc_smaps(pid, self)
+                .into_iter()
+                .filter(|e| e.locked && e.start < end && e.end > addr)
+                .map(|e| e.end.min(end).saturating_sub(e.start.max(addr)))
+                .sum();
+        }
         self.vmas
             .iter()
             .filter(|&(&s, v)| v.locked && s < end && s + v.len > addr)
@@ -10104,6 +10352,17 @@ impl Mm {
 
     /// Bytes locked (VmLck in `/proc/<pid>/status`, `RLIMIT_MEMLOCK`).
     pub fn locked_bytes(&self) -> u64 {
+        if let Some(pid) = self.native_pid() {
+            let host_locked: u64 = crate::native::parse_proc_smaps(pid, self)
+                .into_iter()
+                .filter(|e| e.locked)
+                .map(|e| e.end.saturating_sub(e.start))
+                .sum();
+            if host_locked > 0 || !self.native_all_locked {
+                return host_locked;
+            }
+            return self.size();
+        }
         self.vmas.values().filter(|v| v.locked).map(|v| v.len).sum()
     }
 
@@ -10114,6 +10373,11 @@ impl Mm {
 
     /// Whether the mapping containing `addr` is locked.
     pub fn is_locked_at(&self, addr: u64) -> bool {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::parse_proc_smaps(pid, self)
+                .into_iter()
+                .any(|e| e.locked && addr >= e.start && addr < e.end);
+        }
         self.vmas
             .range(..=addr)
             .next_back()
@@ -10654,6 +10918,7 @@ impl Mm {
         child.membarrier = self.membarrier;
         child.mdwe = self.inherited_mdwe();
         child.memory_merge = self.memory_merge;
+        child.memory_merge = self.memory_merge;
         child.auxv = self.auxv.clone();
         child.exe = self.exe;
         child.exe_open = self.exe_open.clone();
@@ -11022,6 +11287,11 @@ impl Mm {
     /// Whether a shared mapping that can get write permission points at host file (`dev`, `ino`)
     /// (checked before a memfd gets `F_SEAL_WRITE`).
     pub fn writably_maps(&self, dev: u64, ino: u64) -> bool {
+        if self.is_native() {
+            return self.native_maps.values().any(|e| {
+                (e.flags & NATIVE_MAP_WRITABLE_SHARED) != 0 && e.shared_file_id == Some((dev, ino))
+            });
+        }
         self.vmas.values().any(|v| {
             v.backing == Backing::Shared
                 && v.may_write
@@ -11032,6 +11302,12 @@ impl Mm {
     /// Whether some mapping points at host file (`dev`, `ino`) (checked before a file's data is
     /// replaced by another file's, `syscall::fs::clone_range`).
     pub fn maps_file(&self, dev: u64, ino: u64) -> bool {
+        if self.is_native() {
+            return self
+                .native_maps
+                .values()
+                .any(|e| e.shared_file_id == Some((dev, ino)));
+        }
         self.vmas
             .values()
             .any(|v| v.file_id.is_some_and(|(d, i, _)| (d, i) == (dev, ino)))
@@ -11212,6 +11488,31 @@ impl Mm {
     /// mmap is separate host memory, VMAs cannot be merged, and python has hundreds after running
     /// for a while.
     pub fn regions(&self) -> Vec<Region> {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::parse_proc_smaps(pid, self)
+                .into_iter()
+                .map(|e| Region {
+                    start: e.start,
+                    end: e.end,
+                    prot: e.prot,
+                    shared: e.shared,
+                    mergeable: e.mergeable,
+                    name: e.name.map(Rc::from),
+                    file: (e.ino != 0).then_some((e.offset, e.ino)),
+                    locked: e.locked,
+                    may_write: e.may_write,
+                    may_exec: e.may_exec,
+                    dontdump: e.dontdump,
+                    wipeonfork: e.wipeonfork,
+                    dontfork: e.dontfork,
+                    growsdown: e.growsdown,
+                    sealed: e.sealed,
+                    droppable: e.droppable,
+                    accounted: e.accounted,
+                    noreserve: e.noreserve,
+                })
+                .collect();
+        }
         let stack = self.stack_range();
         let vdso = self.vdso_range();
         let mut out: Vec<Region> = Vec::new();
@@ -11463,8 +11764,14 @@ impl Mm {
         start: u64,
         end: u64,
     ) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let mut native_iter = self
+            .native_pid()
+            .map(|pid| crate::native::proc_maps_ranges(pid, start, end).into_iter());
         let mut cursor = start;
         std::iter::from_fn(move || {
+            if let Some(it) = native_iter.as_mut() {
+                return it.next();
+            }
             if cursor >= end {
                 return None;
             }
@@ -11479,6 +11786,9 @@ impl Mm {
     /// page or shared memory (bit 61), private anonymous page mapped only once (bit 56). Like what
     /// an unprivileged process sees on Linux, no page frame numbers are given.
     pub fn pagemap(&self, addr: u64, pages: usize) -> Vec<u64> {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::read_proc_pagemap(pid, addr, pages);
+        }
         const PRESENT: u64 = 1 << 63;
         const FILE: u64 = 1 << 61;
         const EXCLUSIVE: u64 = 1 << 56;
@@ -11529,6 +11839,12 @@ impl Mm {
 
     /// Total size of the mappings (bytes).
     pub fn size(&self) -> u64 {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::parse_proc_smaps(pid, self)
+                .into_iter()
+                .map(|e| e.end.saturating_sub(e.start))
+                .sum();
+        }
         self.vmas.values().map(|v| v.len).sum()
     }
 
@@ -11655,6 +11971,13 @@ impl Mm {
     /// Bytes in grows-down mappings: the main stack and `MAP_GROWSDOWN` ones (Linux's `stack_vm`,
     /// VmStk).
     pub fn stack_bytes(&self) -> u64 {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::parse_proc_smaps(pid, self)
+                .into_iter()
+                .filter(|e| e.growsdown)
+                .map(|e| e.end.saturating_sub(e.start))
+                .sum();
+        }
         self.vmas
             .values()
             .filter(|v| v.growsdown)
@@ -11675,6 +11998,10 @@ impl Mm {
     ///   per piece of file for a while ([`FileResidency`]), so the code segments of programs and
     ///   libraries need not be checked every time.
     pub fn resident_pages(&self) -> u64 {
+        if let Some(pid) = self.native_pid() {
+            let (anon, file, shmem) = crate::native::proc_rss_split_pages(pid, self);
+            return anon + file + shmem;
+        }
         self.rss_plan().measure()
     }
 
@@ -11683,6 +12010,10 @@ impl Mm {
     /// the usual way a shell spawns), counts only borrowed pages and cached file mappings, without
     /// measuring its own anonymous memory, which holds only the few pages written since fork.
     pub fn peak_resident_pages(&self, fresh: bool) -> u64 {
+        if let Some(pid) = self.native_pid() {
+            let (anon, file, shmem) = crate::native::proc_rss_split_pages(pid, self);
+            return anon + file + shmem;
+        }
         let plan = self.rss_plan();
         if fresh { plan.fixed } else { plan.estimate() }
     }
@@ -11693,6 +12024,9 @@ impl Mm {
     /// mappings as file. Measured the way [`Mm::resident_pages`] measures, merging host-contiguous
     /// spans within each bucket and holding [`FileResidency`]'s lock once for the walk.
     pub fn resident_split(&self) -> (u64, u64, u64) {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::proc_rss_split_pages(pid, self);
+        }
         let mut anon = RssPlan::new(self.cow.borrow().borrowed_pages);
         let mut file = RssPlan::new(0);
         let mut shmem = RssPlan::new(0);
@@ -11763,6 +12097,18 @@ impl Mm {
     /// borrowed pages become spans of the owner's host pages, which the union of the spans counts
     /// once with the owner's own and other borrowers'.
     fn plan(&self, mut counted: Option<&mut std::collections::HashSet<FilePiece>>) -> RssPlan {
+        if let Some(pid) = self.native_pid() {
+            let fixed = if counted.is_some() {
+                crate::native::proc_pss_pages(pid, self)
+            } else {
+                let (anon, file, shmem) = crate::native::proc_rss_split_pages(pid, self);
+                anon + file + shmem
+            };
+            return RssPlan {
+                fixed,
+                spans: Vec::new(),
+            };
+        }
         let mut total = 0;
         let mut spans = Vec::with_capacity(self.vmas.len());
         let cow = self.cow.borrow();
@@ -11830,6 +12176,62 @@ impl Mm {
     /// otherwise only the first page of an ELF file, so a debugger can tell what is mapped.
     pub fn dump_regions(&self, filter: u32) -> Vec<DumpRegion> {
         use dump_filter::*;
+        if let Some(pid) = self.native_pid() {
+            return crate::native::parse_proc_smaps(pid, self)
+                .into_iter()
+                .map(|e| {
+                    let len = e.end.saturating_sub(e.start);
+                    let mut check_elf = false;
+                    let is_file = e.ino != 0;
+                    let size = if self.is_vdso_start(e.start) {
+                        len
+                    } else if e.dontdump {
+                        0
+                    } else if e.shared {
+                        let bit = if e.is_shmem || !is_file {
+                            ANON_SHARED
+                        } else {
+                            MAPPED_SHARED
+                        };
+                        if filter & bit != 0 { len } else { 0 }
+                    } else if !is_file {
+                        if filter & ANON_PRIVATE != 0 && (e.anonymous_kb > 0 || e.rss_kb > 0) {
+                            len
+                        } else {
+                            0
+                        }
+                    } else if (filter & ANON_PRIVATE != 0
+                        && (e.anonymous_kb > 0 || e.prot & prot::WRITE != 0))
+                        || filter & MAPPED_PRIVATE != 0
+                    {
+                        len
+                    } else if filter & ELF_HEADERS != 0
+                        && e.offset == 0
+                        && e.prot & prot::READ != 0
+                        && len >= PAGE_SIZE
+                    {
+                        check_elf = true;
+                        PAGE_SIZE
+                    } else {
+                        0
+                    };
+                    DumpRegion {
+                        start: e.start,
+                        end: e.end,
+                        prot: e.prot,
+                        size,
+                        check_elf,
+                        sparse: !is_file,
+                        file: is_file.then(|| {
+                            (
+                                e.offset,
+                                e.name.map(Rc::from).unwrap_or_else(|| Rc::from(&b""[..])),
+                            )
+                        }),
+                    }
+                })
+                .collect();
+        }
         self.vmas
             .iter()
             .map(|(&s, v)| {
@@ -11896,6 +12298,9 @@ impl Mm {
     /// (the host raises SIGBUS as soon as they are touched) and unreadable pages return false and
     /// leave holes in the core file.
     pub fn dump_page(&self, addr: u64, buf: &mut [u8]) -> bool {
+        if let Some(pid) = self.native_pid() {
+            return crate::native::vm_read_force(pid, addr, buf).is_ok();
+        }
         let Some((&s, v)) = self
             .vmas
             .range(..=addr)
@@ -16042,6 +16447,9 @@ impl Drop for HostRegion {
 #[derive(Clone)]
 pub(crate) struct SharedMemory {
     region: Arc<HostRegion>,
+    /// Dedicated `memfd` backing when created under Tier 3 (`uses_native()`) so native helper
+    /// processes and DBT processes share the exact same physical pages zero-copy.
+    shm_fd: Option<Arc<std::os::fd::OwnedFd>>,
 }
 
 impl SharedMemory {
@@ -16053,8 +16461,52 @@ impl SharedMemory {
 
     /// Creates zeroed memory, using `memfd` backing when `direct_arena` is enabled on a 4 KiB-page
     /// host so attached processes can mirror the segment into their Direct Arena.
+    #[cfg(test)]
     pub fn new_with_arena(len: u64, direct_arena: bool) -> Result<SharedMemory, Errno> {
-        let len = page_up(len).ok_or(Errno::ENOMEM)?;
+        Self::new_with_tier(len, direct_arena, false)
+    }
+
+    /// Creates zeroed memory; under `native` (Tier 3), backs the segment with a dedicated host
+    /// `memfd` mapped `MAP_SHARED` so both native helpers and DBT fallback tasks share it.
+    pub fn new_with_tier(
+        len: u64,
+        direct_arena: bool,
+        native: bool,
+    ) -> Result<SharedMemory, Errno> {
+        let align = if native {
+            crate::native::host_page_size().max(PAGE_SIZE)
+        } else {
+            PAGE_SIZE
+        };
+        let len = len.checked_next_multiple_of(align).ok_or(Errno::ENOMEM)?;
+        if native {
+            use std::os::fd::AsRawFd;
+            let host_len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
+            let fd = appine_hal::memfd(c"appine-sysv-shm").map_err(Errno)?;
+            libc::off_t::try_from(len).map_err(|_| Errno::ENOMEM)?;
+            fd.set_len(len)
+                .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::ENOMEM)))?;
+            let mapped =
+                appine_hal::map_file(fd.as_raw_fd(), 0, host_len, true, true).map_err(Errno)?;
+            let region = Arc::new(HostRegion {
+                return_to: None,
+                base: mapped.base,
+                len: mapped.len,
+                anonymous: None,
+                used_start: AtomicUsize::new(0),
+                used_end: AtomicUsize::new(mapped.len),
+                io_write_pins: AtomicU32::new(0),
+                memfd_written: AtomicBool::new(false),
+                reserved: false,
+                foreign: false,
+                gpu: None,
+                arena_backing: None,
+            });
+            return Ok(SharedMemory {
+                region,
+                shm_fd: Some(Arc::new(fd.into())),
+            });
+        }
         let (region, _) = if direct_arena
             && direct_arena::host_page_eligible()
             && let Ok(host_len) = usize::try_from(len)
@@ -16065,12 +16517,21 @@ impl SharedMemory {
         } else {
             Mm::new_anonymous(len, true)?
         };
-        Ok(SharedMemory { region })
+        Ok(SharedMemory {
+            region,
+            shm_fd: None,
+        })
     }
 
     /// Length (a multiple of the page size).
     pub fn len(&self) -> u64 {
         self.region.len as u64
+    }
+
+    /// Backing `memfd` for Tier 3 zero-copy `shmat`.
+    pub(crate) fn shm_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.shm_fd.as_ref().map(|f| f.as_raw_fd())
     }
 }
 

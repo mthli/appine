@@ -318,6 +318,11 @@ pub(crate) struct Task {
     pub cpu_base: Cell<(u64, u64)>,
     /// The CPU time last reported ([`Task::cpu`]): neither user nor kernel time goes below it.
     cpu_prev: Cell<CpuTime>,
+    /// Accumulated `(total_ns, sys_ns)` from previous native helper threads before `execve`
+    /// replaced this thread's helper process (or final snapshot before helper exit).
+    native_cpu_offset: Cell<(u64, u64)>,
+    /// True once `snapshot_native_cpu_for_exit` captured the exiting helper's final CPU time.
+    native_cpu_frozen: Cell<bool>,
     /// The host thread's voluntary and involuntary context-switch counts when the thread started
     /// (host threads are reused): `/proc/<pid>/status` reports those since then.
     pub ctxt_base: Cell<(u64, u64)>,
@@ -494,6 +499,8 @@ impl Task {
             clock: Cell::new(None),
             cpu_base: Cell::new((0, 0)),
             cpu_prev: Cell::new(CpuTime::default()),
+            native_cpu_offset: Cell::new((0, 0)),
+            native_cpu_frozen: Cell::new(false),
             ctxt_base: Cell::new((0, 0)),
             host_tid: Cell::new(0),
             trace: RefCell::default(),
@@ -550,9 +557,41 @@ impl Task {
         self.sleeping.load(Ordering::Relaxed) && !self.event.is_signaled()
     }
 
+    /// Preserves the current native helper thread's accumulated `(total_ns, sys_ns)` before
+    /// `execve` terminates the old helper and switches to a new helper or DBT.
+    pub fn snapshot_native_cpu(&self) {
+        self.native_cpu_offset.set(self.native_cpu_pair());
+        self.native_cpu_frozen.set(false);
+    }
+
+    /// Captures the exiting native helper thread's final CPU time while the helper is still alive
+    /// waiting for `ACT_EXIT_THREAD`/`ACT_EXIT_GROUP`, so `task::exit` and `wait4` rusage never
+    /// lose the thread's helper CPU time after the helper exits.
+    pub fn snapshot_native_cpu_for_exit(&self) {
+        if self.native_exec.get() && !self.native_cpu_frozen.get() {
+            self.native_cpu_offset.set(self.native_cpu_pair());
+            self.native_cpu_frozen.set(true);
+        }
+    }
+
+    fn native_cpu_pair(&self) -> (u64, u64) {
+        let (ot, os) = self.native_cpu_offset.get();
+        if self.native_exec.get() && !self.native_cpu_frozen.get() {
+            let (hpid, htid) = self.sync.native_ids();
+            let (ht, hs) = crate::native::helper_thread_cpu_ns(hpid, htid);
+            (ot.saturating_add(ht), os.saturating_add(hs))
+        } else {
+            (ot, os)
+        }
+    }
+
     /// [`Task::cpu`] called by the thread itself: the kernel-mode time comes from getrusage, with
     /// no need to read /proc (which used to take a fifth of thread exit).
     pub fn cpu_self(&self) -> CpuTime {
+        if self.native_exec.get() || self.native_cpu_frozen.get() {
+            let (total_ns, sys_ns) = self.native_cpu_pair();
+            return self.cpu_adjust(total_ns, sys_ns);
+        }
         let total_ns = self.cpu_ns();
         let sys_ns = appine_hal::thread_system_ns_self().saturating_sub(self.cpu_base.get().1);
         self.cpu_adjust(total_ns, sys_ns)
@@ -562,6 +601,10 @@ impl Task {
     /// spends working for this host thread (forwarded I/O, page faults and so on). What the kernel
     /// layer itself does in host user mode is not counted, so it is an underestimate.
     pub fn cpu(&self) -> CpuTime {
+        if self.native_exec.get() || self.native_cpu_frozen.get() {
+            let (total_ns, sys_ns) = self.native_cpu_pair();
+            return self.cpu_adjust(total_ns, sys_ns);
+        }
         let total_ns = self.cpu_ns();
         let sys_ns = appine_hal::thread_system_ns(self.host_tid.get())
             .unwrap_or(0)
@@ -571,7 +614,13 @@ impl Task {
 
     /// The CPU time the thread has used (nanoseconds), counted by the host thread's CPU time.
     pub fn cpu_ns(&self) -> u64 {
-        self.host_cpu_ns().saturating_sub(self.cpu_base.get().0)
+        if self.native_exec.get() || self.native_cpu_frozen.get() {
+            return self.native_cpu_pair().0;
+        }
+        let (ot, _) = self.native_cpu_offset.get();
+        self.host_cpu_ns()
+            .saturating_sub(self.cpu_base.get().0)
+            .saturating_add(ot)
     }
 
     /// The CPU time the host thread has used in total (nanoseconds).
@@ -1486,11 +1535,14 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
     // Keep the thread's `NativeThread` outside the BKL scope so any final `NativeProc::drop`
     // (including `waitpid` on direct helper children) runs only after the BKL is released, while
     // every BKL-owned `Rc` (`task`, `group`, `vfs`, `CURRENT`) is guaranteed to drop before `k`.
-    let exiting_native;
+    let mut exiting_native;
     {
         let pc = state.pc;
         let mut k = shared.lock();
         exiting_native = task.native.borrow_mut().take();
+        if let Some(nt) = exiting_native.as_mut() {
+            nt.release_for_exit();
+        }
         let (tid, tgid) = (task.tid.get(), task.tgid);
         let group = task.state.borrow().group.clone();
         let vfs = task.state.borrow().vfs.clone();
@@ -1748,11 +1800,11 @@ pub(crate) fn release_mm(
 ) {
     let (head, _) = task.robust_list.replace((0, 0));
     let addr = std::mem::take(&mut st.clear_child_tid);
-    if !st.mm.borrow().is_native() {
+    if head != 0 || addr != 0 {
         // The lock records the tid the thread itself sees (in its pid namespace)
         let tid = st.group.borrow().pid_ns.vnr(task.tid.get()).unwrap_or(0);
         let mut futexes = shared.futexes();
-        crate::futex::exit_robust_list(&mut futexes, &st.mm.borrow(), head, tid as u32);
+        let _ = crate::futex::exit_robust_list(&mut futexes, &st.mm.borrow(), head, tid as u32);
         {
             let mm = st.mm.borrow();
             // As in Linux's mm_release, no notification is needed when nobody else uses the address

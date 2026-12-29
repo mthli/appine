@@ -47,6 +47,7 @@
 #define RPC_MAP_DONE            7u
 #define RPC_UNMAP_NOTIFY        8u
 #define RPC_RELEASE_HOLD        9u
+#define RPC_MREMAP_NOTIFY       10u
 
 /* Host -> Guest actions */
 #define ACT_RESUME              1u
@@ -58,6 +59,16 @@
 #define ACT_FORK_PROC           7u
 #define ACT_DELIVER_SIG         8u
 #define ACT_SIGRETURN           9u
+#define ACT_UNMAP               10u
+#define ACT_MLOCK_OP            11u
+
+/* NativeShmHeader.hdr_flags bitmask (offset 52) */
+#define HDR_FLAG_NO_LOCAL_SYSCALLS (1u << 0) /* ptrace / guest seccomp active: route syscalls to kernel */
+#define HDR_FLAG_TIME_NS_OFFSETS   (1u << 1) /* non-zero monotonic/boottime time-ns offsets active */
+#define HDR_FLAG_KERNEL_FUTEX      (1u << 2) /* futex2 / PI futex used: share kernel futex wait queue */
+#define HDR_FLAG_READ_IMPLIES_EXEC (1u << 3) /* personality READ_IMPLIES_EXEC active */
+#define HDR_FLAG_MDWE              (1u << 4) /* PR_SET_MDWE REFUSE_EXEC_GAIN active */
+#define HDR_FLAG_MCL_FUTURE        (1u << 5) /* mlockall(MCL_FUTURE) active: check RLIMIT_MEMLOCK in kernel */
 
 /* ACT_MAP_FD flag bits encoded in aux_u32 high bits (low 3 bits = prot) */
 #define MAP_FD_FLAG_PINNED      (1u << 8)
@@ -65,6 +76,7 @@
 #define MAP_FD_FLAG_NO_REWRITE  (1u << 10)
 #define MAP_FD_FLAG_EXEC_MEMFD  (1u << 11)
 #define MAP_FD_FLAG_NO_WRITE    (1u << 12)
+#define MAP_FD_FLAG_NO_EXEC     (1u << 13)
 
 /* ACT_RESUME aux_u32 flag bits for RPC_FORK_DONE child (clone without CLONE_VM) */
 #define FORK_RESUME_SET_SP      (1u << 0)
@@ -74,6 +86,8 @@
 #define BOOT_GO_FLAG_FAST_SVC    (1u << 0)
 #define BOOT_MAP_FLAG_DIRECT     (1u << 1)
 #define BOOT_MAP_FLAG_EXEC_MEMFD (1u << 2)
+#define BOOT_MAP_FLAG_VVAR       (1u << 3)
+#define BOOT_MAP_FLAG_VDSO       (1u << 4)
 
 /* Bootstrap commands over ctrl_sock (before seccomp is armed) */
 #define BOOT_CMD_MAP_SEG        1u
@@ -127,7 +141,7 @@ struct NativeShmHeader {
     uint32_t ctrl_rx_seq;    /* offset 40..44: incremented after each runtime recv_ctrl */
     uint32_t ctrl_rx_wait;   /* offset 44..48: 1 while host waits on ctrl_rx_seq */
     uint32_t memfd_exec_blocked; /* offset 48..52: 1 if host SELinux denied memfd PROT_EXEC */
-    uint32_t _pad_hdr;       /* offset 52..56 */
+    uint32_t hdr_flags;      /* offset 52..56: HDR_FLAG_* bitmask */
     uint32_t unmap_tx_seq;   /* offset 56..60: incremented under g_mem_lock per tracked unmap RPC */
     uint32_t _pad_hdr2;      /* offset 60..64 */
 };

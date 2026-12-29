@@ -803,16 +803,21 @@ pub(crate) fn host_started(k: &crate::kernel::Kernel, t: &Task, reused: bool) {
 /// policy. `SCHED_IDLE` uses the host's lowest priority. If the host thread has not started
 /// running yet, it is set when it starts.
 fn apply_host(t: &Task) {
-    let tid = t.host_tid.get();
-    if tid == 0 {
-        return;
-    }
     let nice = if t.sched.get().0 & !SCHED_RESET_ON_FORK == SCHED_IDLE {
         19
     } else {
         t.nice.get().max(HOST_NICE_FLOOR)
     };
-    appine_hal::set_thread_nice(tid, nice);
+    let tid = t.host_tid.get();
+    if tid != 0 {
+        appine_hal::set_thread_nice(tid, nice);
+    }
+    if t.native_exec.get() {
+        let (_, ntid) = t.sync.native_ids();
+        if ntid > 0 {
+            appine_hal::set_thread_nice(ntid, nice);
+        }
+    }
 }
 
 /// Sets a guest thread's host thread I/O priority from the guest thread's: RT becomes BE at the

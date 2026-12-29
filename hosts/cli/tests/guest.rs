@@ -1434,6 +1434,326 @@ void _start(void) {
 }
 
 #[test]
+fn tier3_auto_routing_cross_tier_exec_and_max_procs_fallback() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_auto_routing_cross_tier_exec_and_max_procs_fallback: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_auto_max_procs.so");
+    let (_, guest_src_base) = output("tier3_auto_max_procs_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_auto_max_procs_bin");
+    let (_, store_dir) = output("tier3_auto_max_procs_store");
+    let (_, empty_dir) = output("tier3_auto_max_procs_empty");
+    let (_, tar_base) = output("tier3_auto_max_procs_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) static void fail(int code) {
+    sc6(94 /* SYS_exit_group */, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static int streq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static void fmt_dec(long v, char *buf) {
+    char tmp[24];
+    int n = 0;
+    if (v <= 0) {
+        buf[0] = '0';
+        buf[1] = '\0';
+        return;
+    }
+    while (v > 0) {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    for (int i = 0; i < n; i++) buf[i] = tmp[n - 1 - i];
+    buf[n] = '\0';
+}
+
+static long parse_dec(const char *s) {
+    long v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        s++;
+    }
+    return v;
+}
+
+static int is_native_va(void) {
+    volatile uint64_t sp_anchor = 0;
+    uint64_t pc = (uint64_t)(uintptr_t)&is_native_va;
+    uint64_t sp = (uint64_t)(uintptr_t)&sp_anchor;
+    const uint64_t limit = 0x4000000000ULL;
+    return pc < limit && sp < limit;
+}
+
+static void run_wave(char **envp, int count, int expect_native, int expect_dbt, int err_base) {
+    int rep_pipe[2] = { -1, -1 };
+    int go_pipe[2] = { -1, -1 };
+    if (sc6(59 /* SYS_pipe2 */, (long)rep_pipe, 0, 0, 0, 0, 0) != 0) fail(err_base + 1);
+    if (sc6(59 /* SYS_pipe2 */, (long)go_pipe, 0, 0, 0, 0, 0) != 0) fail(err_base + 2);
+
+    long pids[8];
+    for (int i = 0; i < count; i++) {
+        long child = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (child < 0) fail(err_base + 3);
+        if (child == 0) {
+            sc6(57 /* SYS_close */, rep_pipe[0], 0, 0, 0, 0, 0);
+            sc6(57 /* SYS_close */, go_pipe[1], 0, 0, 0, 0, 0);
+            if (sc6(24 /* SYS_dup3 */, rep_pipe[1], 10, 0, 0, 0, 0) != 10) fail(err_base + 4);
+            if (sc6(24 /* SYS_dup3 */, go_pipe[0], 11, 0, 0, 0, 0) != 11) fail(err_base + 5);
+            sc6(57 /* SYS_close */, rep_pipe[1], 0, 0, 0, 0, 0);
+            sc6(57 /* SYS_close */, go_pipe[0], 0, 0, 0, 0, 0);
+            char *argv_w[3];
+            argv_w[0] = "/heavy_worker";
+            argv_w[1] = "slot_worker";
+            argv_w[2] = 0;
+            sc6(221 /* SYS_execve */, (long)argv_w[0], (long)argv_w, (long)envp, 0, 0, 0);
+            fail(err_base + 6);
+        }
+        pids[i] = child;
+    }
+
+    sc6(57 /* SYS_close */, rep_pipe[1], 0, 0, 0, 0, 0);
+    sc6(57 /* SYS_close */, go_pipe[0], 0, 0, 0, 0, 0);
+
+    int native_cnt = 0;
+    int dbt_cnt = 0;
+    int got = 0;
+    while (got < count) {
+        char c = 0;
+        long r = sc6(63 /* SYS_read */, rep_pipe[0], (long)&c, 1, 0, 0, 0);
+        if (r != 1) fail(err_base + 7);
+        if (c == 'N') native_cnt++;
+        else if (c == 'D') dbt_cnt++;
+        else fail(err_base + 8);
+        got++;
+    }
+
+    sc6(57 /* SYS_close */, go_pipe[1], 0, 0, 0, 0, 0);
+    sc6(57 /* SYS_close */, rep_pipe[0], 0, 0, 0, 0, 0);
+
+    for (int i = 0; i < count; i++) {
+        int status = -1;
+        long w = sc6(260 /* SYS_wait4 */, pids[i], (long)&status, 0, 0, 0, 0);
+        if (w != pids[i] || status != 0) fail(err_base + 9);
+    }
+
+    if (native_cnt != expect_native || dbt_cnt != expect_dbt) {
+        fail(err_base + 10 + native_cnt);
+    }
+}
+
+__attribute__((noreturn)) void _start_c(long *stack) {
+    long argc = stack[0];
+    char **argv = (char **)&stack[1];
+    char **envp = &argv[argc + 1];
+    const char *mode = argc >= 2 ? argv[1] : "root";
+
+    if (streq(mode, "root")) {
+        /* 1. Under APPINE_NATIVE_EXEC=auto, /bin/sh stays in Tier 1 DBT (>= 256 GiB). */
+        if (is_native_va()) fail(10);
+
+        /* 2. Cross-tier parent/child & in-place execve transitions:
+         *    DBT(/bin/sh) -fork+exec-> Native(/heavy_worker)
+         *                 -fork+exec-> DBT(/bin/sh)
+         *                 -exec->      Native(/heavy_worker)
+         *                 -exec->      DBT(/bin/sh) */
+        char pid_buf[24];
+        fmt_dec(sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0), pid_buf);
+        long child = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (child < 0) fail(11);
+        if (child == 0) {
+            char *argv_c[4] = { "/heavy_worker", "from_dbt", pid_buf, 0 };
+            sc6(221 /* SYS_execve */, (long)"/heavy_worker", (long)argv_c, (long)envp, 0, 0, 0);
+            fail(12);
+        }
+        int status = -1;
+        if (sc6(260 /* SYS_wait4 */, child, (long)&status, 0, 0, 0, 0) != child || status != 0) {
+            int code = (status >> 8) & 0xff;
+            fail(code ? code : 13);
+        }
+
+        /* 3. Pool saturation under APPINE_NATIVE_MAX_PROCS=2: 6 concurrent workers yield
+         *    exactly 2 native + 4 DBT fallback without deadlock; immediate wave 2 gets 2/2
+         *    native slots back (zero slot leaks and zero post-wait4 slot lag). */
+        run_wave(envp, 6, 2, 4, 40);
+        run_wave(envp, 2, 2, 0, 70);
+
+        static const char ok[] = "auto_and_max_procs_ok\n";
+        sc6(64 /* SYS_write */, 1, (long)ok, sizeof(ok) - 1, 0, 0, 0);
+        sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
+
+    if (streq(mode, "from_dbt")) {
+        if (!is_native_va()) fail(20);
+        long expected_ppid = argc >= 3 ? parse_dec(argv[2]) : -1;
+        if (sc6(173 /* SYS_getppid */, 0, 0, 0, 0, 0, 0) != expected_ppid) fail(21);
+
+        char pid_buf[24];
+        fmt_dec(sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0), pid_buf);
+        long grand = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (grand < 0) fail(22);
+        if (grand == 0) {
+            char *argv_g[4] = { "/bin/sh", "from_native", pid_buf, 0 };
+            sc6(221 /* SYS_execve */, (long)"/bin/sh", (long)argv_g, (long)envp, 0, 0, 0);
+            fail(23);
+        }
+        int status = -1;
+        if (sc6(260 /* SYS_wait4 */, grand, (long)&status, 0, 0, 0, 0) != grand || status != 0) {
+            int code = (status >> 8) & 0xff;
+            fail(code ? code : 24);
+        }
+        sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
+
+    if (streq(mode, "from_native")) {
+        if (is_native_va()) fail(25);
+        long expected_ppid = argc >= 3 ? parse_dec(argv[2]) : -1;
+        if (sc6(173 /* SYS_getppid */, 0, 0, 0, 0, 0, 0) != expected_ppid) fail(26);
+
+        char pid_buf[24];
+        fmt_dec(sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0), pid_buf);
+        char *argv_n[4] = { "/heavy_worker", "inplace_to_native", pid_buf, 0 };
+        sc6(221 /* SYS_execve */, (long)"/heavy_worker", (long)argv_n, (long)envp, 0, 0, 0);
+        fail(27);
+    }
+
+    if (streq(mode, "inplace_to_native")) {
+        if (!is_native_va()) fail(28);
+        long expected_pid = argc >= 3 ? parse_dec(argv[2]) : -1;
+        if (sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0) != expected_pid) fail(29);
+
+        char pid_buf[24];
+        fmt_dec(expected_pid, pid_buf);
+        char *argv_d[4] = { "/bin/sh", "inplace_to_dbt", pid_buf, 0 };
+        sc6(221 /* SYS_execve */, (long)"/bin/sh", (long)argv_d, (long)envp, 0, 0, 0);
+        fail(30);
+    }
+
+    if (streq(mode, "inplace_to_dbt")) {
+        if (is_native_va()) fail(31);
+        long expected_pid = argc >= 3 ? parse_dec(argv[2]) : -1;
+        if (sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0) != expected_pid) fail(32);
+        sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
+
+    if (streq(mode, "slot_worker")) {
+        char c = is_native_va() ? 'N' : 'D';
+        if (sc6(64 /* SYS_write */, 10, (long)&c, 1, 0, 0, 0) != 1) fail(35);
+        char sink = 0;
+        (void)sc6(63 /* SYS_read */, 11, (long)&sink, 1, 0, 0, 0);
+        sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+        __builtin_unreachable();
+    }
+
+    fail(99);
+}
+
+__asm__(
+    ".global _start\n"
+    "_start:\n"
+    "  mov x0, sp\n"
+    "  b _start_c\n"
+);
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier3 auto/max_procs guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    let guest_bytes = std::fs::read(&guest_bin_path).unwrap();
+    appine_kernel::write_file(&store_dir, "/bin/sh", &guest_bytes, 0o755, true, 0, 0).unwrap();
+    appine_kernel::write_file(&store_dir, "/heavy_worker", &guest_bytes, 0o755, true, 0, 0)
+        .unwrap();
+
+    for (fast_svc, zygote) in [("1", "1"), ("0", "1"), ("1", "0")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(["--rootfs"])
+            .arg(&store_dir)
+            .args(["--tier", "3", "--native-guest"])
+            .arg(&helper_path)
+            .args([
+                "--env",
+                "APPINE_NATIVE_EXEC=auto",
+                "--env",
+                "APPINE_NATIVE_MAX_PROCS=2",
+                "--env",
+                &format!("APPINE_NATIVE_FAST_SVC={fast_svc}"),
+                "--env",
+                &format!("APPINE_NATIVE_ZYGOTE={zygote}"),
+                "/bin/sh",
+                "root",
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run tier3 auto/max_procs guest: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tier3 auto/max_procs (fast_svc={fast_svc}, zygote={zygote}) failed: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "auto_and_max_procs_ok\n");
+        assert!(
+            !stderr(&out).contains("appine: internal error"),
+            "unexpected internal error in stderr: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");

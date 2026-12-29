@@ -549,6 +549,7 @@ pub(super) fn shmget(cx: &mut Cx<'_>, key: i32, size: u64, flags: i32) -> SysRes
         .map(|(_, _, s)| s.size.div_ceil(PAGE_SIZE))
         .sum();
     let direct_arena = cx.kr().tier.uses_direct_arena();
+    let uses_native = cx.kr().tier.uses_native();
     cx.ipc_mut()
         .shm
         .get_or_create(
@@ -581,7 +582,7 @@ pub(super) fn shmget(cx: &mut Cx<'_>, key: i32, size: u64, flags: i32) -> SysRes
                     return Err(Errno::ENOSPC);
                 }
                 Ok(ShmSeg {
-                    mem: SharedMemory::new_with_arena(size, direct_arena)?,
+                    mem: SharedMemory::new_with_tier(size, direct_arena, uses_native)?,
                     size,
                     atime: 0,
                     dtime: 0,
@@ -631,6 +632,52 @@ pub(super) fn shmat(cx: &mut Cx<'_>, id: i32, addr: u64, flags: i32) -> SysResul
         super::mem::check_memlock_future(cx, mem.len())?;
     }
     let ns = cx.task.ns.borrow().ipc.id;
+    if cx.mm().is_native() {
+        cx.mm().check_mmap_prot(prot)?;
+        let host_fd = mem.shm_fd().ok_or(Errno::ENOMEM)?;
+        let mut map_flags = crate::mm::flags::MAP_SHARED;
+        if addr != 0 {
+            if addr
+                .checked_add(mem.len())
+                .is_none_or(|e| e > crate::native::GUEST_VA_LIMIT)
+            {
+                return Err(Errno::EINVAL);
+            }
+            map_flags |= if flags & SHM_REMAP != 0 {
+                crate::mm::flags::MAP_FIXED
+            } else {
+                crate::mm::flags::MAP_FIXED_NOREPLACE
+            };
+        }
+        let mut nb = cx.task.native.borrow_mut();
+        if let Some(nt) = nb.as_mut() {
+            nt.stage_map_fd(crate::native::MapFdArgs {
+                host_fd,
+                readonly_only: flags & SHM_RDONLY != 0,
+                no_exec: false,
+                addr,
+                len: mem.len(),
+                prot,
+                flags: map_flags,
+                offset: 0,
+                label: Some((Some(format!("/SYSV{id:08x} (deleted)").into_bytes()), 0)),
+                pinned: None,
+                ovl_hold_id: 0,
+                scan_fast_svc: false,
+                fixed_overlaps_pinned: false,
+                allow_exec_cache: false,
+                shm: Some((ns, id)),
+                mnt: None,
+            })?;
+        }
+        drop(nb);
+        let tgid = cx.tgid();
+        if let Ok((_, seg)) = cx.ipc_mut().shm.get_mut(id) {
+            seg.atime = now();
+            seg.lpid = tgid;
+        }
+        return Ok(0);
+    }
     let at = cx.mm_mut().attach_shm(
         (addr != 0).then_some(addr),
         &mem,
@@ -649,6 +696,22 @@ pub(super) fn shmat(cx: &mut Cx<'_>, id: i32, addr: u64, flags: i32) -> SysResul
 pub(super) fn shmdt(cx: &mut Cx<'_>, addr: u64) -> SysResult {
     if !addr.is_multiple_of(PAGE_SIZE) {
         return Err(Errno::EINVAL);
+    }
+    if cx.mm().is_native() {
+        let ((ns, id), len) = cx.mm_mut().native_detach_shm(addr)?;
+        let tgid = cx.tgid();
+        let k = cx.k();
+        if let Some((_, ipc)) = k.ipcs.get_mut(&ns)
+            && let Ok((_, seg)) = ipc.shm.get_mut(id)
+        {
+            seg.dtime = now();
+            seg.lpid = tgid;
+        }
+        reap_shm(k);
+        if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
+            nt.stage_unmap(addr, len);
+        }
+        return Ok(0);
     }
     // The segment's namespace is the one at shmat time (there may have been an unshare since)
     let (ns, id) = cx.mm_mut().detach_shm(addr)?;

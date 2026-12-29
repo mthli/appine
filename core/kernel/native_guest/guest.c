@@ -80,8 +80,15 @@
 #define SYS_mmap            222
 #define SYS_mprotect        226
 #define SYS_msync           227
+#define SYS_mlock           228
+#define SYS_munlock         229
+#define SYS_mlockall        230
+#define SYS_munlockall      231
 #define SYS_mincore         232
 #define SYS_madvise         233
+#define SYS_remap_file_pages 234
+#define SYS_mlock2          284
+#define SYS_mseal           462
 #define SYS_accept4         242
 #define SYS_wait4           260
 #define SYS_prlimit64       261
@@ -146,6 +153,15 @@
 #define MS_ASYNC            1ULL
 #define MS_INVALIDATE       2ULL
 #define MS_SYNC             4ULL
+#define MLOCK_ONFAULT       1ULL
+
+#define CLOCK_REALTIME          0
+#define CLOCK_MONOTONIC         1
+#define CLOCK_MONOTONIC_RAW     4
+#define CLOCK_REALTIME_COARSE   5
+#define CLOCK_MONOTONIC_COARSE  6
+#define CLOCK_BOOTTIME          7
+#define CLOCK_TAI               11
 
 #define FUTEX_WAIT          0
 #define FUTEX_WAKE          1
@@ -153,12 +169,18 @@
 #define FUTEX_CMP_REQUEUE   4
 #define FUTEX_WAKE_OP       5
 #define FUTEX_LOCK_PI       6
+#define FUTEX_TRYLOCK_PI    8
 #define FUTEX_WAIT_BITSET   9
+#define FUTEX_WAKE_BITSET   10
 #define FUTEX_WAIT_REQUEUE_PI 11
 #define FUTEX_CMP_REQUEUE_PI  12
 #define FUTEX_LOCK_PI2      13
 #define FUTEX_PRIVATE_FLAG  128
-#define FUTEX_CMD_MASK      (~(FUTEX_PRIVATE_FLAG | 256))
+#define FUTEX_CLOCK_REALTIME 256
+#define FUTEX_CMD_MASK      (~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME))
+#define FUTEX_WAITERS       0x80000000u
+#define FUTEX_OWNER_DIED    0x40000000u
+#define FUTEX_TID_MASK      0x3fffffffu
 
 #define CLONE_VM            0x00000100ULL
 #define CLONE_FS            0x00000200ULL
@@ -167,6 +189,8 @@
 #define CLONE_PIDFD         0x00001000ULL
 #define CLONE_THREAD        0x00010000ULL
 #define CLONE_SETTLS        0x00080000ULL
+#define CLONE_CHILD_CLEARTID 0x00200000ULL
+#define CLONE_CHILD_SETTID   0x01000000ULL
 
 #define SIGILL              4
 #define SIGTRAP             5
@@ -225,7 +249,9 @@
 #define EFAULT              14
 #define EEXIST              17
 #define EINVAL              22
+#define EDEADLK             35
 #define ENOSYS              38
+#define ETIMEDOUT           110
 
 #define FPSIMD_MAGIC        0x46508001U
 #define ESR_MAGIC           0x45535201U
@@ -413,6 +439,11 @@ extern long safe_probe_writable(struct ThreadCtx *tctx, void *addr, size_t len,
     __attribute__((visibility("hidden")));
 extern long safe_store_u32_guest(struct ThreadCtx *tctx, uint32_t *addr, uint32_t val)
     __attribute__((visibility("hidden")));
+extern long safe_load_u32_guest(struct ThreadCtx *tctx, const uint32_t *addr, uint32_t *out)
+    __attribute__((visibility("hidden")));
+extern long safe_cas_u32_guest(struct ThreadCtx *tctx, uint32_t *addr, uint32_t *expected,
+                               uint32_t desired)
+    __attribute__((visibility("hidden")));
 extern long safe_copy_cstr_from_guest(struct ThreadCtx *tctx, uint8_t *dst, uint64_t src_va,
                                       size_t max_len) __attribute__((visibility("hidden")));
 extern long interruptible_syscall6(struct ThreadCtx *tctx, long nr,
@@ -431,7 +462,10 @@ extern const uint8_t fast_svc_stub_template_end[] __attribute__((visibility("hid
 extern void native_fast_svc_entry(void) __attribute__((visibility("hidden")));
 extern void enter_guest_initial(uint64_t entry, uint64_t guest_sp) __attribute__((noreturn, visibility("hidden")));
 extern long host_clone_thread(uint64_t flags, void *child_stack_top,
-                              void (*fn)(void *), void *arg) __attribute__((visibility("hidden")));
+                              void (*fn)(void *), void *arg, uint32_t *ctid)
+    __attribute__((visibility("hidden")));
+extern void exit_thread_releasing_slot(uint32_t *slot_state)
+    __attribute__((noreturn, visibility("hidden")));
 
 /* C helper called from guest_asm.S and C */
 __attribute__((noreturn, visibility("hidden")))
@@ -565,6 +599,7 @@ __attribute__((visibility("hidden"))) struct ThreadCtx *g_altstacks[NATIVE_MAX_S
 __attribute__((visibility("hidden"))) struct ThreadCtx *g_tid_hint[256];
 __attribute__((visibility("hidden"))) uint32_t g_ever_multithreaded;
 __attribute__((visibility("hidden"))) uint32_t g_has_sme;
+__attribute__((visibility("hidden"))) uint32_t g_has_dit;
 static uint64_t g_spin_active_ticks;
 static uint64_t g_spin_short_ticks;
 
@@ -636,7 +671,10 @@ static uint32_t g_island_hi;
 #define VA_FLAG_PINNED    (1u << 1)
 #define VA_FLAG_SHARED    (1u << 2)
 #define VA_FLAG_NO_WRITE  (1u << 3)
-#define VA_FLAG_FILE_ANON (1u << 4)
+#define VA_FLAG_FILE_ANON  (1u << 4)
+#define VA_FLAG_NO_EXEC    (1u << 5)
+#define VA_FLAG_DONTEXPAND (1u << 6)
+#define VA_FLAG_VDSO       (1u << 7)
 struct TrackedVa {
     uint64_t start;
     uint64_t end;
@@ -650,6 +688,7 @@ static uint32_t g_shared_va_cnt;
 static uint32_t g_shared_va_overflow;
 static uint32_t g_hold_va_overflow;
 static uint32_t g_no_write_va_overflow;
+static uint32_t g_no_exec_va_overflow;
 static uint64_t g_released_holds[RELEASED_HOLD_CAP];
 static uint32_t g_released_hold_cnt;
 
@@ -764,6 +803,9 @@ static void tracked_va_append_locked(uint64_t start, uint64_t end,
         }
         if ((flags & VA_FLAG_NO_WRITE) != 0) {
             g_no_write_va_overflow = 1u;
+        }
+        if ((flags & VA_FLAG_NO_EXEC) != 0) {
+            g_no_exec_va_overflow = 1u;
         }
         if (hold_id != 0) {
             /* Fail-safe: if tracked VA table overflows, never release holds until process exit. */
@@ -1049,6 +1091,28 @@ static int scan_proc_self_maps_locked(int (*cb)(uint64_t start, uint64_t end, ui
     return 0;
 }
 
+struct MlockRangeCtx {
+    uint64_t cur;
+    uint64_t end;
+    int require_accessible;
+    int ok;
+};
+
+static int mlock_range_check_cb(uint64_t start, uint64_t end, uint32_t prot, void *arg) {
+    struct MlockRangeCtx *ctx = (struct MlockRangeCtx *)arg;
+    if (end <= ctx->cur) return 0;
+    if (start > ctx->cur) {
+        ctx->ok = 0;
+        return 1;
+    }
+    if (ctx->require_accessible && prot == 0) {
+        ctx->ok = 0;
+        return 1;
+    }
+    ctx->cur = (end < ctx->end) ? end : ctx->end;
+    return ctx->cur >= ctx->end ? 1 : 0;
+}
+
 static uint64_t preferred_mmap_align(uint64_t aligned_len) {
     if (aligned_len >= (2ULL << 20)) {
         if ((aligned_len & (aligned_len - 1ULL)) == 0) {
@@ -1172,7 +1236,8 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
         return r;
     }
 
-    /* 2. Respect non-zero hint if inside safe guest window */
+    /* 2. Respect non-zero hint if inside safe guest window (without forcing MAP_FIXED_NOREPLACE,
+     * so Linux enforces MAP_GROWSDOWN guard gaps on unfixed hints). */
     if (hint != 0) {
         uint64_t h = page_down(hint);
         uint64_t hint_limit = NATIVE_STACK_TOP - NATIVE_STACK_SIZE;
@@ -1180,10 +1245,14 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
             aligned_len <= hint_limit - h &&
             !overlaps_protected_va_locked(h, aligned_len)) {
             long r = sc6(SYS_mmap, (long)h, (long)aligned_len, (long)prot,
-                         (long)base_flags, (long)fd, (long)off);
-            if (r == (long)h) {
-                free_va_consume_locked(h, aligned_len);
-                return r;
+                         (long)flags, (long)fd, (long)off);
+            if (r >= 0) {
+                if (in_guest_va((uint64_t)r, aligned_len) &&
+                    !overlaps_protected_va_locked((uint64_t)r, aligned_len)) {
+                    free_va_consume_locked((uint64_t)r, aligned_len);
+                    return r;
+                }
+                sc2(SYS_munmap, r, (long)aligned_len);
             }
         }
     }
@@ -1697,7 +1766,7 @@ void jump_guest_regs(const struct GuestStartRegs *regs) {
     }
     frame.uc.mcontext.sp = regs->sp;
     frame.uc.mcontext.pc = regs->pc;
-    frame.uc.mcontext.pstate = regs->pstate & 0xf0000000ULL;
+    frame.uc.mcontext.pstate = regs->pstate & (0xf0000000ULL | (g_has_dit ? 0x01000000ULL : 0ULL));
 
     struct k_fpsimd_ctx *fp = (struct k_fpsimd_ctx *)frame.uc.mcontext.reserved;
     fp->head.magic = FPSIMD_MAGIC;
@@ -2037,6 +2106,16 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
             return -EACCES;
         }
     }
+    if ((aux_u32 & MAP_FD_FLAG_NO_EXEC) != 0) {
+        tflags |= VA_FLAG_NO_EXEC;
+        if ((prot & PROT_EXEC) != 0) {
+            sc1(SYS_close, recv_fd);
+            lock_acquire(&g_mem_lock);
+            *commit_seq_out = publish_deferred_map_locked(slot, map_seq, -EPERM, 0);
+            lock_release(&g_mem_lock);
+            return -EPERM;
+        }
+    }
 
     lock_acquire(&g_mem_lock);
     if (is_exec_memfd && (prot & PROT_EXEC) != 0 && (flags & MAP_PRIVATE) != 0) {
@@ -2059,11 +2138,25 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
             finish_direct_fd_map_locked(map_res, mlen, flags, tflags, 0, overwritten_tracked_out);
         }
     } else if ((prot & PROT_EXEC) != 0 && (flags & MAP_PRIVATE) != 0) {
-        /* Android 17 SELinux forbids PROT_EXEC mmap on app_data_file:
-         * map anonymous RW below 256 GiB, pread file contents, patch SVC #0, then mprotect! */
+        /* When Fast-SVC rewriting is not requested, try direct file-backed PROT_EXEC mmap first
+         * so Linux VMA / CoW semantics stay intact on hosts that permit it; fall back to
+         * anonymous pread_all when Android SELinux denies PROT_EXEC on app_data_file. */
         int patch_fast_svc = (aux_u32 & MAP_FD_FLAG_NO_REWRITE) == 0;
-        map_res = map_fd_anon_exec_locked(recv_fd, addr, mlen, len, offset, prot, flags, tflags,
-                                          patch_fast_svc, overwritten_tracked_out);
+        if (!patch_fast_svc) {
+            map_res = map_guest_region_locked(addr, mlen, prot, (uint32_t)flags, recv_fd, offset);
+            int selinux_denied =
+                (map_res == -EACCES || (map_res == -EPERM && (flags & MAP_LOCKED) == 0));
+            if (selinux_denied) {
+                map_res = map_fd_anon_exec_locked(recv_fd, addr, mlen, len, offset, prot, flags,
+                                                  tflags, 0, overwritten_tracked_out);
+            } else {
+                finish_direct_fd_map_locked(map_res, mlen, flags, tflags, hold_id,
+                                            overwritten_tracked_out);
+            }
+        } else {
+            map_res = map_fd_anon_exec_locked(recv_fd, addr, mlen, len, offset, prot, flags,
+                                              tflags, 1, overwritten_tracked_out);
+        }
     } else {
         map_res = map_guest_region_locked(addr, mlen, prot, (uint32_t)flags, recv_fd, offset);
         finish_direct_fd_map_locked(map_res, mlen, flags, tflags, hold_id,
@@ -2081,16 +2174,24 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
  * and aborts child slot on failure. Returns child host tid (> 0) on success or negative errno. */
 static long handle_act_clone_thread(const struct GuestStartRegs *regs,
                                     uint32_t cslot, uint64_t child_sp, uint64_t child_tls,
-                                    uint64_t clone_flags, int32_t child_vtid) {
+                                    uint64_t clone_flags, int32_t child_vtid,
+                                    uint32_t start_traced) {
     struct ThreadCtx *cctx = alloc_altstack_for_slot(cslot);
     long clone_err = 0;
     if (!cctx) {
         clone_err = -ENOMEM;
     } else {
+        /* Wait until any prior host thread that used this cached altstack has fully exited the
+         * host kernel (CLONE_CHILD_CLEARTID / set_tid_address zeroes alive_tid and calls
+         * non-private FUTEX_WAKE only after the thread cannot touch this stack again). */
+        int32_t prev_tid;
+        while ((prev_tid = __atomic_load_n(&cctx->alive_tid, __ATOMIC_ACQUIRE)) != 0) {
+            sc6(SYS_futex, (long)&cctx->alive_tid, FUTEX_WAIT, prev_tid, 0, 0, 0);
+        }
         cctx->slot_idx = cslot;
         cctx->ready_flag = 0;
         cctx->guest_tid = child_vtid;
-        cctx->pending_kick = 0;
+        cctx->pending_kick = start_traced ? 1u : 0u;
         cctx->fault_recover_pc = 0;
 
         cctx->start_regs = *regs;
@@ -2103,8 +2204,10 @@ static long handle_act_clone_thread(const struct GuestStartRegs *regs,
         /* Monotonic flag: permanently disable single-thread shortcuts once any thread clones. */
         __atomic_store_n(&g_ever_multithreaded, 1u, __ATOMIC_RELEASE);
         void *tramp_top = (void *)((uint8_t *)cctx + NATIVE_ALTSTACK_SIZE);
-        uint64_t hflags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-        long tid_rc = host_clone_thread(hflags, tramp_top, clone_child_entry, cctx);
+        uint64_t hflags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                          CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+        long tid_rc = host_clone_thread(hflags, tramp_top, clone_child_entry, cctx,
+                                        (uint32_t *)&cctx->alive_tid);
         if (tid_rc >= 0) {
             /* Wait briefly for child host thread to finish reading start_regs and set host_tid */
             while (__atomic_load_n(&cctx->ready_flag, __ATOMIC_ACQUIRE) == 0) {
@@ -2518,6 +2621,56 @@ static int apply_inline_out_slices(struct ThreadCtx *tctx, const struct NativeSl
 /* ---- Execute host action returned by core/kernel (shared by SIGSYS and Fast-SVC) ----
  * Returns 0 for normal return to next instruction (`regs->x[0]` updated),
  * or 1 if full register context was redirected (signal delivery, sigreturn, vfork parent). */
+/* Executes ACT_MLOCK_OP (mlock/munlock/mlock2/mlockall/munlockall) after core/kernel has
+ * already validated guest RLIMIT_MEMLOCK and CAP_IPC_LOCK. */
+static long handle_act_mlock_op(uint32_t sys_nr, uint64_t addr, uint64_t len, uint64_t flags) {
+    if (sys_nr == SYS_mlockall) {
+        long rc = sc1(SYS_mlockall, (long)addr);
+        return (rc == -ENOMEM || rc == -EPERM) ? 0 : rc;
+    }
+    if (sys_nr == SYS_munlockall) {
+        return sc1(SYS_munlockall, 0);
+    }
+    if (sys_nr != SYS_mlock && sys_nr != SYS_munlock && sys_nr != SYS_mlock2) {
+        return -EINVAL;
+    }
+    if (len >= NATIVE_GUEST_VA_LIMIT || addr >= NATIVE_GUEST_VA_LIMIT) {
+        return -ENOMEM;
+    }
+    uint64_t lo = page_down(addr);
+    uint64_t end = (len == 0) ? (lo + g_page_size) : page_up(addr + len);
+    if (end < lo || !in_guest_va(lo, end - lo)) {
+        return -ENOMEM;
+    }
+    lock_acquire(&g_mem_lock);
+    int prot_ov = overlaps_protected_va_locked(lo, end - lo);
+    lock_release(&g_mem_lock);
+    if (prot_ov) {
+        return -ENOMEM;
+    }
+
+    long rc = (sys_nr == SYS_mlock2)
+                  ? sc3(SYS_mlock2, (long)addr, (long)len, (long)flags)
+                  : sc2((long)sys_nr, (long)addr, (long)len);
+    if ((sys_nr == SYS_mlock || sys_nr == SYS_mlock2) &&
+        (rc == -ENOMEM || rc == -EPERM) && len > 0) {
+        /* If an unprivileged host container denied RLIMIT_MEMLOCK after guest limits already
+         * passed, verify contiguity and non-PROT_NONE accessibility (unless MLOCK_ONFAULT). */
+        struct MlockRangeCtx mctx;
+        mctx.cur = lo;
+        mctx.end = end;
+        mctx.require_accessible = !(sys_nr == SYS_mlock2 && (flags & MLOCK_ONFAULT) != 0);
+        mctx.ok = 1;
+        lock_acquire(&g_mem_lock);
+        int scan_rc = scan_proc_self_maps_locked(mlock_range_check_cb, &mctx);
+        lock_release(&g_mem_lock);
+        if (scan_rc == 0 && mctx.ok && mctx.cur == end) {
+            return 0;
+        }
+    }
+    return rc;
+}
+
 static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *regs,
                                 uint32_t op, uint64_t nr,
                                 uint64_t a0, uint64_t a1, uint64_t a2,
@@ -2588,19 +2741,33 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
         }
 
         if (action == ACT_EXIT_THREAD) {
-            /* Wake pthread_join waiter directly on host futex if clear_child_tid is set.
-             * Protect the guest store with fault recovery so an invalid/RO pointer never crashes. */
+            /* Wake any robust futexes marked FUTEX_OWNER_DIED by core/kernel before
+             * clear_child_tid, then wake pthread_join waiters directly on host futex. */
+            uint64_t rwakes[4] = { aux1, aux2, aux3, slot->aux4 };
+            for (int i = 0; i < 4; i++) {
+                uint64_t wa = rwakes[i];
+                if (wa != 0 && in_guest_va(wa, 4) && (wa & 3ULL) == 0) {
+                    sc6(SYS_futex, (long)wa, FUTEX_WAKE, 1, 0, 0, 0);
+                }
+            }
             if (aux0 != 0 && in_guest_va(aux0, 4) && (aux0 & 3ULL) == 0) {
                 if (safe_store_u32_guest(tctx, (uint32_t *)(uintptr_t)aux0, 0u) == 0) {
                     sc6(SYS_futex, (long)aux0, FUTEX_WAKE, 1, 0, 0, 0);
                 }
             }
-            __atomic_store_n(&slot->state, SLOT_FREE, __ATOMIC_RELEASE);
-            sc1(SYS_exit, 0);
-            for (;;) {}
+            uint64_t all_sigs = ~0ULL;
+            sc4(SYS_rt_sigprocmask, SIG_SETMASK, (long)&all_sigs, 0, 8);
+            exit_thread_releasing_slot(&slot->state);
         }
 
         if (action == ACT_EXIT_GROUP) {
+            uint64_t rwakes[4] = { aux1, aux2, aux3, slot->aux4 };
+            for (int i = 0; i < 4; i++) {
+                uint64_t wa = rwakes[i];
+                if (wa != 0 && in_guest_va(wa, 4) && (wa & 3ULL) == 0) {
+                    sc6(SYS_futex, (long)wa, FUTEX_WAKE, 1, 0, 0, 0);
+                }
+            }
             __atomic_store_n(&slot->state, SLOT_FREE, __ATOMIC_RELEASE);
             host_exit_group(0);
         }
@@ -2649,6 +2816,33 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             return force_jump;
         }
 
+        if (action == ACT_UNMAP) {
+            uint64_t ulen = page_up_guest_len(aux1);
+            long rc = -EINVAL;
+            if (is_page_aligned(aux0) && ulen > 0 && in_guest_va(aux0, ulen)) {
+                lock_acquire(&g_mem_lock);
+                if (!overlaps_protected_va_locked(aux0, ulen)) {
+                    rc = sc2(SYS_munmap, (long)aux0, (long)ulen);
+                    if (rc == 0) {
+                        islands_cleanup_on_munmap_locked(aux0, ulen);
+                        tracked_va_remove_range_locked(aux0, ulen);
+                        free_va_record_locked(aux0, ulen);
+                    }
+                }
+                lock_release(&g_mem_lock);
+            }
+            __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
+            regs->x[0] = (uint64_t)rc;
+            return force_jump;
+        }
+
+        if (action == ACT_MLOCK_OP) {
+            long rc = handle_act_mlock_op(aux_u32, aux0, aux1, aux2);
+            __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
+            regs->x[0] = (uint64_t)rc;
+            return force_jump;
+        }
+
         if (action == ACT_MAP_ANON) {
             uint64_t mlen = page_up_guest_len(aux1);
             uint32_t hit = 0;
@@ -2686,8 +2880,9 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
 
         if (action == ACT_CLONE_THREAD) {
             /* aux_u32 = child_slot_idx, aux0 = child_sp (0=inherit), aux1 = child_tls,
-             * aux2 = guest_clone_flags, aux3 = is_vfork, ret = child_vtid */
-            long clone_rc = handle_act_clone_thread(regs, aux_u32, aux0, aux1, aux2, (int32_t)ret);
+             * aux2 = guest_clone_flags, aux3 = sync mode (1=vfork, 2=traced sync), ret = child_vtid */
+            long clone_rc = handle_act_clone_thread(regs, aux_u32, aux0, aux1, aux2,
+                                                    (int32_t)ret, aux3 == 2ULL);
             if (aux3 != 0) {
                 /* CLONE_VFORK: child may overwrite parent's guest stack below sp, so resume parent
                  * via jump_guest_regs from host-stack `regs` instead of reading guest stub frame! */
@@ -2812,6 +3007,8 @@ static uint32_t release_guest_range_locked(uint64_t addr, uint64_t len, int reco
     return hit;
 }
 
+static uint32_t query_proc_maps_prot_locked(uint64_t addr);
+
 /* ---- Helper-local mprotect with Android 17 SELinux PROT_EXEC fallback ---- */
 static long handle_mprotect(struct ThreadCtx *tctx, uint64_t addr, uint64_t len, uint64_t prot) {
     if (!is_page_aligned(addr)) return -EINVAL;
@@ -2819,21 +3016,69 @@ static long handle_mprotect(struct ThreadCtx *tctx, uint64_t addr, uint64_t len,
     uint64_t alen = page_up_guest_len(len);
     if (alen == 0 || !in_guest_va(addr, alen)) return -ENOMEM;
 
+    uint64_t p_extra = prot & ~7ULL;
     uint32_t p = (uint32_t)(prot & 7ULL);
+    uint32_t hdr_flags = __atomic_load_n(&g_shm->hdr.hdr_flags, __ATOMIC_ACQUIRE);
 
     lock_acquire(&g_mem_lock);
     if (overlaps_protected_va_locked(addr, alen)) {
         lock_release(&g_mem_lock);
         return -ENOMEM;
     }
+    int no_exec = g_no_exec_va_overflow ||
+                  tracked_va_has_flag_locked(addr, alen, VA_FLAG_NO_EXEC);
     if ((p & PROT_WRITE) != 0 &&
         (g_no_write_va_overflow || tracked_va_has_flag_locked(addr, alen, VA_FLAG_NO_WRITE))) {
         lock_release(&g_mem_lock);
         return -EACCES;
     }
+    if ((p & PROT_EXEC) != 0 && no_exec) {
+        lock_release(&g_mem_lock);
+        return -EACCES;
+    }
+    if ((hdr_flags & HDR_FLAG_MDWE) != 0 && (p & PROT_EXEC) != 0) {
+        if ((p & PROT_WRITE) != 0 || (query_proc_maps_prot_locked(addr) & PROT_EXEC) == 0) {
+            lock_release(&g_mem_lock);
+            return -EACCES;
+        }
+    }
+    int want_rie = ((hdr_flags & HDR_FLAG_READ_IMPLIES_EXEC) != 0 &&
+                    (p & PROT_READ) != 0 && (p & PROT_EXEC) == 0 &&
+                    !((hdr_flags & HDR_FLAG_MDWE) != 0 && (p & PROT_WRITE) != 0));
+    if (want_rie && !no_exec) {
+        p |= PROT_EXEC;
+    } else if (want_rie && no_exec && !g_no_exec_va_overflow) {
+        /* Mixed range spanning both normal and noexec-mount mappings: apply READ_IMPLIES_EXEC
+         * per sub-range so normal VMAs gain PROT_EXEC while noexec VMAs stay non-executable. */
+        uint64_t cur = addr;
+        uint64_t end = addr + alen;
+        long r_mix = 0;
+        while (cur < end) {
+            uint64_t seg_end = end;
+            int seg_no_exec = 0;
+            for (uint32_t i = 0; i < g_tracked_va_cnt; i++) {
+                if ((g_tracked_vas[i].flags & VA_FLAG_NO_EXEC) == 0) continue;
+                uint64_t es = g_tracked_vas[i].start;
+                uint64_t ee = g_tracked_vas[i].end;
+                if (ee <= cur || es >= end) continue;
+                if (es <= cur) {
+                    seg_no_exec = 1;
+                    if (ee < seg_end) seg_end = ee;
+                    break;
+                }
+                if (es < seg_end) seg_end = es;
+            }
+            uint64_t seg_prot = (uint64_t)(seg_no_exec ? p : (p | PROT_EXEC)) | p_extra;
+            r_mix = sc3(SYS_mprotect, (long)cur, (long)(seg_end - cur), (long)seg_prot);
+            if (r_mix < 0) break;
+            cur = seg_end;
+        }
+        lock_release(&g_mem_lock);
+        return r_mix;
+    }
     lock_release(&g_mem_lock);
 
-    long r = sc3(SYS_mprotect, (long)addr, (long)alen, (long)p);
+    long r = sc3(SYS_mprotect, (long)addr, (long)alen, (long)((uint64_t)p | p_extra));
     if (r == -EACCES && (p & PROT_EXEC) != 0) {
         /* Copy-to-anonymous fallback when SELinux denies PROT_EXEC on a private app_data_file
          * mapping. NEVER replace MAP_SHARED or pinned mappings, and protect the guest read
@@ -2884,8 +3129,13 @@ static long handle_brk(uint64_t req) {
     uint64_t old_end = page_up(g_brk_cur);
     uint64_t new_end = page_up(req);
     if (new_end > old_end) {
+        uint32_t hdr_flags = __atomic_load_n(&g_shm->hdr.hdr_flags, __ATOMIC_ACQUIRE);
+        uint32_t bprot = PROT_READ | PROT_WRITE;
+        if ((hdr_flags & HDR_FLAG_READ_IMPLIES_EXEC) != 0) {
+            bprot |= PROT_EXEC;
+        }
         long r = sc6(SYS_mmap, (long)old_end, (long)(new_end - old_end),
-                     PROT_READ | PROT_WRITE,
+                     (long)bprot,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (r == (long)old_end) {
             g_brk_cur = req;
@@ -3034,6 +3284,9 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
     if (new_size == 0) return -EINVAL;
     uint64_t new_len = page_up_guest_len(new_size);
     if (new_len == 0) return -ENOMEM;
+    if ((flags & MREMAP_DONTUNMAP) != 0 && (flags & MREMAP_MAYMOVE) == 0) {
+        return -EINVAL;
+    }
 
     /* mremap(old_addr, 0, new_size, MREMAP_MAYMOVE|MREMAP_FIXED) duplicates a MAP_SHARED VMA
      * at old_addr; probe at least one host page so protected/shared/pinned checks still apply. */
@@ -3047,13 +3300,23 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
     int old_pinned = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_PINNED);
     int old_tracked = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_TRACKED);
     int old_no_write = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_NO_WRITE);
+    int old_no_exec = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_NO_EXEC);
     int old_file_anon = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_FILE_ANON);
+    int old_dontexpand = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_DONTEXPAND);
+    int old_vdso = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_VDSO);
+    if (old_dontexpand && old_len > 0 && new_len > old_len) {
+        lock_release(&g_mem_lock);
+        return -EFAULT;
+    }
     uint64_t old_hold_id = tracked_va_hold_id_locked(old_addr, check_len);
     uint32_t keep_flags = (old_shared ? VA_FLAG_SHARED : 0u) |
                           (old_tracked ? VA_FLAG_TRACKED : 0u) |
                           (old_pinned ? VA_FLAG_PINNED : 0u) |
                           (old_no_write ? VA_FLAG_NO_WRITE : 0u) |
-                          (old_file_anon ? VA_FLAG_FILE_ANON : 0u);
+                          (old_no_exec ? VA_FLAG_NO_EXEC : 0u) |
+                          (old_file_anon ? VA_FLAG_FILE_ANON : 0u) |
+                          (old_dontexpand ? VA_FLAG_DONTEXPAND : 0u) |
+                          (old_vdso ? VA_FLAG_VDSO : 0u);
 
     if ((flags & MREMAP_DONTUNMAP) != 0 && old_file_anon) {
         long r = mremap_file_anon_dontunmap_locked(tctx, old_addr, old_len, new_len, flags,
@@ -3101,16 +3364,16 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
     /* Try in-place ONLY after verifying [old_addr, old_addr + new_len) stays strictly
      * inside guest VA and avoids protected regions. */
     long r = -ENOMEM;
-    if ((flags & MREMAP_DONTUNMAP) == 0 && old_len > 0 &&
+    if ((flags & MREMAP_DONTUNMAP) == 0 &&
         in_guest_va(old_addr, new_len) &&
         !overlaps_protected_va_locked(old_addr, new_len)) {
         r = sc6(SYS_mremap, (long)old_addr, (long)old_size, (long)new_size,
                 (long)(flags & ~(uint64_t)MREMAP_MAYMOVE), 0, 0);
         if (r >= 0) {
             if (in_guest_va((uint64_t)r, new_len)) {
-                if (new_len < old_len) {
+                if (old_len > 0 && new_len < old_len) {
                     release_guest_range_locked(old_addr + new_len, old_len - new_len, 1, unmaps);
-                } else if (new_len > old_len) {
+                } else if (old_len > 0 && new_len > old_len) {
                     if (keep_flags != 0 || old_hold_id != 0) {
                         tracked_va_add_locked(old_addr + old_len, new_len - old_len,
                                               keep_flags, old_hold_id);
@@ -3125,6 +3388,9 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
             }
             /* Defensive: never return an out-of-window address */
             r = -ENOMEM;
+        } else if (r == -EFAULT) {
+            lock_release(&g_mem_lock);
+            return r;
         }
     }
     if ((flags & MREMAP_MAYMOVE) == 0) {
@@ -3221,10 +3487,32 @@ static long handle_mincore(uint64_t addr, uint64_t len, uint64_t vec) {
  * OvlWritableMapHold in core/kernel for their entire lifetime (bypassing OverlayStatCache
  * and invalidating on unmap), so executing madvise locally preserves host hole-punching. */
 static long handle_madvise(uint64_t addr, uint64_t len, uint64_t advice) {
+    if (!is_page_aligned(addr)) {
+        return -EINVAL;
+    }
+    if ((int64_t)len < 0) {
+        return -EINVAL;
+    }
+    uint64_t raw_alen = page_up(len);
+    if (raw_alen < len || addr + raw_alen < addr) {
+        return -EINVAL;
+    }
+    if (advice == 100ULL /* MADV_HWPOISON */) {
+        return -EINVAL;
+    }
     uint64_t alen = 0;
     long v = validate_guest_mem_range(addr, len, -EINVAL, &alen);
     if (v != 0) {
         return (v > 0) ? 0 : v;
+    }
+    if (advice == 4ULL /* MADV_DONTNEED */) {
+        lock_acquire(&g_mem_lock);
+        int anon_vdso = tracked_va_has_flag_locked(addr, alen, VA_FLAG_VDSO) &&
+                        tracked_va_has_flag_locked(addr, alen, VA_FLAG_FILE_ANON);
+        lock_release(&g_mem_lock);
+        if (anon_vdso) {
+            return 0;
+        }
     }
     return sc3(SYS_madvise, (long)addr, (long)alen, (long)advice);
 }
@@ -3234,7 +3522,152 @@ enum LocalSyscallResult {
     LOCAL_SC_DONE = 1,        /* *ret_out holds guest x0; unmaps may hold kernel notifications */
     LOCAL_SC_EINTR = 2,       /* interrupted inside host syscall -> run RPC_KICK (*kick_restart_out) */
     LOCAL_SC_PRE_KICK = 3,    /* kicked before host syscall ran -> drain kick at pc - 4 and retry */
+    LOCAL_SC_TIMED_FUTEX = 4, /* timed local FUTEX_WAIT: preserve deadline across SIGSTOP/freeze */
 };
+
+static long handle_mseal(uint64_t addr, uint64_t len, uint64_t flags) {
+    if (!is_page_aligned(addr) || flags != 0) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    uint64_t raw_alen = page_up(len);
+    if (raw_alen < len || addr + raw_alen < addr) {
+        return -EINVAL;
+    }
+    uint64_t alen = page_up_guest_len(len);
+    if (alen == 0 || !in_guest_va(addr, alen)) {
+        return -ENOMEM;
+    }
+    lock_acquire(&g_mem_lock);
+    int prot_ov = overlaps_protected_va_locked(addr, alen);
+    lock_release(&g_mem_lock);
+    if (prot_ov) {
+        return -ENOMEM;
+    }
+    return sc3(SYS_mseal, (long)addr, (long)alen, (long)flags);
+}
+
+/* Hardware-atomic pre-CAS for PI futex lock operations: claims free words directly or sets
+ * FUTEX_WAITERS atomically before core/kernel enqueues the waiter, eliminating any race with
+ * concurrent guest userspace CAS(tid -> 0) unlocks. */
+static enum LocalSyscallResult try_local_pi_futex_pre_cas(struct ThreadCtx *tctx, uint32_t cmd,
+                                                          uint64_t a0, uint64_t a1, uint64_t a3,
+                                                          uint64_t *ret_out) {
+    if (!in_guest_va(a0, 4) || (a0 & 3ULL) != 0 || tctx->guest_tid <= 0) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    if (cmd != FUTEX_LOCK_PI2 && (a1 & (uint64_t)FUTEX_CLOCK_REALTIME) != 0) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    if (cmd != FUTEX_TRYLOCK_PI && a3 != 0) {
+        struct { int64_t tv_sec; int64_t tv_nsec; } ts;
+        if (!in_guest_va(a3, sizeof(ts)) ||
+            safe_copy_from_guest(tctx, &ts, (const void *)(uintptr_t)a3, sizeof(ts)) != 0 ||
+            ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) {
+            return LOCAL_SC_NOT_HANDLED;
+        }
+    }
+    uint32_t me = (uint32_t)tctx->guest_tid;
+    uint32_t cur = 0;
+    uint32_t *wptr = (uint32_t *)(uintptr_t)a0;
+    if (safe_load_u32_guest(tctx, wptr, &cur) != 0) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    for (;;) {
+        uint32_t owner = cur & FUTEX_TID_MASK;
+        if (owner == me) {
+            *ret_out = (uint64_t)(-EDEADLK);
+            return LOCAL_SC_DONE;
+        }
+        if (owner == 0) {
+            uint32_t desired = (cur & FUTEX_OWNER_DIED) | me;
+            long cr = safe_cas_u32_guest(tctx, wptr, &cur, desired);
+            if (cr == 0) {
+                *ret_out = 0;
+                return LOCAL_SC_DONE;
+            }
+            if (cr < 0) break;
+            continue;
+        }
+        if ((cur & FUTEX_WAITERS) == 0) {
+            long cr = safe_cas_u32_guest(tctx, wptr, &cur, cur | FUTEX_WAITERS);
+            if (cr == 0 || cr < 0) break;
+            continue;
+        }
+        break;
+    }
+    return LOCAL_SC_NOT_HANDLED;
+}
+
+static enum LocalSyscallResult try_local_futex(struct ThreadCtx *tctx, uint32_t hdr_flags,
+                                               int no_local, uint64_t a0, uint64_t a1,
+                                               uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+                                               uint64_t *ret_out, uint64_t *kick_restart_out) {
+    uint32_t cmd = (uint32_t)a1 & (uint32_t)FUTEX_CMD_MASK;
+    if (!no_local &&
+        (cmd == FUTEX_LOCK_PI || cmd == FUTEX_TRYLOCK_PI || cmd == FUTEX_LOCK_PI2)) {
+        return try_local_pi_futex_pre_cas(tctx, cmd, a0, a1, a3, ret_out);
+    }
+    if (no_local || (hdr_flags & HDR_FLAG_KERNEL_FUTEX) != 0) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    /* Delegate PI futexes, unknown commands, invalid realtime flags, and out-of-window addresses
+     * to core/kernel so ABI errors and wait queues match Linux 6.12 exactly. */
+    int is_simple = (cmd == FUTEX_WAIT || cmd == FUTEX_WAKE || cmd == FUTEX_REQUEUE ||
+                     cmd == FUTEX_CMP_REQUEUE || cmd == FUTEX_WAKE_OP ||
+                     cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_WAKE_BITSET);
+    if (!is_simple || !in_guest_va(a0, 4) || (a0 & 3ULL) != 0) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    if ((a1 & (uint64_t)FUTEX_CLOCK_REALTIME) != 0 && cmd != FUTEX_WAIT_BITSET) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    if ((hdr_flags & HDR_FLAG_TIME_NS_OFFSETS) != 0 && a3 != 0 &&
+        (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) &&
+        (a1 & (uint64_t)FUTEX_CLOCK_REALTIME) == 0) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    if ((cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE || cmd == FUTEX_WAKE_OP) &&
+        (!in_guest_va(a4, 4) || (a4 & 3ULL) != 0)) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    if (cmd == FUTEX_WAKE_OP) {
+        uint32_t wop = ((uint32_t)a5 >> 28) & 7u;
+        uint32_t wcmp = ((uint32_t)a5 >> 24) & 15u;
+        if (wop > 4u || wcmp > 5u) {
+            return LOCAL_SC_NOT_HANDLED;
+        }
+    }
+    int can_block = (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET);
+    if (can_block && a3 != 0 && !in_guest_va(a3, 16)) {
+        return LOCAL_SC_NOT_HANDLED;
+    }
+    if (cmd == FUTEX_WAIT && a3 != 0) {
+        return LOCAL_SC_TIMED_FUTEX;
+    }
+    long r;
+    if (can_block) {
+        r = interruptible_syscall6(tctx, SYS_futex, (long)a0, (long)a1, (long)a2,
+                                   (long)a3, (long)a4, (long)a5);
+        if (r == LOCAL_SC_KICKED) {
+            return LOCAL_SC_PRE_KICK;
+        }
+    } else {
+        r = sc6(SYS_futex, (long)a0, (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);
+    }
+    *ret_out = (uint64_t)r;
+    if (r == -EINTR) {
+        /* Only untimed FUTEX_WAIT / FUTEX_WAIT_BITSET are ERESTARTSYS-eligible; timed waits
+         * return -EINTR even when the caught signal has SA_RESTART. */
+        if (a3 == 0 && (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET)) {
+            *kick_restart_out = 1;
+        }
+        return LOCAL_SC_EINTR;
+    }
+    return LOCAL_SC_DONE;
+}
 
 /* ---- Unified helper-local fast syscall dispatcher (zero cross-process RPC) ---- */
 static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
@@ -3246,8 +3679,11 @@ static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_
     unmaps->cnt = 0;
     unmaps->has_mremap = 0;
 
+    uint32_t hdr_flags = __atomic_load_n(&g_shm->hdr.hdr_flags, __ATOMIC_ACQUIRE);
+    int no_local = (hdr_flags & HDR_FLAG_NO_LOCAL_SYSCALLS) != 0;
+
     /* Immutable ID cache (also serves SIGSYS-trapped sites and multi-threaded gettid!) */
-    if (nr >= SYS_getpid && nr <= SYS_gettid &&
+    if (!no_local && nr >= SYS_getpid && nr <= SYS_gettid &&
         __atomic_load_n(&g_shm->hdr.id_valid, __ATOMIC_ACQUIRE) != 0) {
         if (nr == SYS_gettid) {
             if (tctx->guest_tid > 0) {
@@ -3261,48 +3697,17 @@ static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_
     }
 
     if (nr == SYS_futex) {
-        if (!in_guest_va(a0, 4)) {
-            *ret_out = (uint64_t)(-EFAULT);
-            return LOCAL_SC_DONE;
-        }
-        uint32_t cmd = (uint32_t)a1 & (uint32_t)FUTEX_CMD_MASK;
-        if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE || cmd == FUTEX_WAKE_OP ||
-            cmd == FUTEX_WAIT_REQUEUE_PI || cmd == FUTEX_CMP_REQUEUE_PI) {
-            if (!in_guest_va(a4, 4)) {
-                *ret_out = (uint64_t)(-EFAULT);
-                return LOCAL_SC_DONE;
-            }
-        }
-        int can_block = (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_LOCK_PI ||
-                         cmd == FUTEX_LOCK_PI2 || cmd == FUTEX_WAIT_REQUEUE_PI);
-        if (can_block) {
-            if (a3 != 0 && !in_guest_va(a3, 16)) {
-                *ret_out = (uint64_t)(-EFAULT);
-                return LOCAL_SC_DONE;
-            }
-        }
-        long r;
-        if (can_block) {
-            r = interruptible_syscall6(tctx, SYS_futex, (long)a0, (long)a1, (long)a2,
-                                       (long)a3, (long)a4, (long)a5);
-            if (r == LOCAL_SC_KICKED) {
-                return LOCAL_SC_PRE_KICK;
-            }
-        } else {
-            r = sc6(SYS_futex, (long)a0, (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);
-        }
-        *ret_out = (uint64_t)r;
-        if (r == -EINTR) {
-            /* Unbounded FUTEX_WAIT / FUTEX_WAIT_BITSET is ERESTARTSYS-eligible per Linux ABI */
-            if (a3 == 0 && (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET)) {
-                *kick_restart_out = 1;
-            }
-            return LOCAL_SC_EINTR;
-        }
-        return LOCAL_SC_DONE;
+        return try_local_futex(tctx, hdr_flags, no_local, a0, a1, a2, a3, a4, a5,
+                               ret_out, kick_restart_out);
     }
 
-    if (nr == SYS_mmap && (a3 & MAP_ANONYMOUS) != 0) {
+    if (!no_local && nr == SYS_mmap && (a3 & MAP_ANONYMOUS) != 0) {
+        /* Delegate low fixed addresses (< 256 MiB), MAP_LOCKED, or active MCL_FUTURE to
+         * core/kernel so vm.mmap_min_addr, CAP_SYS_RAWIO, and RLIMIT_MEMLOCK are enforced. */
+        if ((a0 < 0x10000000ULL && (a3 & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0) ||
+            (a3 & MAP_LOCKED) != 0 || (hdr_flags & HDR_FLAG_MCL_FUTURE) != 0) {
+            return LOCAL_SC_NOT_HANDLED;
+        }
         if (a1 == 0) {
             *ret_out = (uint64_t)(-EINVAL);
             return LOCAL_SC_DONE;
@@ -3312,8 +3717,18 @@ static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_
             *ret_out = (uint64_t)(-ENOMEM);
             return LOCAL_SC_DONE;
         }
+        uint32_t mprot = (uint32_t)(a2 & 7ULL);
+        if ((hdr_flags & HDR_FLAG_MDWE) != 0 &&
+            (mprot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+            *ret_out = (uint64_t)(-EACCES);
+            return LOCAL_SC_DONE;
+        }
+        if ((hdr_flags & HDR_FLAG_READ_IMPLIES_EXEC) != 0 && (mprot & PROT_READ) != 0 &&
+            !((hdr_flags & HDR_FLAG_MDWE) != 0 && (mprot & PROT_WRITE) != 0)) {
+            mprot |= PROT_EXEC;
+        }
         lock_acquire(&g_mem_lock);
-        long r = map_guest_region_locked(a0, a1, (uint32_t)(a2 & 7ULL), (uint32_t)a3, -1, 0);
+        long r = map_guest_region_locked(a0, a1, mprot, (uint32_t)a3, -1, 0);
         if (r >= 0) {
             if ((a3 & MAP_FIXED) != 0) {
                 release_guest_range_locked((uint64_t)r, alen, 0, unmaps);
@@ -3378,7 +3793,31 @@ static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_
         return LOCAL_SC_DONE;
     }
 
-    if (nr == SYS_clock_gettime || nr == SYS_clock_getres) {
+    if (!no_local && nr == SYS_remap_file_pages) {
+        uint64_t alen = 0;
+        long v = validate_guest_mem_range(a0, a1, -EINVAL, &alen);
+        if (v != 0) {
+            *ret_out = (uint64_t)((v > 0) ? 0 : v);
+            return LOCAL_SC_DONE;
+        }
+        *ret_out = (uint64_t)sc6(SYS_remap_file_pages, (long)a0, (long)a1,
+                                 (long)a2, (long)a3, (long)a4, 0);
+        return LOCAL_SC_DONE;
+    }
+
+    if (!no_local && nr == SYS_mseal) {
+        *ret_out = (uint64_t)handle_mseal(a0, a1, a2);
+        return LOCAL_SC_DONE;
+    }
+
+    if (!no_local && (nr == SYS_clock_gettime || nr == SYS_clock_getres)) {
+        int32_t clk = (int32_t)a0;
+        int wall_clk = (clk == CLOCK_REALTIME || clk == CLOCK_REALTIME_COARSE || clk == CLOCK_TAI);
+        int mono_clk = (clk == CLOCK_MONOTONIC || clk == CLOCK_MONOTONIC_RAW ||
+                        clk == CLOCK_MONOTONIC_COARSE || clk == CLOCK_BOOTTIME);
+        if (!wall_clk && (!mono_clk || (hdr_flags & HDR_FLAG_TIME_NS_OFFSETS) != 0)) {
+            return LOCAL_SC_NOT_HANDLED;
+        }
         if (a1 != 0 && !in_guest_va(a1, 16)) {
             *ret_out = (uint64_t)(-EFAULT);
             return LOCAL_SC_DONE;
@@ -3387,7 +3826,7 @@ static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_
         return LOCAL_SC_DONE;
     }
 
-    if (nr == SYS_gettimeofday) {
+    if (!no_local && nr == SYS_gettimeofday) {
         if ((a0 != 0 && !in_guest_va(a0, 16)) || (a1 != 0 && !in_guest_va(a1, 8))) {
             *ret_out = (uint64_t)(-EFAULT);
             return LOCAL_SC_DONE;
@@ -3396,40 +3835,24 @@ static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_
         return LOCAL_SC_DONE;
     }
 
-    if (nr == SYS_sched_yield) {
+    if (!no_local && nr == SYS_sched_yield) {
         *ret_out = (uint64_t)sc1(SYS_sched_yield, 0);
         return LOCAL_SC_DONE;
     }
 
-    if (nr == SYS_nanosleep) {
-        if (!in_guest_va(a0, 16) || (a1 != 0 && !in_guest_va(a1, 16))) {
-            *ret_out = (uint64_t)(-EFAULT);
-            return LOCAL_SC_DONE;
-        }
-        long r = interruptible_syscall6(tctx, SYS_nanosleep, (long)a0, (long)a1, 0, 0, 0, 0);
-        if (r == LOCAL_SC_KICKED) return LOCAL_SC_PRE_KICK;
-        *ret_out = (uint64_t)r;
-        return (r == -EINTR) ? LOCAL_SC_EINTR : LOCAL_SC_DONE;
+    /* Delegate nanosleep / clock_nanosleep to core/kernel so cgroup-freeze transparent restart,
+     * SIGSTOP deadline preservation, time-ns offsets, KTIME_MAX saturation, and unmapped timespec
+     * errors match Linux 6.12 identically without affecting hot non-blocking syscall paths. */
+    if (nr == SYS_nanosleep || nr == SYS_clock_nanosleep) {
+        return LOCAL_SC_NOT_HANDLED;
     }
 
-    if (nr == SYS_clock_nanosleep) {
-        if (!in_guest_va(a2, 16) || (a3 != 0 && !in_guest_va(a3, 16))) {
-            *ret_out = (uint64_t)(-EFAULT);
-            return LOCAL_SC_DONE;
-        }
-        long r = interruptible_syscall6(tctx, SYS_clock_nanosleep, (long)a0, (long)a1,
-                                        (long)a2, (long)a3, 0, 0);
-        if (r == LOCAL_SC_KICKED) return LOCAL_SC_PRE_KICK;
-        *ret_out = (uint64_t)r;
-        return (r == -EINTR) ? LOCAL_SC_EINTR : LOCAL_SC_DONE;
-    }
-
-    if (nr == SYS_rseq) {
+    if (!no_local && nr == SYS_rseq) {
         *ret_out = (uint64_t)(-ENOSYS);
         return LOCAL_SC_DONE;
     }
 
-    if (nr == SYS_prctl && (a0 == PR_SME_GET_VL || a0 == PR_SVE_GET_VL)) {
+    if (!no_local && nr == SYS_prctl && (a0 == PR_SME_GET_VL || a0 == PR_SVE_GET_VL)) {
         *ret_out = (uint64_t)sc6(SYS_prctl, (long)a0, (long)a1, (long)a2,
                                  (long)a3, (long)a4, 0);
         return LOCAL_SC_DONE;
@@ -3463,9 +3886,9 @@ static void drain_released_holds(struct ThreadCtx *tctx) {
         uint32_t action = slot->action;
         __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
         if (action == ACT_EXIT_THREAD) {
-            __atomic_store_n(&slot->state, SLOT_FREE, __ATOMIC_RELEASE);
-            sc1(SYS_exit, 0);
-            for (;;) {}
+            uint64_t all_sigs = ~0ULL;
+            sc4(SYS_rt_sigprocmask, SIG_SETMASK, (long)&all_sigs, 0, 8);
+            exit_thread_releasing_slot(&slot->state);
         }
         if (action == ACT_EXIT_GROUP) {
             __atomic_store_n(&slot->state, SLOT_FREE, __ATOMIC_RELEASE);
@@ -3503,7 +3926,7 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
     if (local == LOCAL_SC_DONE) {
         regs->x[0] = local_ret;
         if (unmaps->has_mremap) {
-            jumped = handle_rpc_loop_regs(tctx, regs, RPC_SYSCALL, SYS_mremap,
+            jumped = handle_rpc_loop_regs(tctx, regs, RPC_MREMAP_NOTIFY, 0,
                                           unmaps->mremap_old_addr, unmaps->mremap_old_len,
                                           unmaps->mremap_new_len, unmaps->mremap_flags,
                                           unmaps->mremap_new_addr, unmaps->mremap_seq,
@@ -3539,6 +3962,69 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
     return jumped;
 }
 
+/* Executes timed local FUTEX_WAIT while preserving the remaining monotonic deadline across
+ * SIGSTOP/SIGCONT and cgroup freeze (Linux ERESTART_RESTARTBLOCK semantics), while returning
+ * -EINTR whenever a caught signal handler runs (even with SA_RESTART). */
+static int handle_local_timed_futex_wait(struct ThreadCtx *tctx, struct GuestStartRegs *regs,
+                                         uint64_t a0, uint64_t a1, uint64_t a2,
+                                         uint64_t a3, uint64_t a4, uint64_t a5) {
+    struct { int64_t tv_sec; int64_t tv_nsec; } req, now, dl, rem;
+    if (safe_copy_from_guest(tctx, &req, (const void *)(uintptr_t)a3, sizeof(req)) != 0) {
+        regs->x[0] = (uint64_t)(-EFAULT);
+        return 0;
+    }
+    if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000LL) {
+        regs->x[0] = (uint64_t)(-EINVAL);
+        return 0;
+    }
+    sc2(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&now);
+    const int64_t MAX_SEC = (1LL << 58);
+    if (req.tv_sec > MAX_SEC || now.tv_sec > MAX_SEC - req.tv_sec) {
+        dl.tv_sec = MAX_SEC;
+        dl.tv_nsec = 0;
+    } else {
+        dl.tv_sec = now.tv_sec + req.tv_sec;
+        dl.tv_nsec = now.tv_nsec + req.tv_nsec;
+        if (dl.tv_nsec >= 1000000000LL) {
+            dl.tv_sec += 1;
+            dl.tv_nsec -= 1000000000LL;
+        }
+    }
+    rem = req;
+    for (;;) {
+        long r = interruptible_syscall6(tctx, SYS_futex, (long)a0, (long)a1, (long)a2,
+                                        (long)&rem, (long)a4, (long)a5);
+        if (r == LOCAL_SC_KICKED || r == -EINTR) {
+            __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL);
+            regs->x[0] = (uint64_t)(-EINTR);
+            if (handle_rpc_loop_regs(tctx, regs, RPC_KICK, SYS_futex, a0, a1, a2, a3, a4, a5,
+                                     0, 0ULL)) {
+                return 1;
+            }
+            sc2(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&now);
+            int64_t sec = dl.tv_sec - now.tv_sec;
+            int64_t nsec = dl.tv_nsec - now.tv_nsec;
+            if (nsec < 0) {
+                sec -= 1;
+                nsec += 1000000000LL;
+            }
+            if (sec < 0 || (sec == 0 && nsec <= 0)) {
+                regs->x[0] = (uint64_t)(-ETIMEDOUT);
+                return 0;
+            }
+            rem.tv_sec = sec;
+            rem.tv_nsec = nsec;
+            continue;
+        }
+        regs->x[0] = (uint64_t)r;
+        drain_released_holds(tctx);
+        if (__atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL) != 0) {
+            return handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL);
+        }
+        return 0;
+    }
+}
+
 /* ---- C entry called from native_fast_svc_entry in guest_asm.S ---- */
 __attribute__((visibility("hidden")))
 long fast_svc_dispatch(struct ThreadCtx *tctx, struct FastSvcFrame *frame) {
@@ -3563,6 +4049,9 @@ long fast_svc_dispatch(struct ThreadCtx *tctx, struct FastSvcFrame *frame) {
                 return 1;
             }
             continue;
+        }
+        if (local == LOCAL_SC_TIMED_FUTEX) {
+            return handle_local_timed_futex_wait(tctx, regs, a0, a1, a2, a3, a4, a5) ? 1L : 0L;
         }
         int jumped = finish_syscall_dispatch(tctx, regs, nr, a0, a1, a2, a3, a4, a5,
                                              local, local_ret, kick_restart, &unmaps);
@@ -3618,6 +4107,14 @@ static void sigsys_handler(int sig, void *si_ptr, void *uc_ptr) {
                 return;
             }
             continue;
+        }
+        if (local == LOCAL_SC_TIMED_FUTEX) {
+            if (!have_regs) {
+                ucontext_to_regs(uc, &regs);
+            }
+            handle_local_timed_futex_wait(tctx, &regs, a0, a1, a2, a3, a4, a5);
+            regs_to_ucontext(&regs, uc);
+            return;
         }
         if (!have_regs && local == LOCAL_SC_DONE && unmaps.cnt == 0 && !unmaps.has_mremap &&
             __atomic_load_n(&tctx->pending_kick, __ATOMIC_ACQUIRE) == 0) {
@@ -3807,6 +4304,17 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
         return -ENOMEM;
     }
 
+    if ((msg->aux0 & BOOT_MAP_FLAG_VVAR) != 0) {
+        long m = sc6(SYS_mmap, (long)seg_start, (long)seg_len, PROT_READ,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (m != (long)seg_start) return (m < 0) ? (int32_t)m : -ENOMEM;
+        tracked_va_add_locked(seg_start, seg_len,
+                              VA_FLAG_NO_WRITE | VA_FLAG_NO_EXEC | VA_FLAG_DONTEXPAND, 0);
+        *prev_seg_prot = PROT_READ;
+        *prev_seg_end = seg_end;
+        return 0;
+    }
+
     /* Preserve bytes from a preceding PT_LOAD if two or more segments share a host page. */
     int shares_first = (seg_start < *prev_seg_end && seg_start + g_page_size == *prev_seg_end);
 
@@ -3823,6 +4331,9 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
             long m = sc6(SYS_mmap, (long)seg_start, (long)seg_len, (long)dprot,
                          MAP_PRIVATE | MAP_FIXED, recv_fd, (long)msg->file_off);
             if (m == (long)seg_start) {
+                if ((msg->aux0 & BOOT_MAP_FLAG_VDSO) != 0) {
+                    tracked_va_add_locked(seg_start, seg_len, VA_FLAG_VDSO, 0);
+                }
                 *prev_seg_prot = dprot;
                 *prev_seg_end = seg_end;
                 return 0;
@@ -3861,7 +4372,11 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
         return st;
     }
     if (msg->filesz > 0) {
-        tracked_va_add_locked(seg_start, seg_len, VA_FLAG_FILE_ANON, 0);
+        uint32_t bflags = VA_FLAG_FILE_ANON;
+        if ((msg->aux0 & BOOT_MAP_FLAG_VDSO) != 0) {
+            bflags |= VA_FLAG_VDSO;
+        }
+        tracked_va_add_locked(seg_start, seg_len, bflags, 0);
     }
 
     uint32_t prot = msg->prot & 7u;
@@ -4217,6 +4732,7 @@ void guest_helper_main(uint64_t *init_sp) {
     g_sigret_va = NATIVE_SIGRET_STUB_VA;
 
     g_has_sme = (hwcap2 & HWCAP2_SME_BIT) ? 1u : 0u;
+    g_has_dit = (hwcap & (1ULL << 24)) ? 1u : 0u;
     g_ever_multithreaded = 0u;
     uint64_t cntfrq = read_cntfrq();
     if (cntfrq == 0) cntfrq = 19200000ULL;

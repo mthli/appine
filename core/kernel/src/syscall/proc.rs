@@ -371,7 +371,8 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
             return Err(Errno::EINTR);
         }
         p_proc.drain_deferred_maps(&mut cx.mm_mut());
-        let child_mm = cx.mm().fork_native(child_host_pid);
+        let child_mm = cx.mm().fork_native(child_proc.live_host_tid());
+        child_proc.sync_mdwe(child_mm.mdwe_refuse_exec_gain());
         drop(fork_guard);
         let fork_tls = (flags & CLONE_SETTLS != 0).then_some(tls);
         native_child = Some(NativeChild {
@@ -569,6 +570,8 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     )?;
     let mut native_clone_slot = None;
     if let Some(nc) = native_child {
+        nc.proc
+            .sync_time_ns_offsets(task.ns.borrow().time.offsets_ns() != [0, 0]);
         task.native_exec.set(true);
         *task.native.borrow_mut() = Some(nc.thread);
         task.sync.set_native_ids(nc.host_pid, 0);
@@ -656,12 +659,61 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         }
     }
 
+    // When ptrace will stop the parent in PTRACE_EVENT_CLONE/VFORK, spawn the native CLONE_VM
+    // child host thread synchronously BEFORE stopping so the tracer never deadlocks waiting for
+    // the new thread to appear.
+    let mut native_clone_spawned = false;
+    if traced.is_some()
+        && let Some((p_proc, child_slot)) = native_clone_slot.clone()
+    {
+        let p_slot = cx
+            .task
+            .native
+            .borrow()
+            .as_ref()
+            .map(crate::native::NativeThread::slot_idx);
+        if let Some(p_slot) = p_slot {
+            let p_sync = cx.task.sync.clone();
+            let p_event = cx.task.event.clone();
+            let p_proc_sync = p_proc.clone();
+            let res = cx.unlocked(move || {
+                crate::native::execute_clone_thread_sync(
+                    &p_proc_sync,
+                    p_slot,
+                    &p_sync,
+                    &p_event,
+                    child_slot,
+                    stack,
+                    tls,
+                    flags,
+                    child_vtid,
+                )
+            });
+            match res {
+                Ok(child_htid) => {
+                    child_sync.set_native_ids(p_proc.host_pid(), child_htid);
+                    native_clone_spawned = true;
+                }
+                Err(err) => {
+                    crate::native::abort_unstarted_clone_child(
+                        cx.k(),
+                        &p_proc,
+                        child_slot,
+                        tid,
+                        vfork_done,
+                    );
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     // The tracer enabled this event: report the new thread (PTRACE_EVENT_FORK, VFORK, CLONE), with
     // the number the tracer sees (Linux's ptrace_event_pid)
     if let Some(e) = traced
         && !crate::ptrace::event(cx, cpu, e, crate::ptrace::tracer_pid_of(cx, tid) as u64)
     {
-        if let Some((p_proc, child_slot)) = native_clone_slot {
+        if !native_clone_spawned && let Some((p_proc, child_slot)) = native_clone_slot {
             crate::native::abort_unstarted_clone_child(
                 cx.k(),
                 &p_proc,
@@ -674,7 +726,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
     }
     // For native CLONE_VM (pthread_create or CLONE_VFORK), stage ACT_CLONE_THREAD so
     // `native::run_loop` spawns the child host thread before blocking on `vfork_done`.
-    if let Some((_, child_slot)) = native_clone_slot {
+    if !native_clone_spawned && let Some((_, child_slot)) = native_clone_slot {
         if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
             nt.stage_clone_thread(
                 child_slot, stack, tls, flags, vtid, child_vtid, tid, child_sync, vfork_done,
@@ -1299,8 +1351,9 @@ fn exec(
         }
         g.sighand.borrow_mut().reset_on_exec();
     }
-    // Terminate the previous native helper (if any) before installing the new address space, and
-    // defer dropping the `Arc<NativeProc>` until outside the BKL so waitpid never blocks BKL waiters.
+    // Snapshot any accumulated CPU time from the outgoing native helper before terminating it,
+    // and defer dropping the `Arc<NativeProc>` until outside the BKL so waitpid never blocks BKL waiters.
+    cx.task.snapshot_native_cpu();
     let old_native_proc = cx
         .task
         .native
@@ -1312,6 +1365,9 @@ fn exec(
             let g = cx.t.group.borrow();
             spawned.proc.set_ids(native_ids_for(&g, &g.cred));
         }
+        spawned
+            .proc
+            .sync_time_ns_offsets(cx.task.ns.borrow().time.offsets_ns() != [0, 0]);
         cx.t.group.borrow_mut().native_proc = Some(spawned.proc.clone());
         cx.task
             .attach_native_main(spawned.proc, spawned.host_pid, spawned.host_tid);
@@ -1329,6 +1385,9 @@ fn exec(
     crate::futex::pi_owners_exited(cx.kr(), &mut cx.shared.futexes(), Some(task.tid.get()));
     mm.mdwe = cx.mm().inherited_mdwe();
     mm.memory_merge = cx.mm().memory_merge;
+    if let Some(nt) = cx.task.native.borrow().as_ref() {
+        nt.proc().sync_mdwe(mm.mdwe_refuse_exec_gain());
+    }
     let mm = mm.into_shared();
     mm.borrow_mut().add_user(task.sync.clone());
     // SAFETY: the new address space is held by the TaskState; the old one may be released by this
@@ -1495,6 +1554,43 @@ pub(crate) fn label_image(
     exe: (&Rc<[u8]>, u64, Option<crate::vfs::MountId>),
     interp: Option<(Rc<[u8]>, u64, Option<crate::vfs::MountId>)>,
 ) {
+    if mm.is_native() {
+        let record_image = |mm: &mut Mm,
+                            segs: &[(u64, u64, u64)],
+                            fallback: (u64, u64),
+                            name: &[u8],
+                            ino: u64,
+                            mnt: Option<crate::vfs::MountId>| {
+            let mut record = |start: u64, len: u64, off: u64| {
+                mm.native_record_map_full(
+                    start,
+                    len,
+                    off,
+                    Some(name.to_vec()),
+                    ino,
+                    None,
+                    0,
+                    None,
+                    None,
+                    0,
+                    mnt,
+                );
+            };
+            if !segs.is_empty() {
+                for &(seg_start, file_len, file_off) in segs {
+                    record(seg_start, file_len, file_off);
+                }
+            } else if fallback.1 > fallback.0 {
+                record(fallback.0, fallback.1 - fallback.0, 0);
+            }
+        };
+        let (main_segs, interp_segs) = mm.take_native_image_segs();
+        record_image(mm, &main_segs, image.main, exe.0, exe.1, exe.2);
+        if let (Some((_, start, end)), Some((name, ino, mnt))) = (&image.interp, interp) {
+            record_image(mm, &interp_segs, (*start, *end), &name, ino, mnt);
+        }
+        return;
+    }
     let label_range = |mm: &mut Mm,
                        start: u64,
                        end: u64,
@@ -1502,13 +1598,9 @@ pub(crate) fn label_image(
                        ino: u64,
                        mnt: Option<crate::vfs::MountId>| {
         let len = end - start;
-        if mm.is_native() {
-            mm.native_record_map(start, len, 0, Some(name.to_vec()), ino, None);
-        } else {
-            mm.label(start, len, Some(name), ino);
-            if let Some(mnt) = mnt {
-                mm.set_mnt(start, len, mnt);
-            }
+        mm.label(start, len, Some(name), ino);
+        if let Some(mnt) = mnt {
+            mm.set_mnt(start, len, mnt);
         }
     };
     if image.main.1 > image.main.0 {

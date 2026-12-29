@@ -418,6 +418,9 @@ pub(super) fn mmap(
         }
     }
     if cx.task.native_exec.get() {
+        if low {
+            return Err(Errno::EPERM);
+        }
         // Unpopulated FUSE fill FDs rely on soft-MMU demand paging and must not be handed raw
         // to the native helper.
         if fuse_fill.is_some() {
@@ -438,6 +441,7 @@ pub(super) fn mmap(
                 nt.stage_map_fd(crate::native::MapFdArgs {
                     host_fd,
                     readonly_only,
+                    no_exec: deny_exec,
                     addr,
                     len,
                     prot,
@@ -449,6 +453,8 @@ pub(super) fn mmap(
                     scan_fast_svc: false,
                     fixed_overlaps_pinned: true,
                     allow_exec_cache: false,
+                    shm: None,
+                    mnt: file_mnt,
                 })?;
             } else if let Some((host_fd, off, may_write)) = file {
                 let readonly_only = shared_map && (!may_write || deny_write);
@@ -468,6 +474,7 @@ pub(super) fn mmap(
                 if let Err(err) = nt.stage_map_fd(crate::native::MapFdArgs {
                     host_fd,
                     readonly_only,
+                    no_exec: deny_exec,
                     addr,
                     len,
                     prot,
@@ -479,6 +486,8 @@ pub(super) fn mmap(
                     scan_fast_svc,
                     fixed_overlaps_pinned,
                     allow_exec_cache,
+                    shm: None,
+                    mnt: file_mnt,
                 }) {
                     if ovl_hold_id != 0 {
                         cx.mm_mut().native_release_ovl_hold(ovl_hold_id);
@@ -498,6 +507,7 @@ pub(super) fn mmap(
                 nt.stage_map_fd(crate::native::MapFdArgs {
                     host_fd: mfd.as_raw_fd(),
                     readonly_only: true,
+                    no_exec: deny_exec,
                     addr,
                     len,
                     prot,
@@ -509,6 +519,8 @@ pub(super) fn mmap(
                     scan_fast_svc: false,
                     fixed_overlaps_pinned,
                     allow_exec_cache: false,
+                    shm: None,
+                    mnt: file_mnt,
                 })?;
             } else {
                 nt.stage_map_anon(addr, len, prot, flags);
@@ -1056,6 +1068,19 @@ pub(super) fn mlock(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32, lock: bool
     if end == start {
         return Ok(0);
     }
+    if cx.task.native_exec.get() {
+        let sys_nr = if !lock {
+            crate::native::SYS_MUNLOCK
+        } else if flags != 0 {
+            crate::native::SYS_MLOCK2
+        } else {
+            crate::native::SYS_MLOCK
+        };
+        if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
+            nt.stage_mlock_op(sys_nr, addr, len, flags as u64);
+        }
+        return Ok(0);
+    }
     cx.mm_mut().set_locked(start, span, lock)?;
     if lock && flags & MLOCK_ONFAULT == 0 {
         populate_range(cx, start, span, true)?;
@@ -1072,12 +1097,14 @@ pub(super) fn mlockall(cx: &mut Cx<'_>, flags: u32) -> SysResult {
     }
     if flags & MCL_CURRENT != 0 {
         let mm = cx.mm();
-        let more = mm.size() - mm.locked_bytes();
+        let more = mm.size().saturating_sub(mm.locked_bytes());
         drop(mm);
         check_memlock(cx, more)?;
-        cx.mm_mut().set_all_locked(true);
-        if flags & MCL_ONFAULT == 0 {
-            let _ = populate_range(cx, 0, u64::MAX, false);
+        if !cx.task.native_exec.get() {
+            cx.mm_mut().set_all_locked(true);
+            if flags & MCL_ONFAULT == 0 {
+                let _ = populate_range(cx, 0, u64::MAX, false);
+            }
         }
     } else if cx.memlock_limit() == 0 {
         return Err(Errno::EPERM);
@@ -1085,14 +1112,34 @@ pub(super) fn mlockall(cx: &mut Cx<'_>, flags: u32) -> SysResult {
     let mut mm = cx.mm_mut();
     mm.lock_future = flags & MCL_FUTURE != 0;
     mm.lock_onfault = flags & MCL_ONFAULT != 0;
+    if cx.task.native_exec.get() && flags & MCL_CURRENT != 0 {
+        mm.native_all_locked = true;
+    }
+    drop(mm);
+    if cx.task.native_exec.get()
+        && let Some(nt) = cx.task.native.borrow_mut().as_mut()
+    {
+        nt.proc().sync_mcl_future(flags & MCL_FUTURE != 0);
+        nt.stage_mlock_op(crate::native::SYS_MLOCKALL, flags as u64, 0, 0);
+    }
     Ok(0)
 }
 
 pub(super) fn munlockall(cx: &mut Cx<'_>) -> SysResult {
     let mut mm = cx.mm_mut();
-    mm.set_all_locked(false);
+    if !cx.task.native_exec.get() {
+        mm.set_all_locked(false);
+    }
     mm.lock_future = false;
     mm.lock_onfault = false;
+    mm.native_all_locked = false;
+    drop(mm);
+    if cx.task.native_exec.get()
+        && let Some(nt) = cx.task.native.borrow_mut().as_mut()
+    {
+        nt.proc().sync_mcl_future(false);
+        nt.stage_mlock_op(crate::native::SYS_MUNLOCKALL, 0, 0, 0);
+    }
     Ok(0)
 }
 

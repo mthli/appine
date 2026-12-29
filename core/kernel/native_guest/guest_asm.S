@@ -84,8 +84,10 @@ enter_guest_initial:
     br x16
 .size enter_guest_initial, . - enter_guest_initial
 
-/* host_clone_thread(uint64_t flags, void *child_stack_top, void (*fn)(void *), void *arg)
- * Spawns a real host thread via SYS_clone(220) running fn(arg) on child_stack_top.
+/* host_clone_thread(uint64_t flags, void *child_stack_top, void (*fn)(void *), void *arg,
+ *                   uint32_t *ctid)
+ * Spawns a real host thread via SYS_clone(220) running fn(arg) on child_stack_top, passing `ctid`
+ * in x4 (e.g. for CLONE_CHILD_CLEARTID so the host kernel clears and wakes it only after exit).
  * Returns child host tid in parent (or -errno). */
 .global host_clone_thread
 .hidden host_clone_thread
@@ -96,7 +98,7 @@ host_clone_thread:
     stp x2, x3, [x1]
     mov x2, #0
     mov x3, #0
-    mov x4, #0
+    /* x4 already holds ctid */
     mov x8, #220 /* SYS_clone */
     svc #0
     cbnz x0, 1f
@@ -108,6 +110,22 @@ host_clone_thread:
 1:
     ret
 .size host_clone_thread, . - host_clone_thread
+
+/* exit_thread_releasing_slot(uint32_t *slot_state)
+ * Stores SLOT_FREE (0) with release semantics and immediately invokes SYS_exit(0) without
+ * touching SP or any stack/ThreadCtx memory after the store. Caller masks all signals first. */
+.global exit_thread_releasing_slot
+.hidden exit_thread_releasing_slot
+.type exit_thread_releasing_slot, %function
+exit_thread_releasing_slot:
+    mov  w1, #0
+    stlr w1, [x0]
+    mov  x0, #0
+    mov  x8, #93 /* SYS_exit */
+    svc  #0
+1:
+    b    1b
+.size exit_thread_releasing_slot, . - exit_thread_releasing_slot
 
 /* host_sigreturn_frame(const void *rt_sigframe, uint64_t tpidr):
  * Restores TPIDR_EL0, points SP at a 16-byte-aligned Linux AArch64 rt_sigframe on the host
@@ -260,6 +278,58 @@ safe_store_u32_guest:
     ret
 .size safe_store_u32_guest, . - safe_store_u32_guest
 
+/* safe_load_u32_guest(struct ThreadCtx *tctx, const uint32_t *addr, uint32_t *out):
+ * Atomically loads a 32-bit word (acquire) from guest `addr` with per-thread fault recovery at
+ * tctx->fault_recover_pc (offset 24). Returns 0 on success or -EFAULT (-14) on SIGSEGV/SIGBUS. */
+.global safe_load_u32_guest
+.hidden safe_load_u32_guest
+.type safe_load_u32_guest, %function
+safe_load_u32_guest:
+    adr  x3, .Lsafe_load_fault
+    str  x3, [x0, #24]
+    ldar w3, [x1]
+    str  xzr, [x0, #24]
+    str  w3, [x2]
+    mov  x0, #0
+    ret
+.Lsafe_load_fault:
+    str  xzr, [x0, #24]
+    mov  x0, #-14 /* -EFAULT */
+    ret
+.size safe_load_u32_guest, . - safe_load_u32_guest
+
+/* safe_cas_u32_guest(struct ThreadCtx *tctx, uint32_t *addr, uint32_t *expected, uint32_t desired):
+ * Hardware-atomic 32-bit compare-and-swap (seq_cst, ARMv8.0 ldaxr/stlxr) on guest `addr` with
+ * per-thread fault recovery at tctx->fault_recover_pc (offset 24).
+ * Returns 0 on swap, 1 on mismatch (*expected updated with observed value), or -EFAULT (-14). */
+.global safe_cas_u32_guest
+.hidden safe_cas_u32_guest
+.type safe_cas_u32_guest, %function
+safe_cas_u32_guest:
+    adr  x4, .Lsafe_cas_fault
+    str  x4, [x0, #24]
+    ldr  w5, [x2]
+1:
+    ldaxr w6, [x1]
+    cmp  w6, w5
+    b.ne .Lsafe_cas_mismatch
+    stlxr w7, w3, [x1]
+    cbnz w7, 1b
+    str  xzr, [x0, #24]
+    mov  x0, #0
+    ret
+.Lsafe_cas_mismatch:
+    clrex
+    str  xzr, [x0, #24]
+    str  w6, [x2]
+    mov  x0, #1
+    ret
+.Lsafe_cas_fault:
+    str  xzr, [x0, #24]
+    mov  x0, #-14 /* -EFAULT */
+    ret
+.size safe_cas_u32_guest, . - safe_cas_u32_guest
+
 /* safe_copy_cstr_from_guest(struct ThreadCtx *tctx, uint8_t *dst, uint64_t src_va, size_t max_len):
  * Copies a NUL-terminated string from guest `src_va` into `dst` (strictly < max_len bytes excl. NUL)
  * with per-thread fault recovery registered at tctx->fault_recover_pc (offset 24).
@@ -360,20 +430,23 @@ fast_svc_island_dispatch_start:
     br   x16                         /* enter native_fast_svc_entry with x30 = stub_i + 16 */
 fast_svc_island_dispatch_end:
 
-/* 32-byte per-site stub template (bl at +12 and b at +28 are patched per site). */
+/* 32-byte per-site stub template (bl at +12 and b at +28 are patched per site).
+ * Reserves a 128-byte red zone below guest SP (`sub sp, sp, #160`) so callers storing live
+ * values at negative SP offsets across `svc #0` (such as Go's `runtime.clone` at `[sp-32..-8]`)
+ * are never clobbered. */
 .balign 4
 .global fast_svc_stub_template_start
 .hidden fast_svc_stub_template_start
 .global fast_svc_stub_template_end
 .hidden fast_svc_stub_template_end
 fast_svc_stub_template_start:
-    sub  sp, sp, #32                 /* +0:  guest_sp - 32 (16B aligned) */
+    sub  sp, sp, #160                /* +0:  guest_sp - 160 (16B aligned, skips 128B red zone) */
     stp  x16, x30, [sp]              /* +4:  save guest x16, x30 */
     str  x17, [sp, #16]              /* +8:  save guest x17 */
     nop                              /* +12: patched -> bl island_dispatch */
     ldr  x17, [sp, #16]              /* +16: restore guest x17 (return target of ret) */
     ldp  x16, x30, [sp]              /* +20: restore guest x16, x30 */
-    add  sp, sp, #32                 /* +24: restore guest sp */
+    add  sp, sp, #160                /* +24: restore guest sp */
     nop                              /* +28: patched -> b (S + 4) */
 fast_svc_stub_template_end:
 
@@ -513,13 +586,21 @@ native_fast_svc_entry:
     str  x1,  [x17, #240]            /* frame->regs.x[30] */
     str  x3,  [x17, #256]            /* frame->regs.pc = ret_pc */
 
-    /* Save original guest_sp = sp + 32 and stub_ret_lr = x30 */
-    add  x4,  sp,  #32
+    /* Save original guest_sp = sp + 160 and stub_ret_lr = x30 */
+    add  x4,  sp,  #160
     str  x4,  [x17, #248]            /* frame->regs.sp */
     str  x30, [x17, #800]            /* frame->stub_ret_lr */
 
-    /* Save NZCV, TPIDR_EL0, FPCR, FPSR */
+    /* Save NZCV (+ PSTATE.DIT bit 24 when supported), TPIDR_EL0, FPCR, FPSR */
     mrs  x0, nzcv
+    adrp x1, g_has_dit
+    add  x1, x1, :lo12:g_has_dit
+    ldr  w1, [x1]
+    cbz  w1, .Lfast_no_dit
+    .inst 0xd53b42a1                 /* mrs x1, dit */
+    and  x1, x1, #(1 << 24)
+    orr  x0, x0, x1
+.Lfast_no_dit:
     str  x0, [x17, #264]             /* frame->regs.pstate */
     mrs  x0, tpidr_el0
     str  x0, [x17, #272]             /* frame->regs.tpidr */
@@ -604,9 +685,9 @@ native_fast_svc_entry:
     and  x1, x1, #0xf0000000
     msr  nzcv, x1
 
-    /* Switch SP back to guest stub frame (frame->regs.sp - 32) and refresh gx16/gx30/gx17 */
+    /* Switch SP back to guest stub frame (frame->regs.sp - 160) and refresh gx16/gx30/gx17 */
     ldr  x16, [x17, #248]
-    sub  sp,  x16, #32
+    sub  sp,  x16, #160
     ldp  x0,  x1,  [x17, #128]       /* gx16, gx17 */
     ldr  x2,  [x17, #240]            /* gx30 */
     stp  x0,  x2,  [sp, #0]

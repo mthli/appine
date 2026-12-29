@@ -61,6 +61,7 @@ const RPC_VFORK_WAIT: u32 = 5;
 const RPC_MAP_DONE: u32 = 7;
 const RPC_UNMAP_NOTIFY: u32 = 8;
 const RPC_RELEASE_HOLD: u32 = 9;
+const RPC_MREMAP_NOTIFY: u32 = 10;
 
 const ACT_RESUME: u32 = 1;
 const ACT_EXIT_THREAD: u32 = 2;
@@ -71,12 +72,28 @@ const ACT_CLONE_THREAD: u32 = 6;
 const ACT_FORK_PROC: u32 = 7;
 const ACT_DELIVER_SIG: u32 = 8;
 const ACT_SIGRETURN: u32 = 9;
+const ACT_UNMAP: u32 = 10;
+const ACT_MLOCK_OP: u32 = 11;
+
+pub(crate) const SYS_MLOCK: u32 = 228;
+pub(crate) const SYS_MUNLOCK: u32 = 229;
+pub(crate) const SYS_MLOCKALL: u32 = 230;
+pub(crate) const SYS_MUNLOCKALL: u32 = 231;
+pub(crate) const SYS_MLOCK2: u32 = 284;
+
+const HDR_FLAG_NO_LOCAL_SYSCALLS: u32 = 1 << 0;
+const HDR_FLAG_TIME_NS_OFFSETS: u32 = 1 << 1;
+const HDR_FLAG_KERNEL_FUTEX: u32 = 1 << 2;
+const HDR_FLAG_READ_IMPLIES_EXEC: u32 = 1 << 3;
+const HDR_FLAG_MDWE: u32 = 1 << 4;
+const HDR_FLAG_MCL_FUTURE: u32 = 1 << 5;
 
 const MAP_FD_FLAG_PINNED: u32 = 1 << 8;
 const MAP_FD_FLAG_ACK_VA: u32 = 1 << 9;
 const MAP_FD_FLAG_NO_REWRITE: u32 = 1 << 10;
 const MAP_FD_FLAG_EXEC_MEMFD: u32 = 1 << 11;
 const MAP_FD_FLAG_NO_WRITE: u32 = 1 << 12;
+const MAP_FD_FLAG_NO_EXEC: u32 = 1 << 13;
 
 const FORK_RESUME_SET_SP: u32 = 1 << 0;
 const FORK_RESUME_SET_TLS: u32 = 1 << 1;
@@ -257,6 +274,8 @@ impl Drop for InlineIoGuard<'_> {
 const BOOT_GO_FLAG_FAST_SVC: u32 = 1 << 0;
 const BOOT_MAP_FLAG_DIRECT: u32 = 1 << 1;
 const BOOT_MAP_FLAG_EXEC_MEMFD: u32 = 1 << 2;
+const BOOT_MAP_FLAG_VVAR: u32 = 1 << 3;
+const BOOT_MAP_FLAG_VDSO: u32 = 1 << 4;
 
 const BOOT_CMD_MAP_SEG: u32 = 1;
 const BOOT_CMD_MAP_STACK: u32 = 2;
@@ -265,7 +284,10 @@ const BOOT_CMD_GO: u32 = 3;
 const ZYGOTE_MAGIC: u32 = 0x4150_5A47;
 const ZYGOTE_CMD_SPAWN: u32 = 1;
 
+#[cfg(target_os = "android")]
 const DEFAULT_MAX_NATIVE_PROCS: usize = 16;
+#[cfg(not(target_os = "android"))]
+const DEFAULT_MAX_NATIVE_PROCS: usize = 2048;
 
 /// Host Linux kernel page size (4 KiB, 16 KiB, or 64 KiB) used by the native helper.
 #[inline]
@@ -386,7 +408,7 @@ struct NativeShmHeader {
     ctrl_rx_seq: AtomicU32,
     ctrl_rx_wait: AtomicU32,
     memfd_exec_blocked: AtomicU32,
-    _pad_hdr: u32,
+    hdr_flags: AtomicU32,
     unmap_tx_seq: AtomicU32,
     _pad_hdr2: u32,
 }
@@ -1580,6 +1602,87 @@ pub(crate) fn vm_read(host_pid: i32, addr: u64, dst: &mut [u8]) -> Result<(), Er
     Ok(())
 }
 
+/// Reads the longest readable leading prefix of `[addr, addr + dst.len())` from the native helper.
+pub(crate) fn vm_read_partial(host_pid: i32, addr: u64, dst: &mut [u8]) -> usize {
+    if dst.is_empty() || addr >= GUEST_VA_LIMIT {
+        return 0;
+    }
+    let max_len = ((GUEST_VA_LIMIT - addr) as usize).min(dst.len());
+    let mut done = 0usize;
+    while done < max_len {
+        let Some(cur) = addr.checked_add(done as u64) else {
+            break;
+        };
+        let local = libc::iovec {
+            iov_base: dst[done..max_len].as_mut_ptr().cast(),
+            iov_len: max_len - done,
+        };
+        let remote = libc::iovec {
+            iov_base: cur as *mut libc::c_void,
+            iov_len: max_len - done,
+        };
+        let n = unsafe { libc::process_vm_readv(host_pid, &local, 1, &remote, 1, 0) };
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
+    }
+    done
+}
+
+/// Returns `(total_ns, sys_ns)` CPU time consumed by native helper thread `(host_pid, host_tid)`.
+/// Uses the host per-thread POSIX CPU clock for nanosecond total time and `/proc/<pid>/task/<tid>/stat`
+/// for kernel-mode time (and total fallback).
+pub(crate) fn helper_thread_cpu_ns(host_pid: i32, host_tid: i32) -> (u64, u64) {
+    if host_pid <= 0 || host_tid <= 0 {
+        return (0, 0);
+    }
+    static TICK_NS: OnceLock<u64> = OnceLock::new();
+    let tick_ns = *TICK_NS.get_or_init(|| {
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz > 0 {
+            1_000_000_000u64 / (hz as u64)
+        } else {
+            10_000_000u64
+        }
+    });
+    let (stat_total, sys_ns, single_thread) =
+        std::fs::read_to_string(format!("/proc/{host_pid}/task/{host_tid}/stat"))
+            .ok()
+            .and_then(|raw| {
+                let after = raw.get(raw.rfind(')')? + 1..)?;
+                let mut fields = after.split_whitespace();
+                let utime: u64 = fields.nth(11)?.parse().ok()?;
+                let stime: u64 = fields.next()?.parse().ok()?;
+                // Field 20 (num_threads) is 5 fields after field 15 (stime).
+                let num_threads: u64 = fields.nth(4)?.parse().ok().unwrap_or(2);
+                Some((
+                    utime.saturating_add(stime).saturating_mul(tick_ns),
+                    stime.saturating_mul(tick_ns),
+                    num_threads == 1,
+                ))
+            })
+            .unwrap_or((0, 0, false));
+    // Linux allows cross-process POSIX process CPU clock (`MAKE_PROCESS_CPUCLOCK(pid, SCHED)` =
+    // `(~pid << 3) | 2`) with nanosecond precision; use it whenever this helper has a single thread.
+    let clk_total = if single_thread {
+        let proc_clk = ((!(host_pid as u32) << 3) | 2u32) as libc::clockid_t;
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(proc_clk, &mut ts) } == 0 && ts.tv_sec >= 0 {
+            Some((ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let total_ns = clk_total.unwrap_or(stat_total).max(sys_ns);
+    (total_ns, sys_ns)
+}
+
 pub(crate) fn vm_write(host_pid: i32, addr: u64, data: &[u8]) -> Result<(), Errno> {
     check_guest_va_range(addr, data.len())?;
     if data.is_empty() {
@@ -1602,6 +1705,60 @@ pub(crate) fn vm_write(host_pid: i32, addr: u64, data: &[u8]) -> Result<(), Errn
         done += n as usize;
     }
     Ok(())
+}
+
+/// Reads guest memory via `/proc/<host_pid>/mem` (`FOLL_FORCE`), allowing reads of `PROT_NONE`
+/// pages and triggering `MAP_GROWSDOWN` expansion as Linux's `/proc/<pid>/mem` does.
+pub(crate) fn vm_read_force(host_pid: i32, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    check_guest_va_range(addr, dst.len())?;
+    let path = CString::new(format!("/proc/{host_pid}/mem")).map_err(|_| Errno::EFAULT)?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return vm_read(host_pid, addr, dst);
+    }
+    let mut done = 0usize;
+    let mut res = Ok(());
+    while done < dst.len() {
+        let off = (addr + done as u64) as libc::off_t;
+        let n = unsafe { libc::pread(fd, dst[done..].as_mut_ptr().cast(), dst.len() - done, off) };
+        if n <= 0 {
+            res = Err(Errno::EFAULT);
+            break;
+        }
+        done += n as usize;
+    }
+    unsafe { libc::close(fd) };
+    res
+}
+
+/// Writes guest memory via `/proc/<host_pid>/mem` (`FOLL_FORCE`), allowing writes to read-only or
+/// `PROT_NONE` private mappings and triggering `MAP_GROWSDOWN` expansion as Linux does.
+pub(crate) fn vm_write_force(host_pid: i32, addr: u64, data: &[u8]) -> Result<(), Errno> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    check_guest_va_range(addr, data.len())?;
+    let path = CString::new(format!("/proc/{host_pid}/mem")).map_err(|_| Errno::EFAULT)?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return vm_write(host_pid, addr, data);
+    }
+    let mut done = 0usize;
+    let mut res = Ok(());
+    while done < data.len() {
+        let off = (addr + done as u64) as libc::off_t;
+        let n = unsafe { libc::pwrite(fd, data[done..].as_ptr().cast(), data.len() - done, off) };
+        if n <= 0 {
+            res = Err(Errno::EFAULT);
+            break;
+        }
+        done += n as usize;
+    }
+    unsafe { libc::close(fd) };
+    res
 }
 
 fn vm_read_cstr_chunks(
@@ -2023,7 +2180,7 @@ impl<'a> SlotRef<'a> {
             st.sp = std::ptr::addr_of!((*self.ptr).sp).read();
             st.pc = std::ptr::addr_of!((*self.ptr).pc).read();
             st.tpidr_el0 = std::ptr::addr_of!((*self.ptr).tpidr).read();
-            st.nzcv = std::ptr::addr_of!((*self.ptr).pstate).read() & 0xf000_0000;
+            crate::ptrace::set_pstate(st, std::ptr::addr_of!((*self.ptr).pstate).read());
         }
     }
 
@@ -2281,6 +2438,9 @@ struct DeferredMapRecord {
     offset: u64,
     name: Option<Vec<u8>>,
     ino: u64,
+    shared_file_id: Option<(u64, u64)>,
+    map_flags: u8,
+    mnt: Option<crate::vfs::MountId>,
 }
 
 #[derive(Default)]
@@ -2312,12 +2472,17 @@ fn seq_ge(a: u32, b: u32) -> bool {
 /// Shared ownership of one running helper process (`libappine_native_guest.so`).
 pub(crate) struct NativeProc {
     host_pid: i32,
+    /// Live host thread TID for `process_vm_{readv,writev}` and `/proc/<tid>/maps`. Starts at
+    /// `host_pid` (slot 0) and switches to another live helper slot's TID if slot 0 exits via
+    /// `SYS_exit` while worker threads remain alive.
+    live_host_tid: Arc<AtomicI32>,
     direct_child: bool,
     /// Optional race-free `pidfd` (created atomically via `CLONE_PIDFD` in Zygote) so liveness
     /// checks and `SIGKILL` on teardown can never target a reused host PID.
     pidfd: Option<OwnedFd>,
     max_procs: usize,
     reaped: AtomicBool,
+    slot_released: AtomicBool,
     clean_exit: AtomicBool,
     exit_status: AtomicI32,
     active_threads: AtomicU32,
@@ -2360,10 +2525,12 @@ impl NativeProc {
         slots[0] = true;
         Arc::new(Self {
             host_pid,
+            live_host_tid: Arc::new(AtomicI32::new(host_pid)),
             direct_child,
             pidfd,
             max_procs,
             reaped: AtomicBool::new(false),
+            slot_released: AtomicBool::new(false),
             clean_exit: AtomicBool::new(false),
             exit_status: AtomicI32::new(-1),
             active_threads: AtomicU32::new(0),
@@ -2480,12 +2647,34 @@ impl NativeProc {
             ready.sort_by_key(|(commit_seq, _, _, _)| *commit_seq);
         }
         for (commit_seq, va, len, rec) in ready {
-            mm.native_record_map_seq(va, len, rec.offset, rec.name, rec.ino, None, commit_seq);
+            mm.native_record_map_full(
+                va,
+                len,
+                rec.offset,
+                rec.name,
+                rec.ino,
+                None,
+                commit_seq,
+                rec.shared_file_id,
+                None,
+                rec.map_flags,
+                rec.mnt,
+            );
         }
     }
 
     fn mark_clean_exit(&self) {
         self.clean_exit.store(true, Ordering::Release);
+    }
+
+    /// Releases this helper's `ACTIVE_PROCS` reservation idempotently. Called when the last
+    /// `NativeThread` completes exit accounting (before `task::exit` -> `finish_group` wakes a
+    /// waiting parent) and again in `Drop for NativeProc` for helpers dropped before any thread
+    /// attached.
+    fn release_proc_slot(&self) {
+        if !self.slot_released.swap(true, Ordering::AcqRel) {
+            ACTIVE_PROCS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Populates the shared immutable ID cache (`[pid, ppid, uid, euid, gid, egid]`) and enables
@@ -2525,6 +2714,154 @@ impl NativeProc {
         let mut st = lock_unpoison(&self.id_state);
         st.disabled = true;
         self.shm.hdr().id_valid.store(0, Ordering::Release);
+    }
+
+    /// Returns true if the helper thread `host_tid` is outside an RPC (`SLOT_IDLE`) and blocked
+    /// in the host kernel (e.g. helper-local `SYS_futex`), so `/proc/<pid>/stat` reports `S`.
+    /// Uses only atomic SHM loads and host procfs (safe to call from any thread under the BKL).
+    pub(crate) fn is_tid_host_sleeping(&self, host_tid: i32) -> bool {
+        if self.host_pid <= 0 || host_tid <= 0 {
+            return false;
+        }
+        let mut found_idle = false;
+        for i in 0..NATIVE_MAX_SLOTS {
+            let slot = self.shm.slot(i);
+            if slot.host_tid().load(Ordering::Acquire) == host_tid {
+                found_idle = slot.state().load(Ordering::Acquire) == SLOT_IDLE;
+                break;
+            }
+        }
+        if !found_idle {
+            return false;
+        }
+        let Ok(raw) =
+            std::fs::read_to_string(format!("/proc/{}/task/{host_tid}/stat", self.host_pid))
+        else {
+            return false;
+        };
+        let Some(pos) = raw.rfind(')') else {
+            return false;
+        };
+        matches!(raw.as_bytes().get(pos + 2), Some(b'S' | b'D'))
+    }
+
+    /// Kicks every helper thread currently outside an RPC (`SLOT_IDLE`), e.g. sleeping in a
+    /// helper-local host `SYS_futex`, so it wakes and re-evaluates newly set `hdr_flags`.
+    fn kick_idle_threads(&self) {
+        if self.host_pid <= 0 {
+            return;
+        }
+        for i in 0..NATIVE_MAX_SLOTS {
+            let slot = self.shm.slot(i);
+            if slot.state().load(Ordering::Acquire) == SLOT_IDLE {
+                let htid = slot.host_tid().load(Ordering::Acquire);
+                if htid > 0 {
+                    kick_thread(self.host_pid, htid);
+                }
+            }
+        }
+    }
+
+    /// Sets or clears a single `HDR_FLAG_*` bit with release semantics.
+    fn set_hdr_flag(&self, bit: u32, enabled: bool) {
+        if enabled {
+            self.shm.hdr().hdr_flags.fetch_or(bit, Ordering::Release);
+        } else {
+            self.shm.hdr().hdr_flags.fetch_and(!bit, Ordering::Release);
+        }
+    }
+
+    /// Latches a `HDR_FLAG_*` bit with `SeqCst` semantics and kicks idle helper threads on its
+    /// `0 -> 1` transition so threads parked in host-local syscalls re-evaluate the new flag.
+    fn enable_hdr_flag_and_kick(&self, bit: u32) {
+        let prev = self.shm.hdr().hdr_flags.fetch_or(bit, Ordering::SeqCst);
+        if (prev & bit) == 0 {
+            self.kick_idle_threads();
+        }
+    }
+
+    /// Disables all helper-local non-memory syscalls and the Fast-SVC ID cache so guest `seccomp`
+    /// filters and `ptrace` tracers observe every syscall in `core/kernel`.
+    pub(crate) fn disable_local_syscalls(&self) {
+        self.disable_id_cache();
+        self.enable_hdr_flag_and_kick(HDR_FLAG_NO_LOCAL_SYSCALLS);
+    }
+
+    /// Updates `HDR_FLAG_TIME_NS_OFFSETS` to reflect whether this process's time namespace has
+    /// non-zero monotonic/boottime offsets.
+    pub(crate) fn sync_time_ns_offsets(&self, has_offsets: bool) {
+        self.set_hdr_flag(HDR_FLAG_TIME_NS_OFFSETS, has_offsets);
+    }
+
+    /// Switches classic `SYS_futex` onto `core/kernel`'s futex queue once a process uses `futex2`,
+    /// `futex_waitv`, or PI futexes so all futex waiters share one queue.
+    pub(crate) fn enable_kernel_futex(&self) {
+        self.enable_hdr_flag_and_kick(HDR_FLAG_KERNEL_FUTEX);
+    }
+
+    pub(crate) fn has_no_local_syscalls(&self) -> bool {
+        (self.shm.hdr().hdr_flags.load(Ordering::Acquire) & HDR_FLAG_NO_LOCAL_SYSCALLS) != 0
+    }
+
+    pub(crate) fn uses_kernel_futex(&self) -> bool {
+        (self.shm.hdr().hdr_flags.load(Ordering::Acquire)
+            & (HDR_FLAG_KERNEL_FUTEX | HDR_FLAG_NO_LOCAL_SYSCALLS))
+            != 0
+    }
+
+    pub(crate) fn sync_mcl_future(&self, enabled: bool) {
+        self.set_hdr_flag(HDR_FLAG_MCL_FUTURE, enabled);
+    }
+
+    pub(crate) fn sync_read_implies_exec(&self, enabled: bool) {
+        self.set_hdr_flag(HDR_FLAG_READ_IMPLIES_EXEC, enabled);
+    }
+
+    pub(crate) fn sync_mdwe(&self, enabled: bool) {
+        self.set_hdr_flag(HDR_FLAG_MDWE, enabled);
+    }
+
+    /// Returns the shared live host TID atomic used by `Mm` for `process_vm_{readv,writev}` and
+    /// `/proc/<tid>/maps`.
+    pub(crate) fn live_host_tid(&self) -> Arc<AtomicI32> {
+        Arc::clone(&self.live_host_tid)
+    }
+
+    /// Updates `live_host_tid` when `exiting_slot` is leaving or a new slot has published `htid`.
+    fn refresh_live_tid(&self, exiting_slot: Option<usize>) {
+        let cur = self.live_host_tid.load(Ordering::Acquire);
+        let cur_dead = exiting_slot.is_some_and(|s| {
+            let t = self.shm.slot(s).host_tid().load(Ordering::Acquire);
+            t == cur || (s == 0 && cur == self.host_pid)
+        });
+        if !cur_dead && cur > 0 {
+            return;
+        }
+        for i in 0..NATIVE_MAX_SLOTS {
+            if Some(i) == exiting_slot {
+                continue;
+            }
+            let slot = self.shm.slot(i);
+            if slot.state().load(Ordering::Acquire) != SLOT_FREE {
+                let t = slot.host_tid().load(Ordering::Acquire);
+                if t > 0 {
+                    self.live_host_tid.store(t, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn note_live_tid(&self, htid: i32) {
+        if htid <= 0 {
+            return;
+        }
+        let slot0 = self.shm.slot(0);
+        if slot0.state().load(Ordering::Acquire) == SLOT_FREE
+            && self.live_host_tid.load(Ordering::Acquire) == self.host_pid
+        {
+            self.live_host_tid.store(htid, Ordering::Release);
+        }
     }
 
     /// Increments the count of foreign thread groups sharing this helper (`CLONE_VFORK` /
@@ -2608,7 +2945,7 @@ impl NativeProc {
 
 impl Drop for NativeProc {
     fn drop(&mut self) {
-        ACTIVE_PROCS.fetch_sub(1, Ordering::AcqRel);
+        self.release_proc_slot();
         if self.host_pid > 0 && !self.reaped.swap(true, Ordering::AcqRel) {
             // Never SIGKILL a non-direct forked helper that already received a clean
             // ACT_EXIT_GROUP: its PID may already have been reaped by host init and reused.
@@ -2670,10 +3007,12 @@ pub(crate) fn abort_unstarted_clone_child(
     proc.abort_slot(child_slot);
 }
 
-/// Parameters for staging a file- or memfd-backed `ACT_MAP_FD` mapping from `syscall::mem::mmap`.
+/// Parameters for staging a file- or memfd-backed `ACT_MAP_FD` mapping from `syscall::mem::mmap`
+/// or `syscall::ipc::shmat`.
 pub(crate) struct MapFdArgs {
     pub host_fd: RawFd,
     pub readonly_only: bool,
+    pub no_exec: bool,
     pub addr: u64,
     pub len: u64,
     pub prot: u32,
@@ -2685,6 +3024,8 @@ pub(crate) struct MapFdArgs {
     pub scan_fast_svc: bool,
     pub fixed_overlaps_pinned: bool,
     pub allow_exec_cache: bool,
+    pub shm: Option<crate::ipc::ShmKey>,
+    pub mnt: Option<crate::vfs::MountId>,
 }
 
 enum MapFdSource {
@@ -2705,11 +3046,16 @@ struct PendingMapFd {
     ovl_hold_id: u64,
     scan_fast_svc: bool,
     no_write: bool,
+    no_exec: bool,
+    shared_file_id: Option<(u64, u64)>,
+    shm: Option<crate::ipc::ShmKey>,
+    map_flags: u8,
+    mnt: Option<crate::vfs::MountId>,
     ack_mode: MapAckMode,
 }
 
-/// Pending specialized reply queued by a syscall handler (`mmap`, `clone`) to be delivered to the
-/// helper by `run_loop`.
+/// Pending specialized reply queued by a syscall handler (`mmap`, `shmat`, `shmdt`, `clone`) to
+/// be delivered to the helper by `run_loop`.
 enum PendingAction {
     MapFd(PendingMapFd),
     MapAnon {
@@ -2717,6 +3063,16 @@ enum PendingAction {
         len: u64,
         prot: u32,
         flags: u32,
+    },
+    Unmap {
+        addr: u64,
+        len: u64,
+    },
+    MlockOp {
+        sys_nr: u32,
+        addr: u64,
+        len: u64,
+        flags: u64,
     },
     CloneThread {
         child_slot: usize,
@@ -2815,6 +3171,7 @@ impl NativeThread {
         let MapFdArgs {
             host_fd,
             readonly_only,
+            no_exec,
             addr,
             len,
             prot,
@@ -2826,12 +3183,21 @@ impl NativeThread {
             scan_fast_svc,
             fixed_overlaps_pinned,
             allow_exec_cache,
+            shm,
+            mnt,
         } = args;
+        let shared_file_id = if (flags & crate::mm::flags::MAP_SHARED) != 0 {
+            appine_hal::fstat(host_fd)
+                .ok()
+                .map(|st| (st.st_dev, st.st_ino))
+        } else {
+            None
+        };
         let ack_mode = map_fd_ack_mode(
-            pinned.is_some(),
+            pinned.is_some() || shm.is_some(),
             fixed_overlaps_pinned,
             ovl_hold_id != 0,
-            label.is_some(),
+            label.is_some() || shared_file_id.is_some() || mnt.is_some(),
         );
         let page = host_page_size();
         let aligned = len.checked_next_multiple_of(page).unwrap_or(0);
@@ -2839,6 +3205,7 @@ impl NativeThread {
             && !MEMFD_EXEC_BLOCKED.load(Ordering::Acquire)
             && pinned.is_none()
             && !readonly_only
+            && !no_exec
             && !scan_fast_svc
             && (prot & appine_engine::prot::EXEC) != 0
             && (flags & crate::mm::flags::MAP_PRIVATE) != 0
@@ -2861,6 +3228,25 @@ impl NativeThread {
             (MapFdSource::Direct(fd), no_write)
         };
 
+        let mut map_flags = 0u8;
+        if no_exec {
+            map_flags |= crate::mm::NATIVE_MAP_NO_EXEC;
+        }
+        if readonly_only {
+            map_flags |= crate::mm::NATIVE_MAP_NO_WRITE;
+        }
+        if (flags & crate::mm::flags::MAP_SHARED) != 0 && !readonly_only {
+            map_flags |= crate::mm::NATIVE_MAP_WRITABLE_SHARED;
+        }
+        if shm.is_some()
+            || label
+                .as_ref()
+                .and_then(|(n, _)| n.as_deref())
+                .is_some_and(|n| n.starts_with(b"/memfd:") || n.starts_with(b"/SYSV"))
+        {
+            map_flags |= crate::mm::NATIVE_MAP_SHMEM;
+        }
+
         self.pending_action = Some(PendingAction::MapFd(PendingMapFd {
             source,
             addr,
@@ -2873,6 +3259,11 @@ impl NativeThread {
             ovl_hold_id,
             scan_fast_svc,
             no_write,
+            no_exec,
+            shared_file_id,
+            shm,
+            map_flags,
+            mnt,
             ack_mode,
         }));
         Ok(())
@@ -2883,6 +3274,19 @@ impl NativeThread {
             addr,
             len,
             prot,
+            flags,
+        });
+    }
+
+    pub(crate) fn stage_unmap(&mut self, addr: u64, len: u64) {
+        self.pending_action = Some(PendingAction::Unmap { addr, len });
+    }
+
+    pub(crate) fn stage_mlock_op(&mut self, sys_nr: u32, addr: u64, len: u64, flags: u64) {
+        self.pending_action = Some(PendingAction::MlockOp {
+            sys_nr,
+            addr,
+            len,
             flags,
         });
     }
@@ -2924,11 +3328,20 @@ impl NativeThread {
         }
         if !self.counted_exit {
             self.counted_exit = true;
-            self.proc.active_threads.fetch_sub(1, Ordering::AcqRel);
+            self.proc.refresh_live_tid(Some(self.slot_idx));
+            if self.proc.active_threads.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.proc.release_proc_slot();
+            }
         }
     }
 
-    fn reply_exit(&mut self, allow_group_exit: bool, clear_tid: u64) {
+    /// Ensures thread accounting (and `ACTIVE_PROCS` when this is the last thread of the helper)
+    /// is released under the BKL before `task::exit` calls `finish_group` and wakes `wait4`.
+    pub(crate) fn release_for_exit(&mut self) {
+        self.release_accounting();
+    }
+
+    fn reply_exit(&mut self, allow_group_exit: bool, clear_tid: u64, robust_wakes: &[u64]) {
         if self.in_rpc {
             let act = if allow_group_exit
                 && self.proc.active_threads.load(Ordering::Acquire) <= 1
@@ -2940,7 +3353,24 @@ impl NativeThread {
                 ACT_EXIT_THREAD
             };
             self.reset_slot_on_drop = false;
-            self.reply_simple(act, 0, clear_tid);
+            let slot = self.proc.shm.slot(self.slot_idx);
+            let w0 = robust_wakes.first().copied().unwrap_or(0);
+            let w1 = robust_wakes.get(1).copied().unwrap_or(0);
+            let w2 = robust_wakes.get(2).copied().unwrap_or(0);
+            let w3 = robust_wakes.get(3).copied().unwrap_or(0);
+            slot.write_reply(
+                act,
+                0,
+                0,
+                if act == ACT_EXIT_GROUP { 0 } else { clear_tid },
+                w0,
+                w1,
+                w2,
+            );
+            unsafe {
+                std::ptr::addr_of_mut!((*slot.ptr).aux4).write(w3);
+            }
+            wake_guest_slot(slot);
             self.in_rpc = false;
         }
     }
@@ -2949,18 +3379,12 @@ impl NativeThread {
     /// returning the `Send` `Arc<NativeProc>` so the caller can drop the last reference (and any
     /// blocking `waitpid`) outside the BKL.
     pub(crate) fn finish_for_exec_into_proc(mut self) -> Arc<NativeProc> {
-        self.reply_exit(true, 0);
+        self.reply_exit(true, 0, &[]);
         self.pending_action = None;
         self.release_accounting();
         let proc = self.proc.clone();
         drop(self);
         proc
-    }
-
-    fn reply_simple(&self, action: u32, ret: u64, aux0: u64) {
-        let slot = self.proc.shm.slot(self.slot_idx);
-        slot.write_simple_reply(action, ret, aux0);
-        wake_guest_slot(slot);
     }
 }
 
@@ -3205,6 +3629,8 @@ pub(crate) fn execute_fork(
         return Err(err);
     };
     wait_pre_fork_unmaps_committed(proc, fork_unmap_seq);
+    let inherited_flags = proc.shm.hdr().hdr_flags.load(Ordering::Acquire)
+        & (HDR_FLAG_NO_LOCAL_SYSCALLS | HDR_FLAG_TIME_NS_OFFSETS | HDR_FLAG_KERNEL_FUTEX);
     let child_proc = NativeProc::new_with_reservation(
         child_host_pid as i32,
         false,
@@ -3213,12 +3639,69 @@ pub(crate) fn execute_fork(
         child_host_ctrl,
         reservation,
     );
+    if inherited_flags != 0 {
+        child_proc
+            .shm
+            .hdr()
+            .hdr_flags
+            .store(inherited_flags, Ordering::Release);
+        if (inherited_flags & HDR_FLAG_NO_LOCAL_SYSCALLS) != 0 {
+            child_proc.disable_id_cache();
+        }
+    }
     Ok((child_proc, child_host_pid as i32, fork_guard))
+}
+
+/// Synchronously spawns a `CLONE_VM` child host thread via `ACT_CLONE_THREAD` (with `aux3 = 1`
+/// so the helper reports `RPC_VFORK_WAIT` carrying `child_host_tid` and waits in `rpc_exchange`).
+/// Used by `do_clone` when `ptrace` will stop the parent in `PTRACE_EVENT_CLONE`/`VFORK` so the
+/// child host thread is already running before the parent stops. Called outside the BKL.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_clone_thread_sync(
+    proc: &Arc<NativeProc>,
+    parent_slot: usize,
+    parent_sync: &TaskSync,
+    parent_event: &Event,
+    child_slot: usize,
+    stack: u64,
+    tls: u64,
+    flags: u64,
+    child_vtid: i32,
+) -> Result<i32, Errno> {
+    let slot = proc.shm.slot(parent_slot);
+    // aux3 = 2 requests sync RPC_VFORK_WAIT AND sets child pending_kick = 1 so the traced child
+    // immediately traps via RPC_KICK before executing any guest instruction (initial SIGSTOP).
+    slot.write_reply(
+        ACT_CLONE_THREAD,
+        child_vtid as u64,
+        child_slot as u32,
+        stack,
+        tls,
+        flags,
+        2,
+    );
+    wake_guest_slot(slot);
+    if wait_slot_req(proc, parent_slot, Some(parent_sync), Some(parent_event)) != WaitResult::Ready
+    {
+        return Err(Errno::EAGAIN);
+    }
+    let slot = proc.shm.slot(parent_slot);
+    if slot.read_op() != RPC_VFORK_WAIT {
+        return Err(Errno::EAGAIN);
+    }
+    let child_htid = slot.read_aux0() as i64;
+    if child_htid > 0 {
+        Ok(child_htid as i32)
+    } else if child_htid < 0 {
+        Err(Errno((-child_htid) as i32))
+    } else {
+        Err(Errno::EAGAIN)
+    }
 }
 
 impl Drop for NativeThread {
     fn drop(&mut self) {
-        self.reply_exit(false, 0);
+        self.reply_exit(false, 0, &[]);
         self.release_accounting();
         self.proc.free_slot(self.slot_idx, self.reset_slot_on_drop);
     }
@@ -3916,6 +4399,12 @@ pub(crate) struct SpawnedNative {
     pub args_range: (u64, u64),
     pub env_range: (u64, u64),
     pub auxv: Rc<[u64]>,
+    pub vdso_base: u64,
+    pub vdso_len: u64,
+    pub vvar_base: u64,
+    pub vvar_len: u64,
+    pub main_file_segs: Vec<(u64, u64, u64)>,
+    pub interp_file_segs: Vec<(u64, u64, u64)>,
 }
 
 fn recv_boot_hello(proc: &NativeProc) -> Result<BootHello, LoadError> {
@@ -4106,6 +4595,98 @@ fn map_plan_segments(
     Ok(())
 }
 
+fn vdso_svc_memfd(host_page: u64) -> Result<(RawFd, u64, u64), LoadError> {
+    static VDSO_MEMFD: OnceLock<Result<(OwnedFd, u64, u64), i32>> = OnceLock::new();
+    let res = VDSO_MEMFD.get_or_init(|| {
+        let img = crate::vdso::svc_image();
+        let len = (img.len() as u64)
+            .checked_next_multiple_of(host_page)
+            .ok_or(libc::ENOMEM)?;
+        let raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"appine-native-vdso".as_ptr(),
+                (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+            )
+        };
+        if raw < 0 {
+            return Err(last_errno(libc::ENOMEM).0);
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+        let mut written = 0usize;
+        while written < img.len() {
+            let n = appine_hal::pwrite(fd.as_raw_fd(), &img[written..], written as u64)?;
+            written += n;
+        }
+        if (img.len() as u64) < len {
+            let zero = [0u8; 4096];
+            let mut pos = img.len() as u64;
+            while pos < len {
+                let chunk = ((len - pos) as usize).min(zero.len());
+                let n = appine_hal::pwrite(fd.as_raw_fd(), &zero[..chunk], pos)?;
+                pos += n as u64;
+            }
+        }
+        unsafe {
+            let _ = libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE,
+            );
+        }
+        Ok((fd, len, img.len() as u64))
+    });
+    match res {
+        Ok((fd, len, filesz)) => Ok((fd.as_raw_fd(), *len, *filesz)),
+        Err(e) => Err(LoadError::Memory(Errno(*e))),
+    }
+}
+
+/// Maps Appine's guest `[vdso]` (`vdso::svc_image()`) and read-only `[vvar]` strictly below
+/// `SIGRET_STUB_VA` (< 256 GiB) so guest code never sees the host kernel's vDSO above the VA
+/// ceiling (closing seccomp bypasses and enforcing time-ns offsets / guest CPU clocks).
+fn map_guest_vdso(proc: &NativeProc, host_page: u64) -> Result<(u64, u64, u64, u64), LoadError> {
+    let (vdso_fd, vdso_len, vdso_filesz) = vdso_svc_memfd(host_page)?;
+    let vvar_len = crate::vdso::vvar()
+        .and_then(|v| v.len.checked_next_multiple_of(host_page))
+        .unwrap_or(0);
+    let vdso_base = SIGRET_STUB_VA
+        .checked_sub(vdso_len)
+        .ok_or(LoadError::Memory(Errno::ENOMEM))?;
+    let vvar_base = vdso_base
+        .checked_sub(vvar_len)
+        .ok_or(LoadError::Memory(Errno::ENOMEM))?;
+
+    if vvar_len > 0 {
+        let vvar_msg = BootMsg {
+            cmd: BOOT_CMD_MAP_SEG,
+            prot: libc::PROT_READ as u32,
+            vaddr: vvar_base,
+            memsz: vvar_len,
+            file_off: 0,
+            filesz: 0,
+            aux0: u64::from(BOOT_MAP_FLAG_VVAR),
+            aux1: 0,
+        };
+        send_boot_cmd(proc, &vvar_msg, None).map_err(LoadError::Memory)?;
+    }
+
+    let vdso_msg = BootMsg {
+        cmd: BOOT_CMD_MAP_SEG,
+        prot: (libc::PROT_READ | libc::PROT_EXEC) as u32,
+        vaddr: vdso_base,
+        memsz: vdso_len,
+        file_off: 0,
+        filesz: vdso_filesz,
+        aux0: u64::from(BOOT_MAP_FLAG_DIRECT | BOOT_MAP_FLAG_EXEC_MEMFD | BOOT_MAP_FLAG_VDSO),
+        aux1: 0,
+    };
+    send_boot_cmd(proc, &vdso_msg, Some(vdso_fd)).map_err(LoadError::Memory)?;
+    sync_memfd_exec_blocked(proc);
+
+    Ok((vdso_base, vdso_len, vvar_base, vvar_len))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_initial_stack(
     proc: &NativeProc,
@@ -4113,7 +4694,7 @@ fn setup_initial_stack(
     plan: &NativeElfPlan,
     args: &Args<'_>,
     host_page: u64,
-    host_vdso: u64,
+    guest_vdso: u64,
     guest_hwcap: u64,
     guest_hwcap2: u64,
 ) -> Result<loader::NativeStackImage, LoadError> {
@@ -4131,8 +4712,8 @@ fn setup_initial_stack(
     appine_hal::fill_random(&mut random).map_err(|e| LoadError::Memory(Errno(e)))?;
 
     let mut auxv = Vec::with_capacity(21);
-    if host_vdso != 0 {
-        auxv.push((AT_SYSINFO_EHDR, host_vdso));
+    if guest_vdso != 0 {
+        auxv.push((AT_SYSINFO_EHDR, guest_vdso));
     }
     auxv.extend_from_slice(&[
         (AT_MINSIGSTKSZ, crate::signal::MIN_SIGSTKSZ),
@@ -4201,8 +4782,9 @@ pub(crate) fn spawn_and_load(
     HOST_HWCAP.store(guest_hwcap, Ordering::Relaxed);
     HOST_HWCAP2.store(guest_hwcap2, Ordering::Relaxed);
 
-    // 2. Map every PT_LOAD segment of main ELF and interpreter ELF.
+    // 2. Map every PT_LOAD segment of main ELF and interpreter ELF, plus guest [vvar]/[vdso].
     map_plan_segments(&proc, &plan, fast_flag, host_page)?;
+    let (vdso_base, vdso_len, vvar_base, vvar_len) = map_guest_vdso(&proc, host_page)?;
 
     // 3–4. Map and populate the initial guest stack + auxv.
     let stack_img = setup_initial_stack(
@@ -4211,7 +4793,7 @@ pub(crate) fn spawn_and_load(
         &plan,
         args,
         host_page,
-        hello.host_vdso,
+        vdso_base,
         guest_hwcap,
         guest_hwcap2,
     )?;
@@ -4229,6 +4811,30 @@ pub(crate) fn spawn_and_load(
     };
     send_boot_cmd(&proc, &go_msg, None).map_err(LoadError::Memory)?;
 
+    let page_mask = host_page - 1;
+    let mut main_file_segs = Vec::new();
+    let mut interp_file_segs = Vec::new();
+    for seg in &plan.segments {
+        if seg.filesz == 0 {
+            continue;
+        }
+        let seg_start = seg.vaddr & !page_mask;
+        let file_end = seg
+            .vaddr
+            .saturating_add(seg.filesz)
+            .checked_next_multiple_of(host_page)
+            .unwrap_or(seg_start);
+        if file_end > seg_start {
+            let file_off = seg.file_off & !page_mask;
+            let entry = (seg_start, file_end - seg_start, file_off);
+            if seg.is_interp {
+                interp_file_segs.push(entry);
+            } else {
+                main_file_segs.push(entry);
+            }
+        }
+    }
+
     Ok(SpawnedNative {
         proc,
         host_pid: pid,
@@ -4245,6 +4851,12 @@ pub(crate) fn spawn_and_load(
         args_range: stack_img.args,
         env_range: stack_img.env,
         auxv: stack_img.auxv,
+        vdso_base,
+        vdso_len,
+        vvar_base,
+        vvar_len,
+        main_file_segs,
+        interp_file_segs,
     })
 }
 
@@ -4350,20 +4962,61 @@ fn reply_exit_for_task(
     task: &Rc<Task>,
     exit_is_group: bool,
     clear_tid_for_exit: u64,
+    robust_wakes: &[u64],
 ) -> NativeExit {
     if let Some(nt) = task.native.borrow_mut().as_mut() {
-        nt.reply_exit(exit_is_group, clear_tid_for_exit);
+        nt.reply_exit(exit_is_group, clear_tid_for_exit, robust_wakes);
         nt.release_accounting();
     }
     task.sync.clear_native_ids();
     NativeExit::Exit
 }
 
-fn prepare_exit(cx: &mut Cx<'_>) -> (bool, u64) {
-    let clear_tid = cx.t.clear_child_tid;
+fn prepare_exit(cx: &mut Cx<'_>) -> (bool, u64, Vec<u64>) {
+    let clear_tid = std::mem::take(&mut cx.t.clear_child_tid);
+    let (head, _) = cx.task.robust_list.replace((0, 0));
+    let mut robust_wakes = Vec::new();
+    let kernel_futex =
+        cx.t.group
+            .borrow()
+            .native_proc
+            .as_ref()
+            .is_some_and(|np| np.uses_kernel_futex());
+    let mut clear_tid_for_helper = clear_tid;
+    if head != 0 || clear_tid != 0 {
+        let tid =
+            cx.t.group
+                .borrow()
+                .pid_ns
+                .vnr(cx.task.tid.get())
+                .unwrap_or(0);
+        let mut futexes = cx.shared.futexes();
+        let mm = cx.mm();
+        robust_wakes = crate::futex::exit_robust_list(&mut futexes, &mm, head, tid as u32);
+        robust_wakes.sort_unstable();
+        robust_wakes.dedup();
+        // Zero clear_child_tid EXACTLY ONCE: if kernel futexes are active, zero & wake here and
+        // pass 0 to ACT_EXIT_THREAD; otherwise let ACT_EXIT_THREAD zero & wake on host futex so
+        // pthread_join cannot unmap & reuse the address before ACT_EXIT_THREAD writes to it.
+        if clear_tid != 0 && kernel_futex {
+            if mm.shared_with_others()
+                && mm
+                    .write(crate::uaccess::UserSlice::new(clear_tid, 4), &[0; 4])
+                    .is_ok()
+                && let Some(key) = mm.futex_key(clear_tid, false)
+            {
+                futexes.wake(key, 1, u32::MAX);
+            }
+            clear_tid_for_helper = 0;
+        }
+    }
     let exit_is_group = cx.t.group.borrow().threads.len() <= 1;
+    cx.task.snapshot_native_cpu_for_exit();
+    if exit_is_group {
+        cx.t.group.borrow_mut().sample_rss(&cx.mm());
+    }
     crate::syscall::flush_at_exit(cx);
-    (exit_is_group, clear_tid)
+    (exit_is_group, clear_tid_for_helper, robust_wakes)
 }
 
 fn flush_inline_out_via_vm(host_pid: i32, io: &NativeInlineIo) -> Result<(), Errno> {
@@ -4375,16 +5028,24 @@ fn flush_inline_out_via_vm(host_pid: i32, io: &NativeInlineIo) -> Result<(), Err
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reply_cpu_state(
     slot: SlotRef<'_>,
     cur: &CpuState,
     old_pc: u64,
     old_sp: u64,
+    old_pstate: u64,
+    force_full_restore: bool,
     is_sigreturn: bool,
     inline_out: Option<&NativeInlineIo>,
     host_pid: i32,
 ) {
-    if is_sigreturn || cur.pc != old_pc || cur.sp != old_sp {
+    if is_sigreturn
+        || force_full_restore
+        || cur.pc != old_pc
+        || cur.sp != old_sp
+        || crate::ptrace::pstate_of(cur) != old_pstate
+    {
         debug_assert!(
             inline_out.is_none_or(|io| io.out_cnt == 0),
             "staged inline output must be flushed before pc/sp redirect"
@@ -4450,8 +5111,11 @@ fn finish_deferred_reply(
     on_bkl: impl FnOnce(&mut Cx<'_>),
 ) -> Option<NativeExit> {
     cpu.state_mut().x[0] = ret_val;
+    let old_pstate = crate::ptrace::pstate_of(cpu.state());
     let mut clear_tid_for_exit = 0u64;
     let mut exit_is_group = false;
+    let mut robust_wakes = Vec::new();
+    let mut force_full_restore = false;
     let flow = crate::bug::catch(|| {
         let k = shared.lock();
         if let Some(nt) = task.native.borrow_mut().as_mut() {
@@ -4463,8 +5127,9 @@ fn finish_deferred_reply(
         on_bkl(&mut cx);
         cx.task.sync.entry.forget_syscall(cpu.state());
         let flow = signal::deliver(&mut cx, cpu, false);
+        force_full_restore = cx.task.trace.borrow().tracer.is_some();
         if let Flow::Exit = flow {
-            (exit_is_group, clear_tid_for_exit) = prepare_exit(&mut cx);
+            (exit_is_group, clear_tid_for_exit, robust_wakes) = prepare_exit(&mut cx);
         }
         flow
     });
@@ -4479,7 +5144,12 @@ fn finish_deferred_reply(
         Flow::Exit
     });
     if let Flow::Exit = flow {
-        return Some(reply_exit_for_task(task, exit_is_group, clear_tid_for_exit));
+        return Some(reply_exit_for_task(
+            task,
+            exit_is_group,
+            clear_tid_for_exit,
+            &robust_wakes,
+        ));
     }
     if let Some(nt) = task.native.borrow_mut().as_mut() {
         nt.in_rpc = false;
@@ -4489,6 +5159,8 @@ fn finish_deferred_reply(
         cpu.state(),
         old_pc,
         old_sp,
+        old_pstate,
+        force_full_restore,
         false,
         None,
         proc.host_pid(),
@@ -4604,6 +5276,11 @@ fn handle_pending_map_fd(
         ovl_hold_id,
         scan_fast_svc,
         no_write,
+        no_exec,
+        shared_file_id,
+        shm,
+        map_flags,
+        mnt,
         ack_mode,
     } = req;
     let fd_lease = MapFdLease::resolve(source, offset, len);
@@ -4624,12 +5301,16 @@ fn handle_pending_map_fd(
     if no_write {
         aux_flags |= MAP_FD_FLAG_NO_WRITE;
     }
+    if no_exec {
+        aux_flags |= MAP_FD_FLAG_NO_EXEC;
+    }
     if ack_mode == MapAckMode::SyncRpc {
         aux_flags |= MAP_FD_FLAG_ACK_VA;
     }
 
     let (record_seq, deferred_record) = if ack_mode == MapAckMode::DeferredPiggyback {
-        if let Some((name, ino)) = label.take() {
+        if label.is_some() || shared_file_id.is_some() || mnt.is_some() {
+            let (name, ino) = label.take().unwrap_or((None, 0));
             let seq = proc.alloc_map_seq();
             (
                 seq,
@@ -4639,6 +5320,9 @@ fn handle_pending_map_fd(
                     offset,
                     name,
                     ino,
+                    shared_file_id,
+                    map_flags,
+                    mnt,
                 }),
             )
         } else {
@@ -4742,9 +5426,15 @@ fn handle_pending_map_fd(
             let _flight = sync_flight;
             if map_op == RPC_MAP_DONE {
                 if map_res >= 0 {
-                    if label.is_some() || pinned.is_some() {
+                    if label.is_some()
+                        || pinned.is_some()
+                        || shared_file_id.is_some()
+                        || shm.is_some()
+                        || mnt.is_some()
+                    {
                         let (name, ino) = label.unwrap_or((None, 0));
-                        cx.mm_mut().native_record_map_seq(
+                        let shm_entry = shm.map(|k| (k, map_res as u64));
+                        cx.mm_mut().native_record_map_full(
                             map_res as u64,
                             map_len,
                             offset,
@@ -4752,6 +5442,10 @@ fn handle_pending_map_fd(
                             ino,
                             pinned,
                             map_commit_seq,
+                            shared_file_id,
+                            shm_entry,
+                            map_flags,
+                            mnt,
                         );
                     } else if (flags & crate::mm::flags::MAP_FIXED) != 0 {
                         cx.mm_mut()
@@ -4869,6 +5563,7 @@ fn handle_pending_clone_thread(
     // Sleep under BKL until the vfork child calls execve or exits.
     let mut clear_tid = 0u64;
     let mut is_group_exit = false;
+    let mut robust_wakes = Vec::new();
     let waited = {
         let k = shared.lock();
         if let Some(nt) = task.native.borrow_mut().as_mut() {
@@ -4889,12 +5584,17 @@ fn handle_pending_clone_thread(
             cx.task.frozen.set(false);
         }
         if cx.task.killed.get() || r.is_err() {
-            (is_group_exit, clear_tid) = prepare_exit(&mut cx);
+            (is_group_exit, clear_tid, robust_wakes) = prepare_exit(&mut cx);
         }
         r
     };
     if task.killed.get() || waited.is_err() {
-        return Err(reply_exit_for_task(task, is_group_exit, clear_tid));
+        return Err(reply_exit_for_task(
+            task,
+            is_group_exit,
+            clear_tid,
+            &robust_wakes,
+        ));
     }
     if let Some(exit) = finish_deferred_reply(
         shared,
@@ -4998,7 +5698,7 @@ fn try_fast_native_rpc(
         None => {
             let old_pc = slot.read_pc();
             task.sleeping.store(false, Ordering::SeqCst);
-            let (exit_is_group, clear_tid_for_exit) = {
+            let (exit_is_group, clear_tid_for_exit, robust_wakes) = {
                 let k = shared.lock();
                 crate::bug::kill(
                     &k,
@@ -5013,7 +5713,12 @@ fn try_fast_native_rpc(
             if let Some(nt) = task.native.borrow_mut().as_mut() {
                 nt.in_rpc = true;
             }
-            FastNativeRpc::Exit(reply_exit_for_task(task, exit_is_group, clear_tid_for_exit))
+            FastNativeRpc::Exit(reply_exit_for_task(
+                task,
+                exit_is_group,
+                clear_tid_for_exit,
+                &robust_wakes,
+            ))
         }
     }
 }
@@ -5076,6 +5781,7 @@ pub(crate) fn run_loop(
         let htid = slot.host_tid().load(Ordering::Acquire);
         if htid > 0 {
             task.sync.set_native_ids(proc.host_pid(), htid);
+            proc.note_live_tid(htid);
         }
 
         sync_memfd_exec_blocked(&proc);
@@ -5104,7 +5810,17 @@ pub(crate) fn run_loop(
             }
         }
 
-        let (arg0, arg1, fault_esr, kick_restart, unmap_seq_tag, old_pc, old_sp, inline_hint) = {
+        let (
+            arg0,
+            arg1,
+            fault_esr,
+            kick_restart,
+            unmap_seq_tag,
+            old_pc,
+            old_sp,
+            old_pstate,
+            inline_hint,
+        ) = {
             slot.load_into_cpu(cpu.state_mut());
             let hint = inline_path_buf.map(|(buf, len)| (args[1], buf, len));
             (
@@ -5115,6 +5831,7 @@ pub(crate) fn run_loop(
                 slot.read_aux1(),
                 slot.read_pc(),
                 slot.read_sp(),
+                crate::ptrace::pstate_of(cpu.state()),
                 hint,
             )
         };
@@ -5135,8 +5852,10 @@ pub(crate) fn run_loop(
 
         let mut clear_tid_for_exit = 0u64;
         let mut exit_is_group = false;
+        let mut robust_wakes = Vec::new();
         let mut pending_action: Option<PendingAction> = None;
         let mut kick_after_pending = false;
+        let mut force_full_restore = false;
 
         let flow = crate::bug::catch(|| {
             let k = shared.lock();
@@ -5151,14 +5870,20 @@ pub(crate) fn run_loop(
             proc.drain_deferred_maps(&mut state.mm.borrow_mut());
             let mut cx = Cx::new(shared, k, task, &mut state);
             let _inline_guard = InlineIoGuard(cx.task);
-            if op != RPC_UNMAP_NOTIFY {
+            if !matches!(op, RPC_UNMAP_NOTIFY | RPC_MREMAP_NOTIFY) {
                 cx.task.sync.clear_native_kick();
+                cx.task.event.clear();
             }
             let mut flow = if cx.task.killed.get() {
                 Flow::Exit
             } else {
                 match op {
                     RPC_SYSCALL => {
+                        if matches!(nr, 449 | 454 | 455 | 456)
+                            || (nr == 98 && matches!(args[1] & 0x7f, 6 | 7 | 8 | 11 | 12 | 13))
+                        {
+                            proc.enable_kernel_futex();
+                        }
                         let ovl_start_epoch = cx.t.vfs.as_ref().and_then(|v| {
                             shared
                                 .ovl_stat()
@@ -5234,12 +5959,34 @@ pub(crate) fn run_loop(
                     }
                     RPC_UNMAP_NOTIFY => {
                         cx.mm_mut().native_unmap_up_to(arg0, arg1, args[2]);
+                        crate::ipc::reap_shm(cx.k());
+                        Flow::Continue
+                    }
+                    RPC_MREMAP_NOTIFY => {
+                        let host_page = host_page_size();
+                        if let (Some(old_aligned), Some(new_aligned)) = (
+                            args[1].checked_next_multiple_of(host_page),
+                            args[2]
+                                .checked_next_multiple_of(host_page)
+                                .filter(|&l| l != 0),
+                        ) {
+                            cx.mm_mut().native_mremap(
+                                args[0],
+                                old_aligned,
+                                new_aligned,
+                                args[3] as u32,
+                                args[4],
+                                args[5],
+                            );
+                            crate::ipc::reap_shm(cx.k());
+                        }
                         Flow::Continue
                     }
                     _ => Flow::Continue,
                 }
             };
             if let Flow::Continue = flow {
+                force_full_restore = cx.task.trace.borrow().tracer.is_some();
                 if op != RPC_SYSCALL {
                     fast.refresh(shared, cx.task, cx.t);
                 }
@@ -5251,7 +5998,11 @@ pub(crate) fn run_loop(
                 if cx.task.killed.get()
                     && matches!(
                         pending_action,
-                        Some(PendingAction::MapFd(_) | PendingAction::MapAnon { .. })
+                        Some(
+                            PendingAction::MapFd(_)
+                                | PendingAction::MapAnon { .. }
+                                | PendingAction::Unmap { .. }
+                        )
                     )
                 {
                     if let Some(PendingAction::MapFd(req)) = pending_action.take()
@@ -5274,7 +6025,7 @@ pub(crate) fn run_loop(
                 fast.refresh(shared, cx.task, cx.t);
             }
             if let Flow::Exit = flow {
-                (exit_is_group, clear_tid_for_exit) = prepare_exit(&mut cx);
+                (exit_is_group, clear_tid_for_exit, robust_wakes) = prepare_exit(&mut cx);
             }
             flow
         });
@@ -5293,7 +6044,7 @@ pub(crate) fn run_loop(
         match flow {
             Flow::Exit => {
                 clear_task_inline_io(task);
-                return reply_exit_for_task(task, exit_is_group, clear_tid_for_exit);
+                return reply_exit_for_task(task, exit_is_group, clear_tid_for_exit, &robust_wakes);
             }
             Flow::Exec => {
                 clear_task_inline_io(task);
@@ -5333,6 +6084,27 @@ pub(crate) fn run_loop(
                     }) => {
                         let slot = proc.shm.slot(slot_idx);
                         slot.write_reply(ACT_MAP_ANON, 0, prot, addr, len, 0, flags as u64);
+                        wake_guest_slot(slot);
+                        if kick_after_pending {
+                            task.sync.kick_native();
+                        }
+                    }
+                    Some(PendingAction::Unmap { addr, len }) => {
+                        let slot = proc.shm.slot(slot_idx);
+                        slot.write_reply(ACT_UNMAP, 0, 0, addr, len, 0, 0);
+                        wake_guest_slot(slot);
+                        if kick_after_pending {
+                            task.sync.kick_native();
+                        }
+                    }
+                    Some(PendingAction::MlockOp {
+                        sys_nr,
+                        addr,
+                        len,
+                        flags,
+                    }) => {
+                        let slot = proc.shm.slot(slot_idx);
+                        slot.write_reply(ACT_MLOCK_OP, 0, sys_nr, addr, len, flags, 0);
                         wake_guest_slot(slot);
                         if kick_after_pending {
                             task.sync.kick_native();
@@ -5380,6 +6152,8 @@ pub(crate) fn run_loop(
                             cpu.state(),
                             old_pc,
                             old_sp,
+                            old_pstate,
+                            force_full_restore,
                             is_sigreturn,
                             io_borrow.as_deref(),
                             proc.host_pid(),
@@ -5396,16 +6170,744 @@ pub(crate) fn run_loop(
 
 // ---- Unified /proc/<pid>/maps mirroring for native processes ----
 
-/// Formats `/proc/<pid>/maps` for a native helper process by reading the host kernel's live
-/// `/proc/<host_pid>/maps`, keeping strictly guest VMAs (`< GUEST_VA_LIMIT`), hiding helper
-/// stubs, and overlaying Appine guest paths/inodes from `mm`.
-pub(crate) fn read_proc_maps(host_pid: i32, mm: &crate::mm::Mm) -> String {
-    let raw = std::fs::read_to_string(format!("/proc/{host_pid}/maps")).unwrap_or_default();
-    filter_and_overlay_proc_maps(&raw, mm, host_page_size())
+/// Parsed guest VMA from the native helper's `/proc/<host_pid>/smaps`, filtered strictly to
+/// `< GUEST_VA_LIMIT` (excising `SIGRET_STUB_VA`) and overlaid with Appine guest labels/flags.
+pub(crate) struct NativeSmapEntry {
+    pub start: u64,
+    pub end: u64,
+    pub prot: u32,
+    pub shared: bool,
+    pub offset: u64,
+    pub ino: u64,
+    pub name: Option<Vec<u8>>,
+    pub size_kb: u64,
+    pub rss_kb: u64,
+    pub pss_kb: u64,
+    pub pss_dirty_kb: u64,
+    pub shared_clean_kb: u64,
+    pub shared_dirty_kb: u64,
+    pub private_clean_kb: u64,
+    pub private_dirty_kb: u64,
+    pub referenced_kb: u64,
+    pub anonymous_kb: u64,
+    pub swap_kb: u64,
+    pub swap_pss_kb: u64,
+    pub locked_kb: u64,
+    pub is_file: bool,
+    pub is_shmem: bool,
+    pub may_write: bool,
+    pub may_exec: bool,
+    pub growsdown: bool,
+    pub locked: bool,
+    pub dontfork: bool,
+    pub accounted: bool,
+    pub noreserve: bool,
+    pub wipeonfork: bool,
+    pub dontdump: bool,
+    pub mergeable: bool,
+    pub droppable: bool,
+    pub sealed: bool,
 }
 
-fn filter_and_overlay_proc_maps(raw: &str, mm: &crate::mm::Mm, host_page: u64) -> String {
+fn parse_kb_field(rest: &str) -> u64 {
+    rest.split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Parses a `<hex_start>-<hex_end>` `/proc/<pid>/maps` range token strictly below `GUEST_VA_LIMIT`.
+fn parse_guest_maps_range(token: &str) -> Option<(u64, u64)> {
+    let (s_str, e_str) = token.split_once('-')?;
+    let start = u64::from_str_radix(s_str, 16).ok()?;
+    let end = u64::from_str_radix(e_str, 16).ok()?;
+    if start >= GUEST_VA_LIMIT || end > GUEST_VA_LIMIT || end <= start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Splits `[start, end)` around the helper's internal `SIGRET_STUB_VA..stub_end` page, invoking
+/// `visit` for each remaining guest sub-interval.
+fn excise_stub_page(
+    start: u64,
+    end: u64,
+    stub_start: u64,
+    stub_end: u64,
+    mut visit: impl FnMut(u64, u64),
+) {
+    if end <= stub_start || start >= stub_end {
+        visit(start, end);
+    } else {
+        if start < stub_start {
+            visit(start, stub_start);
+        }
+        if end > stub_end {
+            visit(stub_end, end);
+        }
+    }
+}
+
+fn parse_perms(perms: &str) -> (u32, bool) {
+    let b = perms.as_bytes();
+    let mut prot = 0u32;
+    if b.first() == Some(&b'r') {
+        prot |= appine_engine::prot::READ;
+    }
+    if b.get(1) == Some(&b'w') {
+        prot |= appine_engine::prot::WRITE;
+    }
+    if b.get(2) == Some(&b'x') {
+        prot |= appine_engine::prot::EXEC;
+    }
+    let shared = b.get(3) == Some(&b's');
+    (prot, shared)
+}
+
+fn format_vma_perms(prot: u32, shared: bool) -> [u8; 4] {
+    [
+        if prot & appine_engine::prot::READ != 0 {
+            b'r'
+        } else {
+            b'-'
+        },
+        if prot & appine_engine::prot::WRITE != 0 {
+            b'w'
+        } else {
+            b'-'
+        },
+        if prot & appine_engine::prot::EXEC != 0 {
+            b'x'
+        } else {
+            b'-'
+        },
+        if shared { b's' } else { b'p' },
+    ]
+}
+
+fn write_native_vma_header(
+    out: &mut String,
+    (start, end): (u64, u64),
+    perms: &str,
+    offset: u64,
+    ino: u64,
+    name: Option<&[u8]>,
+    vfs: Option<&crate::vfs::Vfs>,
+) {
     use std::fmt::Write;
+    let dev = if ino != 0 { "08:01" } else { "00:00" };
+    let prefix = format!("{start:08x}-{end:08x} {perms} {offset:08x} {dev} {ino} ");
+    match name {
+        Some(raw_name) => {
+            let rendered = if ino != 0
+                && let Some(v) = vfs
+                && crate::vfs::fuse::id_of(ino).is_none()
+            {
+                crate::pseudo::mark_deleted(v.store(), ino, raw_name.to_vec())
+            } else {
+                raw_name.to_vec()
+            };
+            let escaped = String::from_utf8_lossy(&rendered).replace('\n', "\\012");
+            let _ = writeln!(out, "{prefix:<73}{escaped}");
+        }
+        None if perms.ends_with('s') => {
+            let _ = writeln!(out, "{prefix:<73}/dev/zero (deleted)");
+        }
+        None => {
+            let _ = writeln!(out, "{prefix}");
+        }
+    }
+}
+
+/// Parses the helper's `/proc/<host_pid>/smaps`, filtering to strictly `< GUEST_VA_LIMIT`,
+/// excising `SIGRET_STUB_VA`, and overlaying Appine guest labels, inodes, and `noexec`/`nowrite`
+/// flags from `mm`.
+pub(crate) fn parse_proc_smaps(host_pid: i32, mm: &crate::mm::Mm) -> Vec<NativeSmapEntry> {
+    let Ok(raw) = std::fs::read_to_string(format!("/proc/{host_pid}/smaps")) else {
+        return Vec::new();
+    };
+    let host_page = host_page_size();
+    let stub_start = SIGRET_STUB_VA;
+    let stub_end = SIGRET_STUB_VA.saturating_add(host_page);
+
+    #[derive(Default)]
+    struct RawBlock {
+        start: u64,
+        end: u64,
+        prot: u32,
+        shared: bool,
+        rss_kb: u64,
+        pss_kb: u64,
+        pss_dirty_kb: u64,
+        shared_clean_kb: u64,
+        shared_dirty_kb: u64,
+        private_clean_kb: u64,
+        private_dirty_kb: u64,
+        referenced_kb: u64,
+        anonymous_kb: u64,
+        swap_kb: u64,
+        swap_pss_kb: u64,
+        locked_kb: u64,
+        may_write: bool,
+        may_exec: bool,
+        growsdown: bool,
+        locked: bool,
+        dontfork: bool,
+        accounted: bool,
+        noreserve: bool,
+        wipeonfork: bool,
+        dontdump: bool,
+        mergeable: bool,
+        droppable: bool,
+        sealed: bool,
+    }
+
+    let mut blocks: Vec<RawBlock> = Vec::new();
+    let mut cur: Option<RawBlock> = None;
+
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if let Some((s_str, e_str)) = first.split_once('-')
+            && let (Ok(start), Ok(end)) = (
+                u64::from_str_radix(s_str, 16),
+                u64::from_str_radix(e_str, 16),
+            )
+            && let Some(perms) = parts.next()
+        {
+            if let Some(prev) = cur.take() {
+                blocks.push(prev);
+            }
+            if start >= GUEST_VA_LIMIT || end > GUEST_VA_LIMIT || end <= start {
+                continue;
+            }
+            let (prot, shared) = parse_perms(perms);
+            cur = Some(RawBlock {
+                start,
+                end,
+                prot,
+                shared,
+                may_write: true,
+                may_exec: true,
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some(blk) = cur.as_mut() else {
+            continue;
+        };
+        if let Some(rest) = line.strip_prefix("Rss:") {
+            blk.rss_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Pss:") {
+            blk.pss_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Pss_Dirty:") {
+            blk.pss_dirty_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Shared_Clean:") {
+            blk.shared_clean_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Shared_Dirty:") {
+            blk.shared_dirty_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Private_Clean:") {
+            blk.private_clean_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Private_Dirty:") {
+            blk.private_dirty_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Referenced:") {
+            blk.referenced_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Anonymous:") {
+            blk.anonymous_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Swap:") {
+            blk.swap_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("SwapPss:") {
+            blk.swap_pss_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("Locked:") {
+            blk.locked_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("VmFlags:") {
+            blk.may_write = false;
+            blk.may_exec = false;
+            for f in rest.split_whitespace() {
+                match f {
+                    "mw" => blk.may_write = true,
+                    "me" => blk.may_exec = true,
+                    "gd" => blk.growsdown = true,
+                    "lo" => blk.locked = true,
+                    "dc" => blk.dontfork = true,
+                    "ac" => blk.accounted = true,
+                    "nr" => blk.noreserve = true,
+                    "wf" => blk.wipeonfork = true,
+                    "dd" => blk.dontdump = true,
+                    "mg" => blk.mergeable = true,
+                    "dp" => blk.droppable = true,
+                    "sl" => blk.sealed = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(prev) = cur.take() {
+        blocks.push(prev);
+    }
+
+    let mut out = Vec::with_capacity(blocks.len());
+    for blk in blocks {
+        let total_len = blk.end.saturating_sub(blk.start).max(1);
+        let scale = |val: u64, sub_len: u64| -> u64 {
+            if sub_len >= total_len {
+                val
+            } else {
+                (val.saturating_mul(sub_len) / total_len) & !3u64
+            }
+        };
+        excise_stub_page(
+            blk.start,
+            blk.end,
+            stub_start,
+            stub_end,
+            |seg_start, seg_end| {
+                let mut pos = seg_start;
+                while pos < seg_end {
+                    let (sub_end, offset, ino, name, eflags) =
+                        if let Some((entry_start, entry)) = mm.native_label_for(pos, seg_end) {
+                            (
+                                seg_end.min(entry.end),
+                                entry.offset.saturating_add(pos - entry_start),
+                                entry.ino,
+                                entry.name.clone(),
+                                entry.flags,
+                            )
+                        } else {
+                            let next = mm
+                                .native_next_map_after(pos)
+                                .map_or(seg_end, |n| n.min(seg_end));
+                            (next, 0, 0, None, 0)
+                        };
+                    let sub_len = sub_end.saturating_sub(pos);
+                    let is_stack = name.as_deref() == Some(b"[stack]");
+                    let is_vdso_or_vvar =
+                        matches!(name.as_deref(), Some(b"[vdso]") | Some(b"[vvar]"));
+                    let is_shmem = (eflags & crate::mm::NATIVE_MAP_SHMEM) != 0
+                        || name
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with(b"/memfd:") || n.starts_with(b"/SYSV"))
+                        || (blk.shared && ino == 0);
+                    let is_file = ino != 0 && !is_shmem;
+                    let may_exec = blk.may_exec && (eflags & crate::mm::NATIVE_MAP_NO_EXEC) == 0;
+                    let may_write = blk.may_write && (eflags & crate::mm::NATIVE_MAP_NO_WRITE) == 0;
+                    out.push(NativeSmapEntry {
+                        start: pos,
+                        end: sub_end,
+                        prot: blk.prot,
+                        shared: blk.shared,
+                        offset,
+                        ino,
+                        name,
+                        size_kb: sub_len / 1024,
+                        rss_kb: scale(blk.rss_kb, sub_len),
+                        pss_kb: scale(blk.pss_kb, sub_len),
+                        pss_dirty_kb: scale(blk.pss_dirty_kb, sub_len),
+                        shared_clean_kb: scale(blk.shared_clean_kb, sub_len),
+                        shared_dirty_kb: scale(blk.shared_dirty_kb, sub_len),
+                        private_clean_kb: scale(blk.private_clean_kb, sub_len),
+                        private_dirty_kb: scale(blk.private_dirty_kb, sub_len),
+                        referenced_kb: scale(blk.referenced_kb, sub_len),
+                        anonymous_kb: scale(blk.anonymous_kb, sub_len),
+                        swap_kb: scale(blk.swap_kb, sub_len),
+                        swap_pss_kb: scale(blk.swap_pss_kb, sub_len),
+                        locked_kb: scale(blk.locked_kb, sub_len),
+                        is_file,
+                        is_shmem,
+                        may_write,
+                        may_exec,
+                        growsdown: blk.growsdown || is_stack,
+                        locked: blk.locked || blk.locked_kb > 0,
+                        dontfork: blk.dontfork,
+                        accounted: blk.accounted,
+                        noreserve: blk.noreserve,
+                        wipeonfork: blk.wipeonfork,
+                        dontdump: blk.dontdump,
+                        mergeable: blk.mergeable
+                            || (mm.memory_merge && !is_file && !is_shmem && !is_vdso_or_vvar),
+                        droppable: blk.droppable,
+                        sealed: blk.sealed,
+                    });
+                    pos = sub_end;
+                }
+            },
+        );
+    }
+    out
+}
+
+/// Computes `(RssAnon, RssFile, RssShmem)` in 4 KiB pages for a native helper process strictly
+/// across guest mappings `< GUEST_VA_LIMIT`.
+pub(crate) fn proc_rss_split_pages(host_pid: i32, mm: &crate::mm::Mm) -> (u64, u64, u64) {
+    let entries = parse_proc_smaps(host_pid, mm);
+    let mut anon_kb = 0u64;
+    let mut file_kb = 0u64;
+    let mut shmem_kb = 0u64;
+    for e in entries {
+        if e.is_shmem {
+            shmem_kb = shmem_kb.saturating_add(e.rss_kb);
+        } else if e.is_file {
+            let a = e.anonymous_kb.min(e.rss_kb);
+            anon_kb = anon_kb.saturating_add(a);
+            file_kb = file_kb.saturating_add(e.rss_kb.saturating_sub(a));
+        } else {
+            anon_kb = anon_kb.saturating_add(e.rss_kb);
+        }
+    }
+    (anon_kb / 4, file_kb / 4, shmem_kb / 4)
+}
+
+/// Computes total proportional resident memory (`Pss`, in 4 KiB pages) strictly across guest
+/// mappings `< GUEST_VA_LIMIT`, used by multi-process cgroup `Usage` accounting so shared/CoW
+/// pages across sibling processes are not double-counted.
+pub(crate) fn proc_pss_pages(host_pid: i32, mm: &crate::mm::Mm) -> u64 {
+    let pss_kb: u64 = parse_proc_smaps(host_pid, mm)
+        .into_iter()
+        .map(|e| e.pss_kb)
+        .sum();
+    pss_kb / 4
+}
+
+const SMAPS_ZERO_FIELDS: [&str; 7] = [
+    "KSM:",
+    "LazyFree:",
+    "AnonHugePages:",
+    "ShmemPmdMapped:",
+    "FilePmdMapped:",
+    "Shared_Hugetlb:",
+    "Private_Hugetlb:",
+];
+
+fn write_smaps_kv(out: &mut String, label: &str, kb: u64) {
+    use std::fmt::Write;
+    let w = 24 - label.len().max(16);
+    let _ = writeln!(out, "{label:<16}{kb:>w$} kB");
+}
+
+#[derive(Default)]
+struct SmapsTotals {
+    rss: u64,
+    pss: u64,
+    pss_dirty: u64,
+    pss_anon: u64,
+    pss_file: u64,
+    pss_shmem: u64,
+    sh_clean: u64,
+    sh_dirty: u64,
+    pr_clean: u64,
+    pr_dirty: u64,
+    referenced: u64,
+    anonymous: u64,
+    swap: u64,
+    swap_pss: u64,
+    locked: u64,
+}
+
+impl SmapsTotals {
+    fn add(&mut self, e: &NativeSmapEntry) {
+        self.rss += e.rss_kb;
+        self.pss += e.pss_kb;
+        self.pss_dirty += e.pss_dirty_kb;
+        if e.is_shmem {
+            self.pss_shmem += e.pss_kb;
+        } else if e.is_file {
+            let a = e.anonymous_kb.min(e.pss_kb);
+            self.pss_anon += a;
+            self.pss_file += e.pss_kb.saturating_sub(a);
+        } else {
+            self.pss_anon += e.pss_kb;
+        }
+        self.sh_clean += e.shared_clean_kb;
+        self.sh_dirty += e.shared_dirty_kb;
+        self.pr_clean += e.private_clean_kb;
+        self.pr_dirty += e.private_dirty_kb;
+        self.referenced += e.referenced_kb;
+        self.anonymous += e.anonymous_kb;
+        self.swap += e.swap_kb;
+        self.swap_pss += e.swap_pss_kb;
+        self.locked += e.locked_kb;
+    }
+}
+
+/// Formats `/proc/<pid>/smaps` or `/proc/<pid>/smaps_rollup` for a native helper process.
+pub(crate) fn read_proc_smaps(
+    vfs: &crate::vfs::Vfs,
+    host_pid: i32,
+    mm: &crate::mm::Mm,
+    rollup: bool,
+) -> String {
+    use std::fmt::Write;
+    let entries = parse_proc_smaps(host_pid, mm);
+    let mut s = String::new();
+    let mut tot = SmapsTotals::default();
+    let host_kb = host_page_size() / 1024;
+
+    for e in &entries {
+        tot.add(e);
+        if rollup {
+            continue;
+        }
+        let perms_buf = format_vma_perms(e.prot, e.shared);
+        let perms = std::str::from_utf8(&perms_buf).unwrap_or("----");
+        write_native_vma_header(
+            &mut s,
+            (e.start, e.end),
+            perms,
+            e.offset,
+            e.ino,
+            e.name.as_deref(),
+            Some(vfs),
+        );
+        write_smaps_kv(&mut s, "Size:", e.size_kb);
+        write_smaps_kv(&mut s, "KernelPageSize:", host_kb);
+        write_smaps_kv(&mut s, "MMUPageSize:", host_kb);
+        write_smaps_kv(&mut s, "Rss:", e.rss_kb);
+        write_smaps_kv(&mut s, "Pss:", e.pss_kb);
+        write_smaps_kv(&mut s, "Pss_Dirty:", e.pss_dirty_kb);
+        write_smaps_kv(&mut s, "Shared_Clean:", e.shared_clean_kb);
+        write_smaps_kv(&mut s, "Shared_Dirty:", e.shared_dirty_kb);
+        write_smaps_kv(&mut s, "Private_Clean:", e.private_clean_kb);
+        write_smaps_kv(&mut s, "Private_Dirty:", e.private_dirty_kb);
+        write_smaps_kv(&mut s, "Referenced:", e.referenced_kb);
+        write_smaps_kv(&mut s, "Anonymous:", e.anonymous_kb);
+        for label in SMAPS_ZERO_FIELDS {
+            write_smaps_kv(&mut s, label, 0);
+        }
+        write_smaps_kv(&mut s, "Swap:", e.swap_kb);
+        write_smaps_kv(&mut s, "SwapPss:", e.swap_pss_kb);
+        write_smaps_kv(&mut s, "Locked:", e.locked_kb);
+        let _ = writeln!(s, "THPeligible:    0");
+        let flags = [
+            (e.prot & appine_engine::prot::READ != 0, "rd"),
+            (e.prot & appine_engine::prot::WRITE != 0, "wr"),
+            (e.prot & appine_engine::prot::EXEC != 0, "ex"),
+            (e.shared, "sh"),
+            (true, "mr"),
+            (e.may_write, "mw"),
+            (e.may_exec, "me"),
+            (e.shared, "ms"),
+            (e.growsdown, "gd"),
+            (e.locked, "lo"),
+            (e.dontfork, "dc"),
+            (e.accounted, "ac"),
+            (e.noreserve, "nr"),
+            (e.wipeonfork, "wf"),
+            (e.dontdump, "dd"),
+            (e.mergeable, "mg"),
+            (e.droppable, "dp"),
+            (e.sealed, "sl"),
+        ];
+        s.push_str("VmFlags: ");
+        for (on, name) in flags {
+            if on {
+                s.push_str(name);
+                s.push(' ');
+            }
+        }
+        s.push('\n');
+    }
+
+    if rollup && let (Some(first), Some(last)) = (entries.first(), entries.last()) {
+        let line = format!(
+            "{:08x}-{:08x} ---p 00000000 00:00 0 ",
+            first.start, last.end
+        );
+        let _ = writeln!(s, "{line:<73}[rollup]");
+        write_smaps_kv(&mut s, "Rss:", tot.rss);
+        write_smaps_kv(&mut s, "Pss:", tot.pss);
+        write_smaps_kv(&mut s, "Pss_Dirty:", tot.pss_dirty);
+        write_smaps_kv(&mut s, "Pss_Anon:", tot.pss_anon);
+        write_smaps_kv(&mut s, "Pss_File:", tot.pss_file);
+        write_smaps_kv(&mut s, "Pss_Shmem:", tot.pss_shmem);
+        write_smaps_kv(&mut s, "Shared_Clean:", tot.sh_clean);
+        write_smaps_kv(&mut s, "Shared_Dirty:", tot.sh_dirty);
+        write_smaps_kv(&mut s, "Private_Clean:", tot.pr_clean);
+        write_smaps_kv(&mut s, "Private_Dirty:", tot.pr_dirty);
+        write_smaps_kv(&mut s, "Referenced:", tot.referenced);
+        write_smaps_kv(&mut s, "Anonymous:", tot.anonymous);
+        for label in SMAPS_ZERO_FIELDS {
+            write_smaps_kv(&mut s, label, 0);
+        }
+        write_smaps_kv(&mut s, "Swap:", tot.swap);
+        write_smaps_kv(&mut s, "SwapPss:", tot.swap_pss);
+        write_smaps_kv(&mut s, "Locked:", tot.locked);
+    }
+    s
+}
+
+/// Returns guest VMA intervals intersecting `[start, end)` from `/proc/<host_pid>/maps`.
+pub(crate) fn proc_maps_ranges(host_pid: i32, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let clamped_end = end.min(GUEST_VA_LIMIT);
+    if start >= clamped_end {
+        return out;
+    }
+    let Ok(raw) = std::fs::read_to_string(format!("/proc/{host_pid}/maps")) else {
+        return out;
+    };
+    let stub_start = SIGRET_STUB_VA;
+    let stub_end = SIGRET_STUB_VA.saturating_add(host_page_size());
+    for line in raw.lines() {
+        let Some((s, e)) = line
+            .split_whitespace()
+            .next()
+            .and_then(parse_guest_maps_range)
+        else {
+            continue;
+        };
+        excise_stub_page(s, e, stub_start, stub_end, |lo, hi| {
+            let a = lo.max(start);
+            let b = hi.min(clamped_end);
+            if a < b {
+                out.push((a, b));
+            }
+        });
+    }
+    out
+}
+
+/// Reads `/proc/<host_pid>/pagemap` for `pages` guest 4 KiB pages starting at `addr`, zeroing
+/// entries at or above `GUEST_VA_LIMIT` (and `SIGRET_STUB_VA`) and clearing PFN bits `[0..55]`.
+pub(crate) fn read_proc_pagemap(host_pid: i32, addr: u64, pages: usize) -> Vec<u64> {
+    let mut out = vec![0u64; pages];
+    if pages == 0 || addr >= GUEST_VA_LIMIT {
+        return out;
+    }
+    let Ok(file) = std::fs::File::open(format!("/proc/{host_pid}/pagemap")) else {
+        return out;
+    };
+    let host_page = host_page_size();
+    let stub_start = SIGRET_STUB_VA;
+    let stub_end = SIGRET_STUB_VA.saturating_add(host_page);
+    let max_pages = ((GUEST_VA_LIMIT - addr) / PAGE_SIZE).min(pages as u64) as usize;
+    let first_hpage = addr / host_page;
+    let last_hpage = (addr + (max_pages as u64) * PAGE_SIZE - 1) / host_page;
+    let hcount = (last_hpage - first_hpage + 1) as usize;
+    let mut raw = vec![0u8; hcount * 8];
+    let off = first_hpage.saturating_mul(8);
+    let mut done = 0usize;
+    while done < raw.len() {
+        match appine_hal::pread(file.as_raw_fd(), &mut raw[done..], off + done as u64) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => done += n,
+        }
+    }
+    const PFN_MASK: u64 = (1u64 << 55) - 1;
+    for (i, slot) in out.iter_mut().enumerate().take(max_pages) {
+        let va = addr + (i as u64) * PAGE_SIZE;
+        if va >= stub_start && va < stub_end {
+            continue;
+        }
+        let hidx = ((va / host_page) - first_hpage) as usize;
+        let byte_off = hidx * 8;
+        if byte_off + 8 <= done {
+            let entry = u64::from_le_bytes(raw[byte_off..byte_off + 8].try_into().unwrap());
+            *slot = entry & !PFN_MASK;
+        }
+    }
+    out
+}
+
+/// Reaps private non-executable guest memory of a dying native helper via `process_madvise`
+/// (`MADV_DONTNEED`) so `process_mrelease(2)` frees RSS while preserving `/proc/<pid>/maps`.
+pub(crate) fn release_proc_memory(host_pid: i32) {
+    let Ok(raw) = std::fs::read_to_string(format!("/proc/{host_pid}/maps")) else {
+        return;
+    };
+    let mut iovs: Vec<libc::iovec> = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let b = perms.as_bytes();
+        // Skip shared, executable, or PROT_NONE mappings (matching Mm::release / __oom_reap_task_mm).
+        if b.get(3) == Some(&b's') || b.get(2) == Some(&b'x') || b.get(0..3) == Some(b"---") {
+            continue;
+        }
+        let Some((s, e)) = parse_guest_maps_range(range) else {
+            continue;
+        };
+        iovs.push(libc::iovec {
+            iov_base: s as usize as *mut libc::c_void,
+            iov_len: (e - s) as usize,
+        });
+    }
+    if iovs.is_empty() {
+        return;
+    }
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, host_pid, 0u32) };
+    if pidfd < 0 {
+        return;
+    }
+    const SYS_PROCESS_MADVISE: libc::c_long = 440;
+    for chunk in iovs.chunks(1024) {
+        unsafe {
+            libc::syscall(
+                SYS_PROCESS_MADVISE,
+                pidfd as libc::c_int,
+                chunk.as_ptr(),
+                chunk.len(),
+                libc::MADV_DONTNEED,
+                0u32,
+            );
+        }
+    }
+    unsafe {
+        libc::close(pidfd as libc::c_int);
+    }
+}
+
+/// Tests whether any guest VMA (`< GUEST_VA_LIMIT`, excluding the helper's internal
+/// `SIGRET_STUB_VA` page) in `/proc/<host_pid>/maps` satisfies `pred(start, end)`.
+pub(crate) fn proc_maps_has_vma(host_pid: i32, mut pred: impl FnMut(u64, u64) -> bool) -> bool {
+    let Ok(raw) = std::fs::read_to_string(format!("/proc/{host_pid}/maps")) else {
+        return false;
+    };
+    let stub_start = SIGRET_STUB_VA;
+    let stub_end = SIGRET_STUB_VA.saturating_add(host_page_size());
+    let mut found = false;
+    for line in raw.lines() {
+        let Some((start, end)) = line
+            .split_whitespace()
+            .next()
+            .and_then(parse_guest_maps_range)
+        else {
+            continue;
+        };
+        excise_stub_page(start, end, stub_start, stub_end, |lo, hi| {
+            if !found && pred(lo, hi) {
+                found = true;
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Formats `/proc/<pid>/maps` for a native helper process by reading the host kernel's live
+/// `/proc/<host_pid>/maps`, keeping strictly guest VMAs (`< GUEST_VA_LIMIT`), hiding helper
+/// stubs, and overlaying Appine guest paths/inodes (including ` (deleted)` suffixes) from `mm`.
+pub(crate) fn read_proc_maps(vfs: &crate::vfs::Vfs, host_pid: i32, mm: &crate::mm::Mm) -> String {
+    let raw = std::fs::read_to_string(format!("/proc/{host_pid}/maps")).unwrap_or_default();
+    filter_and_overlay_proc_maps_with(&raw, mm, host_page_size(), Some(vfs))
+}
+
+#[cfg(test)]
+fn filter_and_overlay_proc_maps(raw: &str, mm: &crate::mm::Mm, host_page: u64) -> String {
+    filter_and_overlay_proc_maps_with(raw, mm, host_page, None)
+}
+
+fn filter_and_overlay_proc_maps_with(
+    raw: &str,
+    mm: &crate::mm::Mm,
+    host_page: u64,
+    vfs: Option<&crate::vfs::Vfs>,
+) -> String {
     let stub_start = SIGRET_STUB_VA;
     let stub_end = SIGRET_STUB_VA.saturating_add(host_page);
     let mut out = String::with_capacity(raw.len());
@@ -5420,67 +6922,39 @@ fn filter_and_overlay_proc_maps(raw: &str, mm: &crate::mm::Mm, host_page: u64) -
         ) else {
             continue;
         };
-        let Some((s_str, e_str)) = range.split_once('-') else {
+        let Some((start, end)) = parse_guest_maps_range(range) else {
             continue;
         };
-        let (Ok(start), Ok(end)) = (
-            u64::from_str_radix(s_str, 16),
-            u64::from_str_radix(e_str, 16),
-        ) else {
-            continue;
-        };
-        if start >= GUEST_VA_LIMIT || end > GUEST_VA_LIMIT || end <= start {
-            continue;
-        }
         // Excise the internal rt_sigreturn stub even if the host kernel merged it with an
         // adjacent guest r-xp VMA.
-        let mut pieces = [(0u64, 0u64); 2];
-        let mut npieces = 0usize;
-        if end <= stub_start || start >= stub_end {
-            pieces[0] = (start, end);
-            npieces = 1;
-        } else {
-            if start < stub_start {
-                pieces[npieces] = (start, stub_start);
-                npieces += 1;
-            }
-            if end > stub_end {
-                pieces[npieces] = (stub_end, end);
-                npieces += 1;
-            }
-        }
-        for &(seg_start, seg_end) in &pieces[..npieces] {
+        excise_stub_page(start, end, stub_start, stub_end, |seg_start, seg_end| {
             let mut cur = seg_start;
             while cur < seg_end {
                 if let Some((entry_start, entry)) = mm.native_label_for(cur, seg_end) {
                     let sub_end = seg_end.min(entry.end);
                     let off = entry.offset.saturating_add(cur - entry_start);
-                    let dev = if entry.ino != 0 { "08:01" } else { "00:00" };
-                    let prefix = format!(
-                        "{cur:08x}-{sub_end:08x} {perms} {off:08x} {dev} {} ",
-                        entry.ino
+                    write_native_vma_header(
+                        &mut out,
+                        (cur, sub_end),
+                        perms,
+                        off,
+                        entry.ino,
+                        entry.name.as_deref(),
+                        vfs,
                     );
-                    match &entry.name {
-                        Some(name) => {
-                            let name = String::from_utf8_lossy(name);
-                            let _ = writeln!(out, "{prefix:<73}{name}");
-                        }
-                        None => {
-                            let _ = writeln!(out, "{prefix}");
-                        }
-                    }
                     cur = sub_end;
                 } else {
                     let sub_end = mm
                         .native_next_map_after(cur)
                         .map_or(seg_end, |next| next.min(seg_end));
                     // Mask host file offset/dev/ino on unlabeled mappings so host filesystem or
-                    // memfd metadata never leaks into guest `/proc/<pid>/maps`.
-                    let _ = writeln!(out, "{cur:08x}-{sub_end:08x} {perms} 00000000 00:00 0 ");
+                    // memfd metadata never leaks into guest `/proc/<pid>/maps`. Shared anonymous
+                    // mappings are labeled `/dev/zero (deleted)` as on Linux.
+                    write_native_vma_header(&mut out, (cur, sub_end), perms, 0, 0, None, None);
                     cur = sub_end;
                 }
             }
-        }
+        });
     }
     out
 }
@@ -5658,8 +7132,12 @@ mod tests {
 
     #[test]
     fn max_native_procs_parsing() {
-        // Max procs default is 16, 0 means unlimited, last-entry-wins, strips trailing NUL.
-        assert_eq!(max_native_procs_with_host(&[], None), 16);
+        // Max procs default is platform-specific (16 on Android, 256 on Linux), 0 means unlimited,
+        // last-entry-wins, strips trailing NUL.
+        assert_eq!(
+            max_native_procs_with_host(&[], None),
+            DEFAULT_MAX_NATIVE_PROCS
+        );
         assert_eq!(
             max_native_procs_with_host(&[b"APPINE_NATIVE_MAX_PROCS=8".to_vec()], None),
             8
@@ -6382,6 +7860,9 @@ mod tests {
             offset: 0x10000,
             name: Some(b"/usr/lib/libdemo.so".to_vec()),
             ino: 42,
+            shared_file_id: None,
+            map_flags: 0,
+            mnt: None,
         });
         proc.drain_deferred_maps(&mut mm);
         assert!(mm.native_label_for(0x2000_0000, 0x2000_4000).is_none());
@@ -6411,6 +7892,9 @@ mod tests {
             offset: 0,
             name: Some(b"/usr/lib/libfail.so".to_vec()),
             ino: 99,
+            shared_file_id: None,
+            map_flags: 0,
+            mnt: None,
         });
         unsafe {
             std::ptr::addr_of_mut!((*slot0.ptr).last_map_va).write((-libc::ENOMEM as i64) as u64);
@@ -6434,6 +7918,9 @@ mod tests {
             offset: 0x20000,
             name: Some(b"/usr/lib/libnew.so".to_vec()),
             ino: 200,
+            shared_file_id: None,
+            map_flags: 0,
+            mnt: None,
         });
         proc.push_deferred_map(DeferredMapRecord {
             slot_idx: 0,
@@ -6441,6 +7928,9 @@ mod tests {
             offset: 0x10000,
             name: Some(b"/usr/lib/libold.so".to_vec()),
             ino: 100,
+            shared_file_id: None,
+            map_flags: 0,
+            mnt: None,
         });
         let slot1 = proc.shm.slot(s1);
         unsafe {
@@ -7292,7 +8782,10 @@ mod tests {
             let k = shared.lock();
             let task = k.tasks[&pid].clone();
             let state = task.state.borrow();
-            let child = state.mm.borrow().fork_native(9999);
+            let child = state
+                .mm
+                .borrow()
+                .fork_native(Arc::new(AtomicI32::new(9999)));
             drop(fguard);
             child
         };
@@ -7323,14 +8816,14 @@ mod tests {
         // With `in_rpc == false` (the pre-fix state during BKL-free fast-path panic),
         // `reply_exit` does not wake the helper slot.
         main_nt.in_rpc = false;
-        main_nt.reply_exit(false, 0x2000_0000);
+        main_nt.reply_exit(false, 0x2000_0000, &[]);
         assert_eq!(slot0.state().load(Ordering::Acquire), SLOT_REQ_READY);
 
         // Marking `in_rpc = true` before `reply_exit_for_task` (the fixed panic path) wakes the
         // helper thread cleanly with `ACT_EXIT_THREAD` and `aux0 = clear_child_tid`.
         main_nt.in_rpc = true;
         *task.native.borrow_mut() = Some(main_nt);
-        let exit = reply_exit_for_task(&task, false, 0x2000_0000);
+        let exit = reply_exit_for_task(&task, false, 0x2000_0000, &[]);
         assert!(matches!(exit, NativeExit::Exit));
         assert_eq!(slot0.state().load(Ordering::Acquire), SLOT_RESP_READY);
         unsafe {
@@ -8012,5 +9505,34 @@ mod tests {
         sync.clear_native_ids();
         assert!(!sync.native_kick_pending());
         assert_eq!(sync.native_ids(), (0, 0));
+    }
+
+    #[test]
+    fn release_for_exit_frees_active_proc_slot_only_on_last_thread_without_double_drop() {
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
+        let base = ACTIVE_PROCS.load(Ordering::Acquire);
+        let (proc, _guest_ctrl) = make_test_proc(0);
+        assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base + 1);
+
+        let mut main_thread = NativeThread::new_main(Arc::clone(&proc));
+        let child_slot = proc.alloc_slot().expect("child slot");
+        let mut child_thread = NativeThread::new_clone_child(Arc::clone(&proc), child_slot, true);
+
+        // Exiting a shared CLONE_VM child must keep the parent's ACTIVE_PROCS slot reserved.
+        child_thread.release_for_exit();
+        drop(child_thread);
+        assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base + 1);
+
+        // Exiting the last thread releases ACTIVE_PROCS immediately, even while `proc` is still
+        // alive (mirroring `task::exit` holding `exiting_native` until after BKL release).
+        main_thread.release_for_exit();
+        assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base);
+
+        // Idempotent second release and subsequent NativeThread/NativeProc drops must not
+        // underflow ACTIVE_PROCS.
+        main_thread.release_for_exit();
+        drop(main_thread);
+        drop(proc);
+        assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base);
     }
 }

@@ -258,7 +258,7 @@ fn futex_wake_op(
             let old = word
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                     apply(v as i32).map(|n| n as u32)
-                })
+                })?
                 .map_err(|_| Errno::ENOSYS)? as i32;
             // FUTEX_OP_CMP_EQ, NE, LT, LE, GT, GE
             match cmp {
@@ -351,21 +351,30 @@ fn futex_lock_pi(
     let key = futex_key(cx, uaddr, private)?;
     let me = cx.pid_ns().vnr(cx.tid()).unwrap_or(0) as u32;
     let shared = cx.shared;
+    let native_pre_cas = cx
+        .task
+        .native
+        .borrow()
+        .as_ref()
+        .is_some_and(|nt| !nt.proc().has_no_local_syscalls());
     let waiter = shared.futexes().with_bucket(key, |bucket| {
         let mm = cx.mm();
         let word = crate::futex::writable_word(&mm, uaddr).ok_or(Errno::EFAULT)?;
-        let mut cur = word.load(Ordering::SeqCst);
+        let mut cur = word.load(Ordering::SeqCst)?;
         loop {
             let owner = cur & FUTEX_TID_MASK;
             if owner == me {
                 return Err(Errno::EDEADLK);
             }
             if owner == 0 {
+                if native_pre_cas && !bucket.has_pi(key, None) {
+                    return Err(Errno::ERESTARTNOINTR);
+                }
                 let mut new = (cur & FUTEX_OWNER_DIED) | me;
                 if bucket.has_pi(key, None) {
                     new |= FUTEX_WAITERS;
                 }
-                match word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst) {
+                match word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst)? {
                     Ok(_) => return Ok(None),
                     Err(v) => cur = v,
                 }
@@ -374,8 +383,12 @@ fn futex_lock_pi(
             // The first waiter sets the bit before looking at the owner, so its unlock comes to
             // the kernel (futex_lock_pi_atomic)
             if cur & FUTEX_WAITERS == 0 {
+                if native_pre_cas {
+                    return Err(Errno::ERESTARTNOINTR);
+                }
                 let new = cur | FUTEX_WAITERS;
-                if let Err(v) = word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst)
+                if let Err(v) =
+                    word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst)?
                 {
                     cur = v;
                     continue;
@@ -438,13 +451,13 @@ fn futex_unlock_pi(cx: &mut Cx<'_>, uaddr: u64, private: bool) -> SysResult {
             let tid = cx.kr().pid_ns_of(tgid).vnr(w.tid)?;
             Some((id, FUTEX_WAITERS | tid as u32))
         });
-        let mut cur = word.load(Ordering::SeqCst);
+        let mut cur = word.load(Ordering::SeqCst)?;
         loop {
             if cur & FUTEX_TID_MASK != me {
                 return Err(Errno::EPERM);
             }
             let new = next.map_or(0, |(_, v)| v);
-            match word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst) {
+            match word.compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst)? {
                 Ok(_) => break,
                 Err(v) => cur = v,
             }
@@ -1480,6 +1493,11 @@ pub(super) fn prctl(cx: &mut Cx<'_>, option: i32, args: [u64; 4]) -> SysResult {
                 return Err(Errno::EPERM);
             }
             mm.mdwe = arg as u8;
+            let mdwe_on = mm.mdwe_refuse_exec_gain();
+            drop(mm);
+            if let Some(nt) = cx.task.native.borrow().as_ref() {
+                nt.proc().sync_mdwe(mdwe_on);
+            }
             Ok(0)
         }
         PR_GET_MDWE => {
@@ -1533,6 +1551,11 @@ pub(super) fn personality(cx: &mut Cx<'_>, persona: u32) -> SysResult {
     let old = g.personality;
     if persona != u32::MAX {
         g.personality = persona;
+        drop(g);
+        if let Some(nt) = cx.task.native.borrow().as_ref() {
+            nt.proc()
+                .sync_read_implies_exec(persona & crate::process::READ_IMPLIES_EXEC != 0);
+        }
     }
     Ok(old as u64)
 }

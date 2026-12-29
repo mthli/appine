@@ -3370,9 +3370,21 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
                     task.map_or(String::new(), |t| maps(ps.vfs, &t))
                 }
                 self::Entry::Smaps => {
+                    if let Some(g) = ps.group(*proc)
+                        && let Some(np) = g.borrow().native_proc.clone()
+                        && let Some(t) = task.as_ref()
+                    {
+                        np.drain_deferred_maps(&mut t.res.borrow().mm.borrow_mut());
+                    }
                     task.map_or(String::new(), |t| smaps(ps.vfs, &t, false))
                 }
                 self::Entry::SmapsRollup => {
+                    if let Some(g) = ps.group(*proc)
+                        && let Some(np) = g.borrow().native_proc.clone()
+                        && let Some(t) = task.as_ref()
+                    {
+                        np.drain_deferred_maps(&mut t.res.borrow().mm.borrow_mut());
+                    }
                     task.map_or(String::new(), |t| smaps(ps.vfs, &t, true))
                 }
                 // Binary, computed from the read or write position (`read_pagemap`, `access_mem`).
@@ -3832,7 +3844,14 @@ fn state_of(
     // As on Linux, the state is the thread's (the main thread's for the process directory):
     // waiting in the kernel is S, and everything else (running guest code, handling a syscall,
     // just created and not yet run, woken but not yet running) is R
-    if ps.task(proc, tid).is_some_and(|t| t.asleep()) {
+    if ps.task(proc, tid).is_some_and(|t| {
+        t.asleep()
+            || (t.native_exec.get()
+                && !t.sync.native_kick_pending()
+                && g.native_proc
+                    .as_ref()
+                    .is_some_and(|np| np.is_tid_host_sleeping(t.sync.native_ids().1)))
+    }) {
         ('S', "sleeping")
     } else {
         ('R', "running")
@@ -4010,7 +4029,7 @@ fn maps(vfs: &Vfs, task: &Task) -> String {
     let res = task.res.borrow();
     let mm = res.mm.borrow();
     if let Some(host_pid) = mm.native_pid() {
-        return crate::native::read_proc_maps(host_pid, &mm);
+        return crate::native::read_proc_maps(vfs, host_pid, &mm);
     }
     let fuse_paths = crate::vfs::fuse::mapped_paths(&mm);
     mm.regions()
@@ -4097,6 +4116,9 @@ impl Usage {
 fn smaps(vfs: &Vfs, task: &Task, rollup: bool) -> String {
     let res = task.res.borrow();
     let mm = res.mm.borrow();
+    if let Some(host_pid) = mm.native_pid() {
+        return crate::native::read_proc_smaps(vfs, host_pid, &mm, rollup);
+    }
     let regions = mm.regions();
     let mut s = String::new();
     let mut total = Usage::default();
@@ -4468,6 +4490,11 @@ pub(crate) fn procmap_query(
     let task = view.task(proc, tid).ok_or(Errno::ESRCH)?;
     if !view.may_read_as(proc, tid, opener) {
         return Err(Errno::EACCES);
+    }
+    if let Some(g) = view.group(proc)
+        && let Some(np) = g.borrow().native_proc.clone()
+    {
+        np.drain_deferred_maps(&mut task.res.borrow().mm.borrow_mut());
     }
     let mm = task.res.borrow().mm.clone();
     let required_perms = flags & QUERY_PERMS;
@@ -4936,10 +4963,11 @@ fn fdinfo(
 // ---- System-wide files ----
 
 /// The names of the HWCAP bits in `/proc/cpuinfo` (Linux 6.12's `hwcap_str`), in bit order.
-const HWCAP_NAMES: [&str; 30] = [
+const HWCAP_NAMES: [&str; 32] = [
     "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
     "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4",
     "asimddp", "sha512", "sve", "asimdfhm", "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb",
+    "paca", "pacg",
 ];
 
 /// Likewise, the names of the HWCAP2 bits, which come after HWCAP's.

@@ -456,6 +456,9 @@ fn commit(cx: &mut Cx<'_>, set: NsSet, root: Option<Node>) {
         if ns.offsets_ns() != [0, 0] {
             let _ = cx.mm_mut().vdso_syscalls();
         }
+        if let Some(nt) = cx.task.native.borrow().as_ref() {
+            nt.proc().sync_time_ns_offsets(ns.offsets_ns() != [0, 0]);
+        }
         let mut p = cx.task.ns.borrow_mut();
         p.time = ns.clone();
         p.time_for_children = ns;

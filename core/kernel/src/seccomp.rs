@@ -392,6 +392,9 @@ fn set_strict(cx: &mut Cx<'_>) -> Result<u64, Errno> {
     s.mode = mode::STRICT;
     drop(s);
     publish(cx.task);
+    if let Some(np) = cx.t.group.borrow().native_proc.as_ref() {
+        np.disable_local_syscalls();
+    }
     Ok(0)
 }
 
@@ -572,6 +575,9 @@ fn set_filter(cx: &mut Cx<'_>, flags: u32, args: u64) -> Result<u64, Errno> {
         s.chain = Some(chain);
     }
     publish(cx.task);
+    if let Some(np) = cx.t.group.borrow().native_proc.as_ref() {
+        np.disable_local_syscalls();
+    }
     match reserved {
         Some(reserved) => {
             let file = OpenFile::new(FileKind::SeccompNotify(Listener(filter)), oflags::O_RDWR);
@@ -1345,8 +1351,8 @@ pub(crate) fn publish(task: &Task) {
     for (w, bits) in task.seccomp_allow.iter().zip(allow) {
         w.store(bits, Ordering::Relaxed);
     }
-    task.seccomp_on
-        .store(s.mode != mode::DISABLED, Ordering::Relaxed);
+    let on = s.mode != mode::DISABLED;
+    task.seccomp_on.store(on, Ordering::Relaxed);
 }
 
 /// Without the BKL: the thread's filters always return ALLOW for number `nr` (the bitmap from

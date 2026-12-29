@@ -62,7 +62,9 @@ struct VmSource {
     mm: Weak<RefCell<Mm>>,
     // CoreSlot::start supplies the current offset, including after a partial read or transfer.
     page: u64,
-    mapping: appine_engine::PageWatch,
+    // `None` for Tier 3 native address spaces, where guest pages live in the helper process and
+    // are read directly via `Mm::read` (`process_vm_readv`).
+    mapping: Option<appine_engine::PageWatch>,
 }
 
 impl VmSource {
@@ -75,9 +77,14 @@ impl VmSource {
         };
         let addr = self.page + offset as u64;
         // A missing PTE uses the snapshot without faulting or queuing a FUSE fill on the reader.
-        self.mapping.is_current()
-            && mm.mmu().translate(addr, prot::READ).is_some()
-            && mm.read(UserSlice::new(addr, out.len()), out).is_ok()
+        match &self.mapping {
+            Some(watch) => {
+                watch.is_current()
+                    && mm.mmu().translate(addr, prot::READ).is_some()
+                    && mm.read(UserSlice::new(addr, out.len()), out).is_ok()
+            }
+            None => mm.is_native() && mm.read(UserSlice::new(addr, out.len()), out).is_ok(),
+        }
     }
 }
 
@@ -623,12 +630,18 @@ impl Pipe {
     /// Keeps a live source for each guest page alongside its vmsplice-time snapshot.
     pub fn push_vmsplice(&mut self, data: &[u8], offset: usize, mm: &Rc<RefCell<Mm>>, addr: u64) {
         let source = mm.borrow();
+        let is_native = source.is_native();
         self.push_slots(data, offset, false, |done| {
             let page = (addr + done as u64) & !(PIPE_BUF as u64 - 1);
+            let mapping = if is_native {
+                None
+            } else {
+                Some(source.mmu().watch_readable_page(page)?)
+            };
             Some(VmSource {
                 mm: Rc::downgrade(mm),
                 page,
-                mapping: source.mmu().watch_readable_page(page)?,
+                mapping,
             })
         });
     }
