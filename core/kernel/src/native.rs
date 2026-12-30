@@ -3888,7 +3888,7 @@ fn wait_slot_req(
 ) -> WaitResult {
     let slot = proc.shm.slot(slot_idx);
     #[cfg(target_arch = "aarch64")]
-    let mut spin_ticks = host_spin_ticks_us(40);
+    let mut spin_ticks = host_spin_ticks_us(if proc.is_multithreaded() { 5 } else { 40 });
     loop {
         if let Some(res) = poll_slot_req(proc, slot, sync, event) {
             return res;
@@ -6571,25 +6571,184 @@ pub(crate) fn parse_proc_smaps(host_pid: i32, mm: &crate::mm::Mm) -> Vec<NativeS
     out
 }
 
-/// Computes `(RssAnon, RssFile, RssShmem)` in 4 KiB pages for a native helper process strictly
-/// across guest mappings `< GUEST_VA_LIMIT`.
-pub(crate) fn proc_rss_split_pages(host_pid: i32, mm: &crate::mm::Mm) -> (u64, u64, u64) {
-    let entries = parse_proc_smaps(host_pid, mm);
-    let mut anon_kb = 0u64;
-    let mut file_kb = 0u64;
-    let mut shmem_kb = 0u64;
-    for e in entries {
-        if e.is_shmem {
-            shmem_kb = shmem_kb.saturating_add(e.rss_kb);
-        } else if e.is_file {
-            let a = e.anonymous_kb.min(e.rss_kb);
-            anon_kb = anon_kb.saturating_add(a);
-            file_kb = file_kb.saturating_add(e.rss_kb.saturating_sub(a));
-        } else {
-            anon_kb = anon_kb.saturating_add(e.rss_kb);
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct HostStatusKb {
+    vm_lck_kb: u64,
+    vm_rss_kb: u64,
+    rss_anon_kb: u64,
+    rss_file_kb: u64,
+    rss_shmem_kb: u64,
+    has_split: bool,
+}
+
+fn parse_host_status_kb(raw: &str) -> HostStatusKb {
+    let mut st = HostStatusKb::default();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmLck:") {
+            st.vm_lck_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            st.vm_rss_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("RssAnon:") {
+            st.rss_anon_kb = parse_kb_field(rest);
+            st.has_split = true;
+        } else if let Some(rest) = line.strip_prefix("RssFile:") {
+            st.rss_file_kb = parse_kb_field(rest);
+            st.has_split = true;
+        } else if let Some(rest) = line.strip_prefix("RssShmem:") {
+            st.rss_shmem_kb = parse_kb_field(rest);
+            st.has_split = true;
         }
     }
-    (anon_kb / 4, file_kb / 4, shmem_kb / 4)
+    st
+}
+
+/// Reads O(1) memory counters from the helper's `/proc/<host_pid>/status` (no kernel page-table
+/// walk), avoiding multi-millisecond BKL stalls during `/proc/<pid>/{status,stat,statm}` polling
+/// and process exit/execve RSS sampling.
+fn read_host_status_kb(host_pid: i32) -> Option<HostStatusKb> {
+    let raw = std::fs::read_to_string(format!("/proc/{host_pid}/status")).ok()?;
+    Some(parse_host_status_kb(&raw))
+}
+
+fn rss_split_pages_from_status(st: HostStatusKb) -> (u64, u64, u64) {
+    if st.has_split {
+        (st.rss_anon_kb / 4, st.rss_file_kb / 4, st.rss_shmem_kb / 4)
+    } else {
+        (st.vm_rss_kb / 4, 0, 0)
+    }
+}
+
+/// Computes `(RssAnon, RssFile, RssShmem)` in 4 KiB pages for a native helper process from O(1)
+/// `/proc/<host_pid>/status` counters.
+pub(crate) fn proc_rss_split_pages(host_pid: i32) -> (u64, u64, u64) {
+    read_host_status_kb(host_pid).map_or((0, 0, 0), rss_split_pages_from_status)
+}
+
+/// Computes total resident 4 KiB pages for a native helper process from O(1)
+/// `/proc/<host_pid>/status` counters (matching `RssAnon + RssFile + RssShmem`).
+pub(crate) fn proc_rss_pages(host_pid: i32) -> u64 {
+    let (anon, file, shmem) = proc_rss_split_pages(host_pid);
+    anon + file + shmem
+}
+
+/// Computes total locked guest bytes (`VmLck`, `RLIMIT_MEMLOCK`) for a native helper process,
+/// using O(1) `/proc/<host_pid>/status` when `mlockall` has not locked helper mappings `>= 256 GiB`
+/// and falling back to `/proc/<host_pid>/smaps` only when `native_all_locked` is active with
+/// non-zero host `VmLck`.
+pub(crate) fn proc_locked_bytes(host_pid: i32, mm: &crate::mm::Mm) -> u64 {
+    let Some(st) = read_host_status_kb(host_pid) else {
+        return 0;
+    };
+    if st.vm_lck_kb == 0 {
+        return if mm.native_all_locked {
+            proc_maps_size(host_pid)
+        } else {
+            0
+        };
+    }
+    if !mm.native_all_locked {
+        return st.vm_lck_kb.saturating_mul(1024);
+    }
+    let host_locked: u64 = parse_proc_smaps(host_pid, mm)
+        .into_iter()
+        .filter(|e| e.locked)
+        .map(|e| e.end.saturating_sub(e.start))
+        .sum();
+    if host_locked > 0 {
+        host_locked
+    } else {
+        proc_maps_size(host_pid)
+    }
+}
+
+fn parse_proc_maps_size(raw: &str, host_page: u64) -> u64 {
+    let stub_start = SIGRET_STUB_VA;
+    let stub_end = SIGRET_STUB_VA.saturating_add(host_page);
+    let mut total = 0u64;
+    for line in raw.lines() {
+        let Some((start, end)) = line
+            .split_whitespace()
+            .next()
+            .and_then(parse_guest_maps_range)
+        else {
+            continue;
+        };
+        excise_stub_page(start, end, stub_start, stub_end, |lo, hi| {
+            total = total.saturating_add(hi.saturating_sub(lo));
+        });
+    }
+    total
+}
+
+/// Computes total guest virtual mapping size (`< GUEST_VA_LIMIT`, excising `SIGRET_STUB_VA`) in
+/// bytes from `/proc/<host_pid>/maps` without triggering a kernel page-table walk.
+pub(crate) fn proc_maps_size(host_pid: i32) -> u64 {
+    let Ok(raw) = std::fs::read_to_string(format!("/proc/{host_pid}/maps")) else {
+        return 0;
+    };
+    parse_proc_maps_size(&raw, host_page_size())
+}
+
+fn parse_proc_maps_vm_layout(
+    raw: &str,
+    mm: &crate::mm::Mm,
+    host_page: u64,
+) -> (u64, u64, u64, u64) {
+    let stub_start = SIGRET_STUB_VA;
+    let stub_end = SIGRET_STUB_VA.saturating_add(host_page);
+    let mut size = 0u64;
+    let mut data = 0u64;
+    let mut stack = 0u64;
+    let mut exec = 0u64;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some((start, end)) = parse_guest_maps_range(range) else {
+            continue;
+        };
+        let (prot, shared) = parse_perms(perms);
+        excise_stub_page(start, end, stub_start, stub_end, |seg_start, seg_end| {
+            let mut pos = seg_start;
+            while pos < seg_end {
+                let (sub_end, is_stack) =
+                    if let Some((_, entry)) = mm.native_label_for(pos, seg_end) {
+                        (
+                            seg_end.min(entry.end),
+                            entry.name.as_deref() == Some(b"[stack]"),
+                        )
+                    } else {
+                        let next = mm
+                            .native_next_map_after(pos)
+                            .map_or(seg_end, |n| n.min(seg_end));
+                        (next, false)
+                    };
+                let len = sub_end.saturating_sub(pos);
+                size = size.saturating_add(len);
+                if is_stack {
+                    stack = stack.saturating_add(len);
+                } else if prot & appine_engine::prot::EXEC != 0
+                    && prot & appine_engine::prot::WRITE == 0
+                {
+                    exec = exec.saturating_add(len);
+                } else if prot & appine_engine::prot::WRITE != 0 && !shared {
+                    data = data.saturating_add(len);
+                }
+                pos = sub_end;
+            }
+        });
+    }
+    (size, data, stack, exec)
+}
+
+/// Computes `(size, data, stack, exec)` in bytes in a single pass over `/proc/<host_pid>/maps`
+/// (zero kernel page-table walk), matching `pseudo::vm_layout` for `/proc/<pid>/{status,statm}`.
+pub(crate) fn proc_maps_vm_layout(host_pid: i32, mm: &crate::mm::Mm) -> (u64, u64, u64, u64) {
+    let Ok(raw) = std::fs::read_to_string(format!("/proc/{host_pid}/maps")) else {
+        return (0, 0, 0, 0);
+    };
+    parse_proc_maps_vm_layout(&raw, mm, host_page_size())
 }
 
 /// Computes total proportional resident memory (`Pss`, in 4 KiB pages) strictly across guest
@@ -7385,6 +7544,56 @@ mod tests {
         // Unmapping the pinned GPU VA releases Arc<dyn Mapping> immediately
         mm.native_unmap(0x36fff00000, 0x10000);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn proc_status_and_maps_accounting_fast_paths() {
+        let split_status = "\
+Name:\tdemo\n\
+VmLck:\t      64 kB\n\
+VmRSS:\t     400 kB\n\
+RssAnon:\t     240 kB\n\
+RssFile:\t     120 kB\n\
+RssShmem:\t      40 kB\n";
+        let st = parse_host_status_kb(split_status);
+        assert_eq!(st.vm_lck_kb, 64);
+        assert_eq!(rss_split_pages_from_status(st), (60, 30, 10));
+
+        let legacy_status = "VmRSS:\t     128 kB\n";
+        let st_legacy = parse_host_status_kb(legacy_status);
+        assert!(!st_legacy.has_split);
+        assert_eq!(rss_split_pages_from_status(st_legacy), (32, 0, 0));
+
+        let mut mm = crate::mm::Mm::new();
+        mm.set_native(12345);
+        mm.native_record_map(
+            0x3ffe800000,
+            0x800000,
+            0,
+            Some(b"[stack]".to_vec()),
+            0,
+            None,
+        );
+        let fake_maps = "\
+0400000000-0400010000 r-xp 00000000 00:00 0 \n\
+0500000000-0500020000 rw-p 00000000 00:00 0 \n\
+0600000000-0600010000 rw-s 00000000 00:00 0 \n\
+3ffe800000-3fff000000 rw-p 00000000 00:00 0 \n\
+3ff7ff0000-3ff8008000 r-xp 00000000 00:00 0 \n\
+55a0000000-55a0010000 r-xp 00000000 fd:00 555 /data/app/libappine_native_guest.so\n";
+
+        // 16 KiB host page excises [3ff8000000, 3ff8004000) from the 96 KiB merged RX VMA -> 80 KiB.
+        let expected_exec = 0x10000 + (0x18000 - 0x4000);
+        let expected_data = 0x20000;
+        let expected_stack = 0x800000;
+        let expected_shared = 0x10000;
+        let expected_size = expected_exec + expected_data + expected_stack + expected_shared;
+
+        assert_eq!(parse_proc_maps_size(fake_maps, 16384), expected_size);
+        assert_eq!(
+            parse_proc_maps_vm_layout(fake_maps, &mm, 16384),
+            (expected_size, expected_data, expected_stack, expected_exec)
+        );
     }
 
     #[test]

@@ -3889,6 +3889,22 @@ struct VmLayout {
 }
 
 fn vm_layout(mm: &crate::mm::Mm) -> VmLayout {
+    let (code_start, code_end) = mm.code;
+    let code_span = if code_end > code_start {
+        (code_end.saturating_add(4095) & !4095u64).saturating_sub(code_start & !4095u64)
+    } else {
+        0
+    };
+    if let Some(host_pid) = mm.native_pid() {
+        let (size, data, stack, exec) = crate::native::proc_maps_vm_layout(host_pid, mm);
+        return VmLayout {
+            size,
+            data,
+            stack,
+            exec,
+            code_span,
+        };
+    }
     let size = mm.size();
     let stack = mm.stack_bytes();
     let mut main_stack = 0u64;
@@ -3907,12 +3923,6 @@ fn vm_layout(mm: &crate::mm::Mm) -> VmLayout {
     // Exclude any additional MAP_GROWSDOWN mappings already counted in `stack_bytes`.
     let extra_stack = stack.saturating_sub(main_stack);
     let data = raw_data.saturating_sub(extra_stack);
-    let (code_start, code_end) = mm.code;
-    let code_span = if code_end > code_start {
-        (code_end.saturating_add(4095) & !4095u64).saturating_sub(code_start & !4095u64)
-    } else {
-        0
-    };
     VmLayout {
         size,
         data,

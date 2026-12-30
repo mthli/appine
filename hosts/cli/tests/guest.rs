@@ -1051,29 +1051,35 @@ __attribute__((noreturn)) void _start(void) {
         if (s < 0 || (uint64_t)s + pg > va_limit) sc6(94, 9, 0, 0, 0, 0, 0);
     }
 
-    /* 1. Multi-GiB Chromium/V8/PartitionAlloc/Oilpan-style VA reservations + fragmentation. */
-    long p1 = sc6(222, 0, (long)(16ULL * gib), 0 /* PROT_NONE */, 0x4022 /* PRIVATE|ANON|NORESERVE */, -1, 0);
-    if (p1 < 0 || (uint64_t)p1 + 16ULL * gib > va_limit) sc6(94, 10, 0, 0, 0, 0, 0);
-    if (((uint64_t)p1 & (16ULL * gib - 1ULL)) != 0) sc6(94, 11, 0, 0, 0, 0, 0);
+    /* 1. Multi-GiB Chromium/Electron/V8/PartitionAlloc/Oilpan-style VA reservations:
+     *    - 32 GiB PartitionAlloc pool with mid-arena advisory hint must be 32 GiB-aligned.
+     *    - 16 GiB pool + 68 GiB V8 Sandbox + 1 GiB mid-arena advisory hint (0x2d_0000_0000)
+     *      must not fragment [32 GiB, 192 GiB), leaving a contiguous 32 GiB Oilpan CagedHeap. */
+    long pa32 = sc6(222, (long)(0x2000000000ULL), (long)(32ULL * gib), 0 /* PROT_NONE */,
+                    0x4022 /* PRIVATE|ANON|NORESERVE */, -1, 0);
+    if (pa32 < 0 || (uint64_t)pa32 + 32ULL * gib > va_limit) sc6(94, 10, 0, 0, 0, 0, 0);
+    if (((uint64_t)pa32 & (32ULL * gib - 1ULL)) != 0) sc6(94, 11, 0, 0, 0, 0, 0);
 
-    long p2 = sc6(222, 0, (long)(16ULL * gib), 0, 0x4022, -1, 0);
-    if (p2 < 0 || (uint64_t)p2 + 16ULL * gib > va_limit) sc6(94, 12, 0, 0, 0, 0, 0);
+    long pa16 = sc6(222, (long)(0x24019e2000ULL), (long)(16ULL * gib), 0, 0x4022, -1, 0);
+    if (pa16 < 0 || (uint64_t)pa16 + 16ULL * gib > va_limit) sc6(94, 12, 0, 0, 0, 0, 0);
+    if (((uint64_t)pa16 & (16ULL * gib - 1ULL)) != 0) sc6(94, 13, 0, 0, 0, 0, 0);
 
-    /* Interleave small pins and a large trimmed allocation to fragment cursor & g_free_va. */
-    long pin1 = sc6(222, 0, (long)pg, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
-    if (pin1 < 0) sc6(94, 13, 0, 0, 0, 0, 0);
+    long pin1 = sc6(222, (long)(0x2d00000000ULL), (long)(1ULL * gib), 0, 0x4022, -1, 0);
+    if (pin1 < 0 || (uint64_t)pin1 + 1ULL * gib > va_limit) sc6(94, 14, 0, 0, 0, 0, 0);
 
-    long p3 = sc6(222, 0, (long)(20ULL * gib), 0, 0x4022, -1, 0);
-    if (p3 < 0 || (uint64_t)p3 + 20ULL * gib > va_limit) sc6(94, 14, 0, 0, 0, 0, 0);
+    long v8sb = sc6(222, 0, (long)(68ULL * gib - pg), 0, 0x4022, -1, 0);
+    if (v8sb < 0 || (uint64_t)v8sb + (68ULL * gib - pg) > va_limit) sc6(94, 15, 0, 0, 0, 0, 0);
+    /* Trim V8 sandbox prefix to exercise g_free_va coalescing without letting small maps nibble it. */
+    if (sc6(215, v8sb, (long)(4ULL * gib - pg), 0, 0, 0, 0) != 0) sc6(94, 16, 0, 0, 0, 0, 0);
 
-    /* Free part of p3 to exercise coalescing, then request 32 GiB - pg (matching Oilpan
-     * CagedHeap) while pins and other pools remain mapped. */
-    if (sc6(215, p3, (long)(4ULL * gib), 0, 0, 0, 0) != 0) sc6(94, 15, 0, 0, 0, 0, 0);
-    long p4 = sc6(222, 0, (long)(16ULL * gib), 0, 0x4022, -1, 0);
-    if (p4 < 0 || (uint64_t)p4 + 16ULL * gib > va_limit) sc6(94, 16, 0, 0, 0, 0, 0);
+    long oilpan = sc6(222, (long)(0x1400000000ULL), (long)(32ULL * gib), 0, 0x4022, -1, 0);
+    if (oilpan < 0 || (uint64_t)oilpan + 32ULL * gib > va_limit) sc6(94, 17, 0, 0, 0, 0, 0);
+    if (((uint64_t)oilpan & (32ULL * gib - 1ULL)) != 0) sc6(94, 18, 0, 0, 0, 0, 0);
 
-    long oilpan = sc6(222, 0, (long)(32ULL * gib - pg), 0, 0x4022, -1, 0);
-    if (oilpan < 0 || (uint64_t)oilpan + (32ULL * gib - pg) > va_limit) sc6(94, 17, 0, 0, 0, 0, 0);
+    /* Free and test unaligned multi-GiB gap fallback (exercises record_maps_gap_candidate). */
+    if (sc6(215, oilpan, (long)(32ULL * gib), 0, 0, 0, 0) != 0) sc6(94, 19, 0, 0, 0, 0, 0);
+    long oilpan2 = sc6(222, 0, (long)(32ULL * gib - pg), 0, 0x4022, -1, 0);
+    if (oilpan2 < 0 || (uint64_t)oilpan2 + (32ULL * gib - pg) > va_limit) sc6(94, 34, 0, 0, 0, 0, 0);
 
     /* 2. MREMAP_DONTUNMAP on VA_FLAG_FILE_ANON (private PROT_EXEC file mapping):
      *    must preserve old_addr intact AND duplicate executable code to dst. */

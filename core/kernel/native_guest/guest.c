@@ -213,12 +213,14 @@
 #define SIG_UNBLOCK         1
 #define SIG_SETMASK         2
 
-#define PR_SET_PDEATHSIG    1
-#define PR_SET_NO_NEW_PRIVS 38
-#define PR_SVE_GET_VL       51
-#define PR_SME_GET_VL       64
-#define PR_SET_PTRACER      0x59616d61
-#define PR_SET_PTRACER_ANY  ((unsigned long)-1)
+#define PR_SET_PDEATHSIG     1
+#define PR_SET_NO_NEW_PRIVS  38
+#define PR_SVE_GET_VL        51
+#define PR_SME_GET_VL        64
+#define PR_SET_VMA           0x53564d41ULL
+#define PR_SET_VMA_ANON_NAME 0ULL
+#define PR_SET_PTRACER       0x59616d61
+#define PR_SET_PTRACER_ANY   ((unsigned long)-1)
 
 #define HWCAP2_SME_BIT      (1ULL << 23)
 
@@ -324,6 +326,11 @@ struct k_rt_sigframe {
 struct k_rlimit64 {
     uint64_t rlim_cur;
     uint64_t rlim_max;
+};
+
+struct k_timespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
 };
 
 _Static_assert(offsetof(struct k_ucontext, uc_stack) == 16, "k_ucontext.uc_stack offset");
@@ -602,6 +609,7 @@ __attribute__((visibility("hidden"))) uint32_t g_ever_multithreaded;
 __attribute__((visibility("hidden"))) uint32_t g_has_sme;
 __attribute__((visibility("hidden"))) uint32_t g_has_dit;
 static uint64_t g_spin_active_ticks;
+static uint64_t g_spin_mt_ticks;
 static uint64_t g_spin_short_ticks;
 
 static inline uint64_t read_cntvct(void) {
@@ -636,9 +644,10 @@ static uint64_t g_brk_start;
 static uint64_t g_brk_cur;
 static uint64_t g_brk_limit;
 static uint64_t g_mmap_cursor;
+static uint64_t g_large_mmap_cursor;
 
 #define FREE_VA_CAP              256
-#define NATIVE_SMALL_HINT_THRESH (64ULL << 20) /* 64 MiB */
+#define NATIVE_LARGE_CAGE_THRESH (4ULL << 30) /* 4 GiB */
 struct FreeVa {
     uint64_t start;
     uint64_t len;
@@ -1118,7 +1127,7 @@ static int mlock_range_check_cb(uint64_t start, uint64_t end, uint32_t prot, voi
 static uint64_t preferred_mmap_align(uint64_t aligned_len) {
     if (aligned_len >= (2ULL << 20)) {
         if ((aligned_len & (aligned_len - 1ULL)) == 0) {
-            uint64_t cap = 16ULL << 30;
+            uint64_t cap = 32ULL << 30;
             return aligned_len <= cap ? aligned_len : cap;
         }
         return 2ULL << 20;
@@ -1143,7 +1152,7 @@ static void record_maps_gap_candidate(uint64_t gap_lo, uint64_t gap_hi, struct M
             ctx->best_aligned = cand;
         }
     }
-    uint64_t cand = (gap_hi - ctx->aligned_len) & ~g_page_mask;
+    uint64_t cand = (gap_hi - ctx->aligned_len) & g_page_mask;
     if (cand >= gap_lo && cand > ctx->best_unaligned &&
         !overlaps_protected_va_locked(cand, ctx->aligned_len)) {
         ctx->best_unaligned = cand;
@@ -1216,16 +1225,77 @@ static void islands_cleanup_on_munmap_locked(uint64_t start, uint64_t len) {
     }
 }
 
-/* Returns non-zero when a small non-MAP_GROWSDOWN advisory hint lands inside the primary 160 GiB
- * large-cage zone [NATIVE_MMAP_FLOOR, NATIVE_LARGE_CAGE_TOP). Runtimes like V8 call
- * GetRandomMmapAddr() for every 256 KiB heap page, which otherwise peppers the 256 GiB window
- * with tiny VMAs and fragments away >= 10 GiB contiguous gaps needed by Wasm/PartitionAlloc/Oilpan
- * cages; falling through to g_free_va / top-down g_mmap_cursor packs small mappings densely. */
+/* Returns non-zero when a non-MAP_GROWSDOWN advisory hint overlaps the primary 160 GiB
+ * large-cage zone [NATIVE_MMAP_FLOOR, NATIVE_LARGE_CAGE_TOP). Runtimes like Chromium/V8/
+ * PartitionAlloc pass random GetRandomMmapAddr() hints for both small pages and 1-32 GiB cages;
+ * honoring them inside [32 GiB, 192 GiB) pins random addresses mid-arena and fragments away
+ * contiguous 32-68 GiB gaps needed by PartitionAlloc, V8 Sandbox, and Oilpan CagedHeap.
+ * Hints below 32 GiB (e.g. low-4 GiB guard or near-binary code ranges) and >= 192 GiB remain
+ * honored; MAP_FIXED / MAP_FIXED_NOREPLACE are handled unconditionally in step 1. */
 static inline int should_ignore_advisory_hint(uint64_t h, uint64_t aligned_len, uint32_t flags) {
     return (flags & MAP_GROWSDOWN) == 0 &&
-           aligned_len < NATIVE_SMALL_HINT_THRESH &&
            h < NATIVE_LARGE_CAGE_TOP &&
            h + aligned_len > NATIVE_MMAP_FLOOR;
+}
+
+/* Best-fit allocation from g_free_va (natural alignment first, then page alignment).
+ * Returns the mapped VA (>= 0), a negative non-EEXIST kernel errno, or 0 if no free entry fits. */
+static long alloc_free_va_locked(uint64_t aligned_len, uint64_t align, int preserve_large_holes,
+                                 uint32_t prot, uint32_t base_flags, int fd, uint64_t off) {
+    for (int pass = 0; pass < (align > g_page_size ? 2 : 1); pass++) {
+        uint64_t use_align = (pass == 0) ? align : g_page_size;
+        for (;;) {
+            uint32_t best_idx = UINT32_MAX;
+            uint64_t best_len = UINT64_MAX;
+            uint64_t best_va = 0;
+            for (uint32_t i = 0; i < g_free_va_cnt; i++) {
+                uint64_t es = g_free_va[i].start;
+                uint64_t elen = g_free_va[i].len;
+                uint64_t ee = es + elen;
+                if (elen < aligned_len) continue;
+                if (preserve_large_holes && es < NATIVE_LARGE_CAGE_TOP &&
+                    elen >= NATIVE_LARGE_CAGE_THRESH) {
+                    continue;
+                }
+                uint64_t va = (ee - aligned_len) & ~(use_align - 1ULL);
+                if (va < es) continue;
+                if (elen < best_len) {
+                    best_len = elen;
+                    best_idx = i;
+                    best_va = va;
+                }
+            }
+            if (best_idx == UINT32_MAX) break;
+            uint64_t es = g_free_va[best_idx].start;
+            uint64_t ee = es + g_free_va[best_idx].len;
+            long r = sc6(SYS_mmap, (long)best_va, (long)aligned_len, (long)prot,
+                         (long)base_flags, (long)fd, (long)off);
+            if (r == (long)best_va) {
+                uint64_t tail = ee - (best_va + aligned_len);
+                if (best_va == es) {
+                    if (tail == 0) {
+                        g_free_va[best_idx] = g_free_va[g_free_va_cnt - 1];
+                        g_free_va_cnt--;
+                    } else {
+                        g_free_va[best_idx].start = best_va + aligned_len;
+                        g_free_va[best_idx].len = tail;
+                    }
+                } else {
+                    g_free_va[best_idx].len = best_va - es;
+                    if (tail > 0) free_va_record_locked(best_va + aligned_len, tail);
+                }
+                return r;
+            }
+            if (r == -EEXIST) {
+                /* Stale free entry: remove and retry best-fit scan */
+                g_free_va[best_idx] = g_free_va[g_free_va_cnt - 1];
+                g_free_va_cnt--;
+                continue;
+            }
+            return r;
+        }
+    }
+    return 0;
 }
 
 /* Maps [va, va + len) strictly below NATIVE_GUEST_VA_LIMIT using MAP_FIXED_NOREPLACE. */
@@ -1273,56 +1343,30 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
     }
 
     uint64_t align = preferred_mmap_align(aligned_len);
+    int is_large = (aligned_len >= NATIVE_LARGE_CAGE_THRESH);
+    int preserve_large_holes = (!is_large && g_mmap_cursor >= NATIVE_LARGE_CAGE_TOP + aligned_len);
 
-    /* 3. Try reusing a freed VA range (prefer natural alignment first, then page alignment) */
-    for (int pass = 0; pass < (align > g_page_size ? 2 : 1); pass++) {
-        uint64_t use_align = (pass == 0) ? align : g_page_size;
-        for (uint32_t i = 0; i < g_free_va_cnt; i++) {
-            uint64_t es = g_free_va[i].start;
-            uint64_t ee = es + g_free_va[i].len;
-            if (ee - es < aligned_len) continue;
-            uint64_t va = (ee - aligned_len) & ~(use_align - 1ULL);
-            if (va < es) continue;
-            long r = sc6(SYS_mmap, (long)va, (long)aligned_len, (long)prot,
-                         (long)base_flags, (long)fd, (long)off);
-            if (r == (long)va) {
-                uint64_t tail = ee - (va + aligned_len);
-                if (va == es) {
-                    if (tail == 0) {
-                        g_free_va[i] = g_free_va[g_free_va_cnt - 1];
-                        g_free_va_cnt--;
-                    } else {
-                        g_free_va[i].start = va + aligned_len;
-                        g_free_va[i].len = tail;
-                    }
-                } else {
-                    g_free_va[i].len = va - es;
-                    if (tail > 0) free_va_record_locked(va + aligned_len, tail);
-                }
-                return r;
-            }
-            if (r == -EEXIST) {
-                /* Stale free entry: remove */
-                g_free_va[i] = g_free_va[g_free_va_cnt - 1];
-                g_free_va_cnt--;
-                i--;
-                continue;
-            }
-            return r;
-        }
-    }
+    /* 3. Try reusing a freed VA range */
+    long free_r = alloc_free_va_locked(aligned_len, align, preserve_large_holes,
+                                       prot, base_flags, fd, off);
+    if (free_r != 0) return free_r;
 
-    /* 4. Top-down bump cursor with wrap-around retry */
+    /* 4. Top-down bump cursor with wrap-around retry.
+     * Large cages (>= 4 GiB) pack downward from NATIVE_LARGE_CAGE_TOP (192 GiB) via
+     * g_large_mmap_cursor so they never yank g_mmap_cursor out of the 28 GiB top band
+     * [192 GiB, 220 GiB) reserved for small/medium mappings. */
+    uint64_t *curp = is_large ? &g_large_mmap_cursor : &g_mmap_cursor;
+    uint64_t wrap_top = is_large ? NATIVE_LARGE_CAGE_TOP : NATIVE_MMAP_TOP;
     int max_tries = (aligned_len >= (16ULL << 20)) ? 64 : 4096;
     for (int wrap = 0; wrap < 2; wrap++) {
         for (int tries = 0; tries < max_tries; tries++) {
-            if (g_mmap_cursor < NATIVE_MMAP_FLOOR + aligned_len) break;
-            uint64_t cand = (g_mmap_cursor - aligned_len) & ~(align - 1ULL);
+            if (*curp < NATIVE_MMAP_FLOOR + aligned_len) break;
+            uint64_t cand = (*curp - aligned_len) & ~(align - 1ULL);
             if (cand < NATIVE_MMAP_FLOOR) break;
             long r = sc6(SYS_mmap, (long)cand, (long)aligned_len, (long)prot,
                          (long)base_flags, (long)fd, (long)off);
             if (r == (long)cand) {
-                g_mmap_cursor = cand;
+                *curp = cand;
                 free_va_consume_locked(cand, aligned_len);
                 return r;
             }
@@ -1331,12 +1375,12 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
                 if (step > (64ULL << 20)) step = 64ULL << 20;
                 uint64_t next_cur = cand + aligned_len;
                 if (next_cur <= NATIVE_MMAP_FLOOR + step) break;
-                g_mmap_cursor = next_cur - step;
+                *curp = next_cur - step;
                 continue;
             }
             return r;
         }
-        g_mmap_cursor = NATIVE_MMAP_TOP;
+        *curp = wrap_top;
     }
 
     /* 5. Exact /proc/self/maps free-gap scan fallback */
@@ -1916,27 +1960,39 @@ static int guest_timespec_is_zero(struct ThreadCtx *tctx, uint64_t ts_va) {
 
 static uint64_t spin_ticks_for_rpc(struct ThreadCtx *tctx, uint32_t op, uint64_t nr,
                                    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    uint64_t active = __atomic_load_n(&g_ever_multithreaded, __ATOMIC_RELAXED)
+                          ? g_spin_mt_ticks
+                          : g_spin_active_ticks;
     if (op == RPC_VFORK_WAIT) {
         return g_spin_short_ticks;
     }
     if (op != RPC_SYSCALL) {
-        return g_spin_active_ticks;
+        return active;
     }
     switch (nr) {
+    case SYS_futex: {
+        uint32_t cmd = (uint32_t)a1 & (uint32_t)FUTEX_CMD_MASK;
+        return (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET ||
+                cmd == FUTEX_LOCK_PI || cmd == FUTEX_LOCK_PI2)
+                   ? g_spin_short_ticks
+                   : active;
+    }
     case SYS_epoll_pwait:
-        return ((int32_t)a3 == 0) ? g_spin_active_ticks : g_spin_short_ticks;
+        return ((int32_t)a3 == 0) ? active : g_spin_short_ticks;
     case SYS_epoll_pwait2:
-        return guest_timespec_is_zero(tctx, a3) ? g_spin_active_ticks : g_spin_short_ticks;
+        return guest_timespec_is_zero(tctx, a3) ? active : g_spin_short_ticks;
     case SYS_ppoll:
-        return guest_timespec_is_zero(tctx, a2) ? g_spin_active_ticks : g_spin_short_ticks;
+        return guest_timespec_is_zero(tctx, a2) ? active : g_spin_short_ticks;
     case SYS_pselect6:
-        return guest_timespec_is_zero(tctx, a4) ? g_spin_active_ticks : g_spin_short_ticks;
+        return guest_timespec_is_zero(tctx, a4) ? active : g_spin_short_ticks;
     case SYS_wait4:
-        return (a2 & WNOHANG) ? g_spin_active_ticks : g_spin_short_ticks;
+        return (a2 & WNOHANG) ? active : g_spin_short_ticks;
     case SYS_waitid:
-        return (a3 & WNOHANG) ? g_spin_active_ticks : g_spin_short_ticks;
+        return (a3 & WNOHANG) ? active : g_spin_short_ticks;
     case SYS_fcntl:
-        return (a1 == F_SETLKW || a1 == F_OFD_SETLKW) ? g_spin_short_ticks : g_spin_active_ticks;
+        return (a1 == F_SETLKW || a1 == F_OFD_SETLKW) ? g_spin_short_ticks : active;
+    case SYS_nanosleep:
+    case SYS_clock_nanosleep:
     case SYS_flock:
     case SYS_rt_sigsuspend:
     case SYS_rt_sigtimedwait:
@@ -1951,7 +2007,7 @@ static uint64_t spin_ticks_for_rpc(struct ThreadCtx *tctx, uint32_t op, uint64_t
     case SYS_io_uring_enter:
         return g_spin_short_ticks;
     default:
-        return g_spin_active_ticks;
+        return active;
     }
 }
 
@@ -3577,7 +3633,7 @@ static enum LocalSyscallResult try_local_pi_futex_pre_cas(struct ThreadCtx *tctx
         return LOCAL_SC_NOT_HANDLED;
     }
     if (cmd != FUTEX_TRYLOCK_PI && a3 != 0) {
-        struct { int64_t tv_sec; int64_t tv_nsec; } ts;
+        struct k_timespec ts;
         if (!in_guest_va(a3, sizeof(ts)) ||
             safe_copy_from_guest(tctx, &ts, (const void *)(uintptr_t)a3, sizeof(ts)) != 0 ||
             ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) {
@@ -3855,9 +3911,26 @@ static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_
         return LOCAL_SC_DONE;
     }
 
-    /* Delegate nanosleep / clock_nanosleep to core/kernel so cgroup-freeze transparent restart,
-     * SIGSTOP deadline preservation, time-ns offsets, KTIME_MAX saturation, and unmapped timespec
-     * errors match Linux 6.12 identically without affecting hot non-blocking syscall paths. */
+    /* Execute short relative nanosleep (<= 1 ms, rem == NULL, e.g. Go runtime.usleep) locally
+     * via interruptible_syscall6; delegate longer sleeps, non-NULL rem, clock_nanosleep, and
+     * time-ns-offset sleeps to core/kernel for exact cgroup-freeze / SIGSTOP / KTIME_MAX parity. */
+    if (!no_local && nr == SYS_nanosleep && a1 == 0 &&
+        (hdr_flags & HDR_FLAG_TIME_NS_OFFSETS) == 0 &&
+        in_guest_va(a0, sizeof(struct k_timespec))) {
+        struct k_timespec req;
+        if (safe_copy_from_guest(tctx, &req, (const void *)(uintptr_t)a0, sizeof(req)) == 0 &&
+            req.tv_sec == 0 && req.tv_nsec >= 0 && req.tv_nsec <= 1000000LL) {
+            long r = interruptible_syscall6(tctx, SYS_nanosleep, (long)&req, 0, 0, 0, 0, 0);
+            if (r == LOCAL_SC_KICKED) {
+                return LOCAL_SC_PRE_KICK;
+            }
+            *ret_out = (uint64_t)r;
+            if (r == -EINTR) {
+                return LOCAL_SC_EINTR;
+            }
+            return LOCAL_SC_DONE;
+        }
+    }
     if (nr == SYS_nanosleep || nr == SYS_clock_nanosleep) {
         return LOCAL_SC_NOT_HANDLED;
     }
@@ -3867,10 +3940,34 @@ static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_
         return LOCAL_SC_DONE;
     }
 
-    if (!no_local && nr == SYS_prctl && (a0 == PR_SME_GET_VL || a0 == PR_SVE_GET_VL)) {
-        *ret_out = (uint64_t)sc6(SYS_prctl, (long)a0, (long)a1, (long)a2,
-                                 (long)a3, (long)a4, 0);
-        return LOCAL_SC_DONE;
+    if (!no_local && nr == SYS_prctl) {
+        if (a0 == PR_SME_GET_VL || a0 == PR_SVE_GET_VL) {
+            *ret_out = (uint64_t)sc6(SYS_prctl, (long)a0, (long)a1, (long)a2,
+                                     (long)a3, (long)a4, 0);
+            return LOCAL_SC_DONE;
+        }
+        /* Fast-path valid non-empty PR_SET_VMA_ANON_NAME ranges locally; delegate edge/error cases
+         * (len == 0, unaligned/out-of-range, invalid name pointer) to core/kernel for exact errno. */
+        if (a0 == PR_SET_VMA && a1 == PR_SET_VMA_ANON_NAME) {
+            uint64_t alen = 0;
+            if (validate_guest_mem_range(a2, a3, -ENOMEM, &alen) == 0) {
+                if (a4 == 0) {
+                    *ret_out = (uint64_t)sc6(SYS_prctl, (long)a0, (long)a1, (long)a2,
+                                             (long)alen, 0, 0);
+                    return LOCAL_SC_DONE;
+                }
+                if (a4 >= NATIVE_GUEST_VA_MIN && a4 < NATIVE_GUEST_VA_LIMIT) {
+                    uint8_t name_buf[96];
+                    uint64_t rem = NATIVE_GUEST_VA_LIMIT - a4;
+                    size_t avail = (rem < sizeof(name_buf)) ? (size_t)rem : sizeof(name_buf);
+                    if (safe_copy_cstr_from_guest(tctx, name_buf, a4, avail) >= 0) {
+                        *ret_out = (uint64_t)sc6(SYS_prctl, (long)a0, (long)a1, (long)a2,
+                                                 (long)alen, (long)name_buf, 0);
+                        return LOCAL_SC_DONE;
+                    }
+                }
+            }
+        }
     }
 
     return LOCAL_SC_NOT_HANDLED;
@@ -3983,7 +4080,7 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
 static int handle_local_timed_futex_wait(struct ThreadCtx *tctx, struct GuestStartRegs *regs,
                                          uint64_t a0, uint64_t a1, uint64_t a2,
                                          uint64_t a3, uint64_t a4, uint64_t a5) {
-    struct { int64_t tv_sec; int64_t tv_nsec; } req, now, dl, rem;
+    struct k_timespec req, now, dl, rem;
     if (safe_copy_from_guest(tctx, &req, (const void *)(uintptr_t)a3, sizeof(req)) != 0) {
         regs->x[0] = (uint64_t)(-EFAULT);
         return 0;
@@ -4590,6 +4687,9 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
             g_brk_cur = g_brk_start;
             g_brk_limit = NATIVE_MMAP_FLOOR;
             g_mmap_cursor = (msg.filesz != 0) ? msg.filesz : NATIVE_MMAP_TOP;
+            g_large_mmap_cursor = (g_mmap_cursor < NATIVE_LARGE_CAGE_TOP)
+                                      ? g_mmap_cursor
+                                      : NATIVE_LARGE_CAGE_TOP;
             guest_tid = (int32_t)msg.aux0;
             if (msg.aux1 != 0) g_sigret_va = msg.aux1;
             g_fast_svc_enabled = (msg.prot & BOOT_GO_FLAG_FAST_SVC) ? 1u : 0u;
@@ -4752,6 +4852,7 @@ void guest_helper_main(uint64_t *init_sp) {
     uint64_t cntfrq = read_cntfrq();
     if (cntfrq == 0) cntfrq = 19200000ULL;
     g_spin_active_ticks = spin_ticks_for_us(cntfrq, 40ULL);
+    g_spin_mt_ticks = spin_ticks_for_us(cntfrq, 8ULL);
     g_spin_short_ticks = spin_ticks_for_us(cntfrq, 5ULL);
 
     /* Close any extra fds >= 5 opened by /system/bin/linker64 (e.g. ZipArchiveCache APK fd)

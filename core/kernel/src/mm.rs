@@ -10353,15 +10353,7 @@ impl Mm {
     /// Bytes locked (VmLck in `/proc/<pid>/status`, `RLIMIT_MEMLOCK`).
     pub fn locked_bytes(&self) -> u64 {
         if let Some(pid) = self.native_pid() {
-            let host_locked: u64 = crate::native::parse_proc_smaps(pid, self)
-                .into_iter()
-                .filter(|e| e.locked)
-                .map(|e| e.end.saturating_sub(e.start))
-                .sum();
-            if host_locked > 0 || !self.native_all_locked {
-                return host_locked;
-            }
-            return self.size();
+            return crate::native::proc_locked_bytes(pid, self);
         }
         self.vmas.values().filter(|v| v.locked).map(|v| v.len).sum()
     }
@@ -11840,10 +11832,7 @@ impl Mm {
     /// Total size of the mappings (bytes).
     pub fn size(&self) -> u64 {
         if let Some(pid) = self.native_pid() {
-            return crate::native::parse_proc_smaps(pid, self)
-                .into_iter()
-                .map(|e| e.end.saturating_sub(e.start))
-                .sum();
+            return crate::native::proc_maps_size(pid);
         }
         self.vmas.values().map(|v| v.len).sum()
     }
@@ -11972,11 +11961,7 @@ impl Mm {
     /// VmStk).
     pub fn stack_bytes(&self) -> u64 {
         if let Some(pid) = self.native_pid() {
-            return crate::native::parse_proc_smaps(pid, self)
-                .into_iter()
-                .filter(|e| e.growsdown)
-                .map(|e| e.end.saturating_sub(e.start))
-                .sum();
+            return crate::native::proc_maps_vm_layout(pid, self).2;
         }
         self.vmas
             .values()
@@ -11999,8 +11984,7 @@ impl Mm {
     ///   libraries need not be checked every time.
     pub fn resident_pages(&self) -> u64 {
         if let Some(pid) = self.native_pid() {
-            let (anon, file, shmem) = crate::native::proc_rss_split_pages(pid, self);
-            return anon + file + shmem;
+            return crate::native::proc_rss_pages(pid);
         }
         self.rss_plan().measure()
     }
@@ -12011,8 +11995,7 @@ impl Mm {
     /// measuring its own anonymous memory, which holds only the few pages written since fork.
     pub fn peak_resident_pages(&self, fresh: bool) -> u64 {
         if let Some(pid) = self.native_pid() {
-            let (anon, file, shmem) = crate::native::proc_rss_split_pages(pid, self);
-            return anon + file + shmem;
+            return crate::native::proc_rss_pages(pid);
         }
         let plan = self.rss_plan();
         if fresh { plan.fixed } else { plan.estimate() }
@@ -12025,7 +12008,7 @@ impl Mm {
     /// spans within each bucket and holding [`FileResidency`]'s lock once for the walk.
     pub fn resident_split(&self) -> (u64, u64, u64) {
         if let Some(pid) = self.native_pid() {
-            return crate::native::proc_rss_split_pages(pid, self);
+            return crate::native::proc_rss_split_pages(pid);
         }
         let mut anon = RssPlan::new(self.cow.borrow().borrowed_pages);
         let mut file = RssPlan::new(0);
@@ -12101,8 +12084,7 @@ impl Mm {
             let fixed = if counted.is_some() {
                 crate::native::proc_pss_pages(pid, self)
             } else {
-                let (anon, file, shmem) = crate::native::proc_rss_split_pages(pid, self);
-                anon + file + shmem
+                crate::native::proc_rss_pages(pid)
             };
             return RssPlan {
                 fixed,
