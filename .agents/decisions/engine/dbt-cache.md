@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-cache"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions on engine/dbt-cache made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D23–D25, D29, D31–D37, D39–D40, and the cache/disk parts of D9, D10, D12, D27, D38, and D41.
 
@@ -10,11 +10,11 @@
 
 ### D1: Tier 1 code cache, template store, and `"APPDBTC1"` disk images have a dedicated `engine/dbt-cache` module
 
-- **What**: `engine/dbt-cache` owns `core/engine/src/c/dbt_cache.c`, `core/engine/src/c/dbt_disk.c`, cache/table/template/disk/pool declarations in `dbt_internal.h`, cache/template/disk/prewarm FFI and Rust wrappers in `engine.h` and `lib.rs`, and `core/engine/tests/dbt/disk.rs`, with an independently verified map (`18,279 B` / `39.7%`) referencing pre-split decisions in `.agents/decisions/engine/dbt.md`.
-- **Why**: The W^X code cache, template arena, zero-copy mapped `.dbt` store, and `"APPDBTC1"` disk-image/prewarm subsystem (~4.9k lines) drove `engine/dbt.md`'s post-condense growth past 100% of one read.
-- **Tradeoffs**: Changes spanning block emission (`dbt.c`/`dbt_translate.c`), grouping (`dbt_group.c`), or host cache orchestration (`kernel/dbt-cache`) alongside cache/disk storage now read both `engine/dbt` and `engine/dbt-cache` (or `kernel/dbt-cache`).
-- **Watch out**: Keep `dbt_internal.h` ownership boundaries and Rust `DbtSpace` method splits synchronized across `engine/dbt`, `engine/dbt-cache`, and `engine/dbt-opt`.
-- **Source**: f4140be4
+- **What**: `engine/dbt-cache` owns `core/engine/src/c/dbt_cache.c`, `core/engine/src/c/dbt_disk.c`, cache/table/template/disk/pool declarations in `dbt_internal.h`, cache/template/disk/prewarm FFI and Rust wrappers in `engine.h` and `lib.rs`, and `core/engine/tests/dbt/disk.rs`, kept unsplit rather than carving out `engine/dbt-disk` and trimmed in place via a `2026-12-29` full source-verified refresh (`30,363 B` / `65.89%`, 16 claims) referencing pre-split decisions in `.agents/decisions/engine/dbt.md`.
+- **Why**: The W^X code cache, template arena, zero-copy mapped `.dbt` store, and `"APPDBTC1"` disk-image/prewarm subsystem (~4.9k lines) drove `engine/dbt.md` past 100% of one read, while high non-sweeping co-change between `dbt_disk.c` and `dbt_cache.c` (`57.1%`, or `78.6%` with `dbt_internal.h`) made trimming `.agents/maps/engine/dbt-cache.md` in place from `37,300 B` (`80.9%`) preferable to splitting `dbt_disk.c` out.
+- **Tradeoffs**: Changes spanning block emission (`dbt.c`/`dbt_translate.c`), grouping (`dbt_group.c`), or host cache orchestration (`kernel/dbt-cache`) alongside cache/disk storage read both maps, and at `65.89%` `engine/dbt-cache.md` retains less single-read headroom than smaller maps.
+- **Watch out**: Keep `dbt_internal.h` ownership boundaries and Rust `DbtSpace` method splits synchronized across `engine/dbt`, `engine/dbt-cache`, and `engine/dbt-opt`, and watch further v4+ `.dbt` format or prewarm additions that could push `engine/dbt-cache.md` back past 75%.
+- **Source**: f4140be4, ade1d900
 
 ### D2: Cold table and template misses use L2-resident Bloom filters, lock-free CAS arena allocation, and `2^16`-slot ELF pre-sizing
 
@@ -159,6 +159,14 @@
 - **Tradeoffs**: A cold cascading unrolled block steps up to 8 instructions per `256 B` span before ungrouping (6 extra cold steps on first invocation) to preserve exact 2-strike precision on isolated single-fault pairs for `.dbt` export.
 - **Watch out**: Eight unrelated single-strike leaders inside one `256 B` window will ungroup that span, bounded by `NOGROUP_SPAN = 256`.
 - **Source**: 1ce540eb
+
+### D20: `dbt_recheck` clears `memop_pool_stale` with an empty `memop_table` and resets `d->nsources` on every exit path
+
+- **What**: `dbt_recheck` and `dbt_flush_locked` in `core/engine/src/c/dbt_cache.c` clear `memop_pool_stale` by publishing an empty `memop_table` and retiring inherited memop PCs (even when `ro_pool_stale` forces a flush via consolidated `goto flush`), and reset `d->nsources = d->ntrusted = d->nparkable = 0` before returning or flushing.
+- **Why**: Preserving `d->memops` and `d->sources` across `keep` pool returns required `dbt_recheck` to retire inherited memops whenever a subsequent caller reuses the space without calling `appine_dbt_set_memops` and to consume `d->nsources` once verification finishes.
+- **Tradeoffs**: Allocates one 16-byte empty `memop_table` node only on the rare unverified pool-reuse path where `appine_dbt_set_memops` is omitted.
+- **Watch out**: Allocation failure for the 16-byte empty `memop_table` falls back safely to `dbt_request_flush(d)` so stale memop blocks are never left live.
+- **Source**: 6926254b
 
 ## Superseded
 

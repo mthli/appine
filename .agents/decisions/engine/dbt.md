@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions on engine/dbt made before it was split from engine keep their `engine` tags and live in `.agents/decisions/engine.md`: D6–D10, D13–D16, D18, D23, D25, D27–D29, and the Tier 1 halves of D2, D5, D17, D20, D22 and D24.
 
@@ -164,6 +164,14 @@
 - **Tradeoffs**: Relies on `execve` callers invoking `set_ro_sources` (or falling back to `dbt_recheck`), and leaves 64-bit `MOVN` and `UBFIZ`/`LSL` conservatively checked.
 - **Watch out**: Any bitmask or shift decode bug in `dbt_decode_bitmask64` or the `UBFM`/`AND` rules would elide a required high-VA check; maintain boundary coverage across both unit and Tier 0 vs Tier 2 lockstep tests.
 - **Source**: 7e1ac748
+
+### D68: `keep` pool returns preserve `d->memops` and `d->sources`, compact dead blocks, and defer `dbt_recheck` while `t->private_only`
+
+- **What**: `dbt_internal.h` and `dbt.c` add `d->memop_pool_stale`, preserve `d->memops` and `d->ro_immutable` across `keep` pool returns while trimming their `older` chains and compacting dead blocks in `appine_dbt_free`, defer `dbt_recheck` in `dbt_run` while `t->private_only`, retain `d->sources` in `appine_dbt_trust` until `dbt_recheck`, and cover the flow with `pooled_private_only_defers_recheck_and_preserves_relro_and_memops` in `core/engine/tests/dbt.rs`.
+- **Why**: Dropping `d->memops` on sole-member pool return forced repeated libc memop re-translations and dead-block growth per spawn, while running `dbt_recheck` eagerly under `t->private_only` triggered premature `set_ro_sources` calls that retired `ro_folded` blocks on every `node` startup.
+- **Tradeoffs**: Retains `d->memops` and `d->sources` in pooled spaces until the next non-private user verifies them or runs `dbt_recheck`.
+- **Watch out**: Callers reusing a pooled space without calling `set_memops` or `set_ro_sources` depend on `dbt_recheck` (`engine/dbt-cache` D20) clearing `memop_pool_stale` and `ro_pool_stale`.
+- **Source**: 6926254b
 
 ## Superseded
 

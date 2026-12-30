@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/oom"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions on memory accounting and the OOM killer made before kernel/oom was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D26, D29, D32, D35 and D44.
 
@@ -102,3 +102,27 @@
 - **Tradeoffs**: Steady-state near-limit checks (`3/4` to `1x` of `limit`) can poll at 5 ms `2 us` intervals, and `peak` tracks PSS with up to ~6.25% watermark hysteresis until `reset_peak` or explicit `measure()`.
 - **Watch out**: If `/proc/self/smaps_rollup` is unreadable on a target host while Direct Arenas are active, OOM checking falls back to double-counted `RssShmem`.
 - **Source**: 5fea3e7d
+
+### D13: Native residency and stack queries use O(1) host `/proc/<pid>/status` and `/proc/<pid>/maps`
+
+- **What**: Route native `Mm::{resident_pages,peak_resident_pages}`, non-PSS `Mm::plan`, `Mm::resident_split`, and `Mm::stack_bytes` to `native::proc_rss_pages`, `native::proc_rss_split_pages`, and `native::proc_maps_vm_layout(pid, self).2` instead of `parse_proc_smaps`.
+- **Why**: Running full `smaps` walks on every native `/proc/<pid>/{status,stat,statm}` read and `execve`/`exit` RSS sample stalled multi-process GUI and build workloads under the BKL.
+- **Tradeoffs**: Native `/proc/<pid>/status` and `rusage` RSS include the ~1.3 MiB constant helper/SHM baseline rather than subtracting `>= 256 GiB` mappings via `smaps`, while cgroup PSS accounting (`counted.is_some()`) keeps exact guest-only `proc_pss_pages`.
+- **Watch out**: Any future test asserting sub-megabyte `VmRSS` equality between idle native and soft-MMU processes will observe the ~1.3 MiB helper/SHM baseline.
+- **Source**: fc315e4f
+
+### D14: Root OOM checks and swap accounting aggregate live Tier 3 helper PIDs with PSS hysteresis
+
+- **What**: Collect unique live `ThreadGroup::native_proc` host PIDs from `k.groups` (plus lock-free `zygote_host_pid()` when helpers exist) in root `oom` checks reusing `measure_root_check`'s `/proc/<pid>/status` bound and `/proc/<pid>/smaps_rollup` PSS fallback, read native `VmSwap` via `proc_swap_pages` in `exact_swap_pages`/`swap_pages_for_mm`/`proc_score` (returning `0` from `swappable_nonresident_pages`), and log `mm.resident_split()` in `oom::log_killed`.
+- **Why**: Reading only `/proc/self/{status,smaps_rollup}` let Tier 3 helper processes bypass `--memory-limit` and underreported root cgroup usage, native swap, and killed-process RSS.
+- **Tradeoffs**: Root cgroup helpers (`oom::measure`, `oom::reset_peak`, `oom::app_memory`) now take `&Kernel`, and near-limit checks with active helpers read `/proc/<pid>/smaps_rollup` per helper past the hysteresis watermark.
+- **Watch out**: When `/proc/<pid>/smaps_rollup` is unreadable, per-helper `/proc/<pid>/status` fallback can overcount shared `memfd` `RssShmem` across sibling helpers.
+- **Source**: 99145b23
+
+### D15: `oom::check` slows to `1 s` (`IDLE_NATIVE_INTERVAL`) when all non-kernel-sleeping tasks sleep in native helpers
+
+- **What**: Add `all_sleeping_including_native(k)` reusing `NativeProc::is_tid_host_sleeping` so `oom::check` schedules at `IDLE_NATIVE_INTERVAL` (`1 s`) when no memory limit is near or exceeded and every non-kernel-sleeping task is blocked inside a Tier 3 helper syscall.
+- **Why**: Helper threads sleeping inside helper-local `SYS_futex` instead of `core/kernel` wait queues prevented `stop_checks` and kept the kernel timers thread waking at 50–74 Hz during Tier 3 idle periods.
+- **Tradeoffs**: A long-idle native helper that wakes from a timed local futex and allocates via helper-local `mmap` without an RPC delays OOM detection by up to `1 s` until the next check resumes `20 ms`/`5 ms` polling.
+- **Watch out**: Keep `all_sleeping_including_native` gated on active native helpers and `!near` so Tier 1/2 pay zero procfs cost and high-pressure (`> 75%` limit) workloads keep `5 ms` `NEAR_INTERVAL`.
+- **Source**: 71622d60

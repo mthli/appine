@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/cred"`
 >
-> Last distilled: 2026-12-02 (HEAD = 44857822). D1–D6 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-31 (HEAD = 71622d60). D1–D6 were seeded by hand from the retired design doc
 > §11.1 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -153,6 +153,14 @@
 - **Tradeoffs**: `Cred` equality still compares values, and credential updates must explicitly mint a token when they commit.
 - **Watch out**: No-op `setresuid`, `setresgid`, `setfsuid` and `setfsgid` retain the token, while successful `setuid` and `capset` mint one even when values match.
 - **Source**: 44857822
+
+### D21: Installing guest `seccomp` disables Tier 3 helper-local syscalls via `ThreadGroup::native_proc`
+
+- **What**: Call `np.disable_local_syscalls()` through `ThreadGroup::native_proc` in `seccomp::set_strict` and `seccomp::set_filter`, atomically latching `HDR_FLAG_NO_LOCAL_SYSCALLS` and kicking idle helper threads.
+- **Why**: Enabling strict or filter seccomp on a live Tier 3 process must route subsequent helper-local syscalls through `core/kernel` without borrowing another thread's `Task::native`.
+- **Tradeoffs**: Disables helper-local syscalls process-wide once any thread installs a seccomp filter.
+- **Watch out**: None known.
+- **Source**: deac282a
 
 ## Superseded
 

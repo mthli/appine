@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/diff"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions on harness/diff made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34 and D36–D41.
 
@@ -183,6 +183,14 @@
 - **Tradeoffs**: `ptrace.sh` no longer asserts `strace`'s exact column-40 whitespace alignment.
 - **Watch out**: Future differential cases must avoid hardcoding fixed guest addresses or fixed-width address formatting that assumes a 47-bit virtual address layout.
 - **Source**: 5fea3e7d
+
+### D23: `scripts/difftest -t 3` resolves, auto-builds, and forwards `libappine_native_guest.so` and `APPINE_NATIVE_*` toggles
+
+- **What**: Forward `APPINE_NATIVE_{EXEC,FAST_SVC,ZYGOTE,MAX_PROCS}` in Linux `appine()`, resolve/normalize `APPINE_NATIVE_GUEST` (bind-mounting external paths `:ro` on Linux aarch64 and rejecting out-of-repo paths under macOS `scripts/dev`), auto-build the sibling `libappine_native_guest.so` once in top-level `-t 3` runs when `APPINE_RUN` and `APPINE_NATIVE_GUEST` are unset and helper sources are newer, fail loudly if absent, export `APPINE_NATIVE_GUEST` to `-G` lanes, and pass `--native-guest` only on `-t 3` case invocations.
+- **Why**: Running `scripts/difftest -t 3` previously lacked helper discovery or auto-building, omitted `--native-guest`, and dropped `APPINE_NATIVE_*` inside Linux containers, blocking both `auto` and forced-native differential runs.
+- **Tradeoffs**: Adds a source-mtime staleness check (`guest.c`, `guest_asm.S`, `protocol.h`) on top-level `-t 3` runs and requires prebuilt executable helpers alongside custom `APPINE_RUN` binaries such as CI artifacts.
+- **Watch out**: Extend the staleness check if the Tier 3 helper adds headers outside `core/kernel/native_guest/{guest.c,guest_asm.S,protocol.h}`, and note that initial `-t 3` runs surfaced a `bind` `mprotect(PROT_EXEC)` mismatch tracked for Gate 2.
+- **Source**: 53c44809
 
 ## Superseded
 

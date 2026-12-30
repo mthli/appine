@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/ipc"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 
 ## Active
 
@@ -126,6 +126,15 @@
 - **Watch out**: None known.
 - **Source**: 2ef5f4ed
 
+### D17: Tier 3 SysV shm backs `shmget` via `SharedMemory::new_with_tier` and attaches `shmat` through `ACT_MAP_FD`
+
+- **What**: Replace `SharedMemory::new_with_arena` in `shmget` with `SharedMemory::new_with_tier(..., direct_arena, uses_native)` and route native `shmat` through `PendingAction::MapFd` (`ACT_MAP_FD`) with `NATIVE_MAP_SHMEM` labeling.
+- **Why**: Tier 3 native `shmat` requires a host-shareable `memfd` backing and helper `ACT_MAP_FD` mapping rather than soft-MMU-only anonymous regions.
+- **Tradeoffs**: Allocates one `memfd` per SysV shared memory segment when Tier 3 native execution is active.
+- **Watch out**: None known.
+- **Source**: deac282a
+
 ## Superseded
 
 - ~~`mq_notify` registrations stay keyed by bare `tgid` (D6's tradeoff, b43ff37)~~ → replaced by **D9** in b51818cf (2026-11-23, no SUPERSEDES declared)
+- ~~`shmget` calling `SharedMemory::new_with_arena` gated solely on `Tier::uses_direct_arena()` (D16 in part, 2ef5f4ed)~~ → replaced by **D17** in deac282a (2026-12-30, no SUPERSEDES declared)

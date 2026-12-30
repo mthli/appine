@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/fileio"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions on file data I/O made before kernel/fileio was split from kernel/files (and before kernel/files was split from kernel/vfs) keep their parent tags and live in `.agents/decisions/kernel/files.md` (D3, D4 and the truncate-through-fd-link half of D2) and `.agents/decisions/kernel/vfs.md` (D11, D22, D24, D29, D33, D45, the `write_sync` half of D17, the write-path half of D41 and the file I/O halves of D36 and D37).
 
@@ -231,6 +231,14 @@
 - **Tradeoffs**: Sealed files, tmpfs, `KEEP_SIZE`/`PUNCH_HOLE`/`ZERO_RANGE`, and `< 64 KiB` allocations stay under the BKL, while eligible calls transiently duplicate one host fd.
 - **Watch out**: Concurrent guest `ftruncate` or `write` during unlocked `fallocate` relies on host filesystem inode locking, and `EMFILE`-constrained workloads should be monitored for BKL-held fallback frequency.
 - **Source**: 7bc39396
+
+### D29: Tier 3 `write_file_inner` falls back to `Mm::read_partial` on `EFAULT`
+
+- **What**: Catch `Err(Errno::EFAULT)` inside `write_file_inner` for native address spaces and fall back to `Mm::read_partial` so partially mapped buffers write their valid leading prefix.
+- **Why**: Tier 3 `write` and `pwritev` previously failed with `EFAULT` on partially mapped buffers instead of matching Linux's page-by-page `copy_from_user`.
+- **Tradeoffs**: Incurs one extra `process_vm_readv` only when a native write buffer faults partway through.
+- **Watch out**: None known.
+- **Source**: deac282a
 
 ## Superseded
 

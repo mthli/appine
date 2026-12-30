@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/procfs"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D8 were seeded by hand from the retired design
+> Last distilled: 2026-12-31 (HEAD = 71622d60). D1–D8 were seeded by hand from the retired design
 > doc §8.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -200,6 +200,22 @@
 - **Tradeoffs**: Adds a linear scan over `k.groups` on infrequent `uid_map`/`gid_map` writes.
 - **Watch out**: Relies on `ThreadGroup::native_proc` accurately tracking every native process belonging to the namespace.
 - **Source**: 5fbcb237
+
+### D57: Native procfs drains deferred maps, checks host sleep lock-free, and names arm64 `paca`/`pacg` HWCAPs
+
+- **What**: Drain `NativeProc::drain_deferred_maps` before `/proc/<pid>/smaps`, `smaps_rollup`, and `PROCMAP_QUERY`, check `!t.sync.native_kick_pending()` with `ThreadGroup::native_proc::is_tid_host_sleeping(ntid)` in `state_of`, and extend `HWCAP_NAMES` in `/proc/cpuinfo` to 32 entries adding `paca` and `pacg`.
+- **Why**: Native `/proc/<pid>/stat` previously risked cross-thread `Task::native` borrows and missed host-sleeping futex states, `smaps*`/`PROCMAP_QUERY` could read undrained native maps, and `/proc/cpuinfo` omitted `paca`/`pacg`.
+- **Tradeoffs**: Inspecting `/proc/<pid>/stat` of an idle native thread performs one extra `/proc/<host_pid>/task/<tid>/stat` read.
+- **Watch out**: Keep `is_tid_host_sleeping` lock-free relative to `Task::native`.
+- **Source**: deac282a
+
+### D58: Native `pseudo::vm_layout` short-circuits to a single-pass `/proc/<host_pid>/maps` scan
+
+- **What**: Short-circuit `vm_layout` in `core/kernel/src/pseudo.rs` when `mm.native_pid()` is `Some(host_pid)` to call `crate::native::proc_maps_vm_layout(host_pid, mm)` in one pass while keeping `code_span` computed from `mm.code`.
+- **Why**: Opening `/proc/<pid>/status` on Tier 3 previously triggered three separate `/proc/<host_pid>/smaps` page-table walks (`mm.size()`, `mm.stack_bytes()`, and `mm.regions()`).
+- **Tradeoffs**: Native `VmStk` tracks `[stack]` labels from `mm.native_maps` instead of host `VmFlags: gd` (which requires `smaps`).
+- **Watch out**: Mirror any future changes to `vm_layout` classification rules in `pseudo.rs` inside `native::parse_proc_maps_vm_layout`.
+- **Source**: fc315e4f
 
 ## Superseded
 

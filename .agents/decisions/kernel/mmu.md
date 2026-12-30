@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mmu"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Soft-MMU decisions made before kernel/mmu was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D1, D13, D16, D39 and the page-table half of D4.
 
@@ -36,11 +36,11 @@
 
 ### D22: `kernel/mmu` narrows to `mm.rs` PTE population, shootdowns, code groups, and `kernel/dbt-cache` hooks after splitting `engine/mmu` and `kernel/dbt-cache`
 
-- **What**: `kernel/mmu` owns `mm.rs` page-table population, shootdowns, quiescing, generations, code-change log, memops, code groups, and `kernel/dbt-cache` hooks (`18,132 B` / `39.3%` full-verified map), moving `core/kernel/src/dbt_cache.rs` to `kernel/dbt-cache` and the C soft-MMU radix page table (`mmu.c`), per-CPU software TLB (`cpu.c`, `interp.c`), `Mmu` wrapper, and `tests/mmu.rs` to `engine/mmu`.
-- **Why**: Splitting `kernel/dbt-cache` left `kernel/mmu.md` at `37,326 B` (81.0% of one read, 74.1% byte drift across 16 commits), while C radix page-table/TLB code co-changed with `mm.rs` in only 5.6% of non-sweeping commits.
-- **Tradeoffs**: Pre-split decisions for `engine/mmu` and `kernel/dbt-cache` remain here, and changes crossing the `Mmu`/`PageWatch` FFI contract or `mm.rs` disk-cache hooks now read both maps.
-- **Watch out**: Keep cross-map references in `engine` and `kernel/{mm,cow,hostmem,oom,pipe}` aligned on `engine/mmu` owning `Mmu` and `Cpu::{tlb_flush,translate}` versus `kernel/mmu` owning shootdowns and code groups.
-- **Source**: f89d75eb, f4140be4
+- **What**: `kernel/mmu` owns `mm.rs` page-table population, shootdowns, quiescing, generations, code-change log, memops, code groups, `CodeSpace` attachment (`code_space_with_arenas`, `remove_user`), and `kernel/dbt-cache` hooks (trimmed in place to `25,119 B` / `54.5%` in `ade1d900` while delegating Direct Arena lifecycle details to `kernel/mm`), moving `core/kernel/src/dbt_cache.rs` to `kernel/dbt-cache` and the C soft-MMU radix page table (`mmu.c`), per-CPU software TLB (`cpu.c`, `interp.c`), `Mmu` wrapper, and `tests/mmu.rs` to `engine/mmu`.
+- **Why**: Splitting `kernel/dbt-cache` and `engine/mmu` separated low-co-change C radix/TLB code from `mm.rs`, and `ade1d900`'s full refresh eliminated Direct Arena layout/pool/mirroring duplication that had pushed `kernel/mmu.md` to `38,255 B` (83.0% of one read).
+- **Tradeoffs**: Pre-split decisions for `engine/mmu` and `kernel/dbt-cache` remain here, and changes crossing `Mmu`/`PageWatch`, `mm.rs` disk-cache hooks, or end-to-end Tier 2 mirror + shootdown flows read both relevant maps.
+- **Watch out**: Keep cross-map references aligned on `engine/mmu` owning `Mmu` and `Cpu::{tlb_flush,translate}`, `kernel/mm` owning Direct Arena lifecycle, and `kernel/mmu` owning shootdowns and code groups without re-duplicating Direct Arena mechanics here.
+- **Source**: f89d75eb, f4140be4, ade1d900
 
 ### D23: `itlb` flushes sparsely and BKL page-table mutators batch release fences and destination L3 lookups
 
@@ -242,13 +242,13 @@
 - **Watch out**: Preserves the same `SegMemfd` 1:1 occupancy and `UnifiedSegMap::non_unified` fallback invariants as `new_anonymous_for_mm_at` (`kernel/mm` D90).
 - **Source**: 1ce540eb
 
-### D48: `Mm::sync_ro_sources` publishes `.rodata` on sole-member/ungrouped spaces during `still_writable` and on empty `ro_sources()`
+### D48: `Mm::sync_ro_sources` defers `set_ro_sources` while `still_writable`, checks pooled RELRO spans, refreshes `trust` on promotion, and `sync_memops` publishes empty `gops`
 
-- **What**: Update `Mm::sync_ro_sources` to prefill and call `set_ro_sources` on sole-member or ungrouped spaces while `deferred_relro_spans` are still writable and whenever `*group_ro != ro || ro.is_empty()`.
-- **Why**: Returning early while `deferred_relro_spans` remained writable at `attach_code_space` skipped `set_ro_sources` and left `ro_pool_stale` set until `dbt_recheck`.
-- **Tradeoffs**: Multi-member `CodeGroup` joins still wait for `GNU_RELRO` read-only protection before replacing shared `group.ro_ranges`.
-- **Watch out**: `ro_pool_stale` remains as a safety fallback if any future space bypasses `sync_ro_sources`.
-- **Source**: 7e1ac748
+- **What**: Return early during `still_writable` in `Mm::sync_ro_sources` (removing the premature `set_ro_sources` call while keeping `promoted_from_private || *group_ro != ro || ro.is_empty()`), extract `writable_space_relro_spans` for `attach_code_space`/`writable_group_relro_spans`/`sync_ro_sources`, refresh `cs.space.trust(&self.code_sources())` and force `set_ro_sources` upon `private_only` promotion, and publish empty `gops` in `Mm::sync_memops`.
+- **Why**: Publishing partial `.rodata` while `deferred_relro_spans` were still writable retired all pooled `GNU_RELRO` and `.so` `ro_folded` blocks on warm `node` startup, and omitting empty `gops` could leave `memop_pool_stale` set.
+- **Tradeoffs**: `dbt_recheck` runs right after `GNU_RELRO` seals rather than before `ld-musl` starts.
+- **Watch out**: Multi-member groups where member 1 exits while `private_only` rely on `retire_tag` cleaning private blocks while preserving `d->sources` and `d->ro_immutable` for subsequent members.
+- **Source**: 7e1ac748, 6926254b
 
 ## Superseded
 
@@ -259,3 +259,4 @@
 - ~~Counting anonymous/JIT `private` executable reservations in `CodeGroup::admit_or_demote`'s `member_total_bytes` retention gate (D25 in part, 38578d5c)~~ → replaced by **D33** in 6488cfa0 (2026-12-21)
 - ~~Keeping Tier 2 out of the `.dbt` disk cache until Phase 5 (D37 in part, 69b27513)~~ → replaced by **D39** in 96e96267 (2026-12-27)
 - ~~`vdso_timens`, `restore_host_vdso()`, and past-cap demotion in `target_arena_size()` (475d63cb)~~ → replaced by **D43** in 74c92379 (2026-12-28)
+- ~~Publishing `.rodata` sources during `still_writable` in `Mm::sync_ro_sources` (D48 in part, 7e1ac748)~~ → replaced by **D48** in 6926254b (2026-12-29)

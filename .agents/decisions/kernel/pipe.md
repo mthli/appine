@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/pipe"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Pipe and splice decisions made before kernel/pipe was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D31 and D54.
 
@@ -78,6 +78,14 @@
 - **Tradeoffs**: Every pipe state mutation performs one atomic release store in exchange for lock-free, gate-free `ppoll` readiness reads.
 - **Watch out**: Any future pipe mutation that omits `sync_poll_state()` will serve stale readiness to `Fast::ppoll` (checked by `debug_assert_eq!` in `poll::readiness`).
 - **Source**: a956e6b7
+
+### D10: `vmsplice` makes `VmSource::mapping` optional to read Tier 3 native pages via `Mm::read`
+
+- **What**: Make `VmSource::mapping` an `Option<PageWatch>` in `pipe.rs`, storing `None` for Tier 3 native address spaces and reading live source pages directly via `mm.is_native() && mm.read(...)`.
+- **Why**: `vmsplice` previously failed on Tier 3 native processes because `VmSource` required a soft-MMU `PageWatch`.
+- **Tradeoffs**: Detecting live VA remapping over a `vmsplice` buffer remains a soft-MMU-only behavior.
+- **Watch out**: None known.
+- **Source**: deac282a
 
 ## Superseded
 

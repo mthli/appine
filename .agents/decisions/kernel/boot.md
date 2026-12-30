@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/boot"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions made before kernel/boot was split from kernel/process retain their `kernel/process` tags in `.agents/decisions/kernel/process.md`: D9, D35, D53, the host-stop part of D30 and the host-spawn part of D43; D16 retains the process-reaping contract.
 
@@ -87,6 +87,14 @@
 - **Tradeoffs**: Adds one field to `MachineOptions`, requiring struct-literal callers and tests to specify `dbt_cache_dir: None`.
 - **Watch out**: Hosts overriding `dbt_cache_dir` are responsible for clearing or isolating that directory when swapping or resetting the backing rootfs store.
 - **Source**: 768ab333
+
+### D11: `Machine::spawn` forwards the resolved executable path to `native::fast_svc_enabled`
+
+- **What**: Pass `&exe` into `crate::native::fast_svc_enabled(envp, &exe)` during initial process spawning in `Machine::spawn`.
+- **Why**: Binary translators launched directly as PID 2 need the same resolved-path Fast-SVC policy as processes started through `execve`.
+- **Tradeoffs**: Couples `native::fast_svc_enabled`'s signature to the resolved executable path at both Tier 3 launch sites (`Machine::spawn` and `execve`).
+- **Watch out**: Any future Tier 3 launch path calling `fast_svc_enabled` must pass the resolved executable path rather than `argv[0]`.
+- **Source**: d07969e0
 
 ## Superseded
 

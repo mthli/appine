@@ -2,9 +2,31 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: knowledge-loop"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 
-## Active
+## Constraint index (compressed active decisions)
+
+> Full text of D5, D6, D10–D24: `git show f4e0c6b853eb42301ad847dd907cd4dc1ac38d83:.agents/decisions/knowledge-loop.md`
+
+- **D5** — Both Starnix surveys live in English `docs/starnix.md` with ranked ideas pointing at map deviations and differential port order/measurements in `docs/milestones.md`; update its "Taken so far" table (which depends on exact map lines) whenever an idea becomes work (612d238, 2d78930, 231480cb)
+- **D6** — Prose, titles, maps, decisions, comments, and `appine-run` help name the system Appine, while identifiers, labels (harness D23), old commits, and frozen `docs/rounds/` stay lowercase; do not reintroduce lowercase product prose when distilling old commits (248d79f)
+- **D10** — `fable-mind` keeps its instructions, references, and metadata without its optional evaluation bundle, fixtures, or grader; future evaluation runs must restore the bundle from Git (51cc5778; d053be24; 39e55b4b)
+- **D11** — Recover retired Tier 0/1 performance tables via `git show 7bc780ca:docs/tier0-performance-survey.md` and `git show 8bc0e63b:docs/tier1-fallback.md`, read fallback/exit definitions beside `--stats`, and preserve original compiler/workload conditions when comparing measurements (426949bb)
+- **D12** — Record candidate Venus architecture, distribution package evidence, hardware validation plans, and tested-device survey results in standalone English `docs/mobile-gpu.md`, keeping driver memory-mapping and vendor shader limits tied to tested hardware (ab1c4a7e)
+- **D13** — Assign mobile GPU sources across existing kernel, Android, and harness modules in `.agents/MODULES.md` rather than a dedicated GPU module, keeping hardware capability claims in maps limited to tested devices (87c7d9db)
+- **D14** — Document port mappings and clipboard routing across their owning maps with `android/service` owning `LanAddresses.kt` for both the port dialog (phone address) and listening notifications (accounting for bind address and family) (118e3d96, 46f3f5e5, 09abc97f)
+- **D15** — Update `docs/linux-6.12-upgrade-plan.md` in place at each milestone and rebase (preserving original hosted CI run SHAs), tying evidence to tested commits/hosts, reopening unverified gates on rebase, and excluding Linux 6.13+ interfaces (8b7753cf, b92083b1, 6db5a362, 0e246e11, b3086752, e07b6d75)
+- **D16** — Record pre-implementation cross-module guest rootfs backup export/import design across `kernel/store`, Android modules, and optional `harness/cli` in `docs/system-backup.md`, keeping it synchronized with or superseded by `.agents/maps/` if JNI/validation/service states change (3fb5db01)
+- **D17** — Record cross-module virtual ALSA/AAudio architecture, dataflow, real-time/BKL invariants, and verification plans in `docs/audio.md`, keeping it aligned with owning `.agents/maps/` as ioctl, ring-buffer, or recovery details evolve (25e4f855)
+- **D18** — Keep task-organized contributor workflows in `docs/development.md` (referenced from `AGENTS.md` and a condensed `README.md` link hub) and exact Android SDK/NDK/CMake/Zig version pins solely in `android/README.md`, updating both alongside harness/CLI/toolchain changes (1fdbfd72)
+- **D19** — Maintain phased guest GUI design in `docs/gui.md`, assign `display.rs`/`syscall/display_tests.rs` to `kernel/unix` and `hosts/android/src/display.rs` to `android/native`, and maintain full maps for `wayland` and `android/display` tracking deferred items (`buffer_transform`, `wl_surface.offset`, reactive popups) (1a1f2fc6, 7ed6797e, 9de424ff, 23a6ba8d, d61dc77c)
+- **D20** — Maintain Firefox Wayland benchmarks, unbiased startup/`FULL_ANIM` profiles, and Waves 1–7 roadmap in `docs/firefox-gui-perf.md` while tracking confirmed source bugs in owning maps until fixed; run startup A/B benchmarks on VM-local ext4 and treat unmeasured Wave 8 candidates as hypotheses (bc9ae043, 69d91ac6, ecf685fc, abb750b8, 7348d722, 5921ac67)
+- **D21** — Maintain empty-`.dbt` vs. warm-`.dbt` cold-translation profiles, `libxul.so.dbt` simulations, and Waves 1–4 A/B deltas in `docs/dbt-cold-translation-perf.md` (separate from `docs/firefox-gui-perf.md`), treating unimplemented savings as projections until controlled A/B runs confirm them (b895e1ad, e2b65f51)
+- **D22** — Record ten next-generation cross-layer Tier 1 DBT cold-start directions (D1–D10) and their four-stage validation roadmap in `docs/dbt-cold-start-directions.md` (separate from completed Waves 1–4b in `docs/dbt-cold-translation-perf.md`), treating projected savings as unmeasured until falsifiable probes run (5b33d4ec)
+- **D23** — Maintain Alpine Chromium 158 Phase 0–2 baselines, Debian 13 validation, and Alpine P3 Option B (`--disable-gpu-sandbox` only, tied to `chromium-158` seccomp; see §9.4 for `+68.6 ms`/`+87.7 MiB` `AUTO_GPU` probe cost) in `docs/chromium-gui-perf.md`, keeping raw logs outside Git (`/ltp/cr-prof/`, `/ltp/cr-deb-prof/`) and awaiting ABBA/Android validation (1a8a4120, a6f5d3a4, c9b9ab2c, 6152bbcc, 0dec6ca9)
+- **D24** — Maintain Debian 13 VS Code `1.151.1` audit, Waves 1–3 outcomes, and the 113 s 5-round stress verdict keeping the shared 256 MiB `DbtSpace` (accepting ~27 ms flushes every ~1.5–2 min to avoid +150–200 MiB split overhead) in `docs/vscode-gui-perf.md`, with raw logs outside Git under `/ltp/vs-deb-prof/` (9dbca8b9, 61dc0202)
+
+## Active (full detail)
 
 ### D1: Changes are recorded in commits and module maps; `docs/rounds/` is frozen after round 208
 - **What**: Each change is recorded in its commit (Decision blocks; measurements, survey results and testing in the body) and in the module maps, with deferred work and unfixed problems in a map's "Confirmed bugs / technical debt" or "Open questions" and pitfalls in its "Invariants and gotchas"; the old rounds get no new rounds, index rows or "→", an old deferred item moves into its map only when it comes up again, `docs/milestones.md` keeps the cross-change reference, and work with no diff gets a short doc only when worth keeping.
@@ -34,26 +56,12 @@
 - **Watch out**: A new kernel file, test or shared-file symbol needs a registry line or no map covers it, owners split inside one file (`syscall/misc.rs`, `syscall/mod.rs`, `vfs/mod.rs`, `syscall/mount.rs`, `pseudo.rs`) exist only in the registry's wording, and upstream version references must stay aligned with implemented targets.
 - **Source**: 4140c75, 3f3db11, d2b1dc3 (owners since moved by cc160c1 and 44a21b7; corrected in 5d18308), 21e3ac71, aefa542d, e82eaa8d, f89d75eb
 
-### D5: Survey conclusions without a diff go into one doc that points at the maps
-- **What**: The two Starnix surveys live in one English `docs/starnix.md` whose ranked ideas point at the deviations recorded in the maps, with a "Taken so far" table updated with the fixing commits and no milestones index row, since rounds are frozen. The differential selection links from the survey overview, with port order and repeated measurements recorded in milestones.
-- **Why**: The first survey's conclusions lived only outside the repository, and the second survey's ideas had no code change to carry them.
-- **Tradeoffs**: The ranked ideas and run counts are a snapshot at 8dc166b, and ideas that become work must move into maps or commits.
-- **Watch out**: The doc and the maps drift unless "Taken so far" is updated each time an idea is taken, and that update relies on exact matches of map lines.
-- **Source**: 612d238, 2d78930, 231480cb
-
-### D6: Prose names the system Appine; the frozen rounds keep the lowercase name
-- **What**: Every sentence or title naming the system in `docs/design`, `docs/milestones.md`, `docs/starnix.md`, `android/README.md`, the maps, the decisions, source comments, crate descriptions and `appine-run`'s help says Appine, identifiers and labels stay lowercase (harness D23), and `docs/rounds` stays as written.
-- **Why**: The app had been renamed Appine with developer docs and comments left for a separate pass, so the README said Appine while the design doc, maps and decisions still said appine.
-- **Tradeoffs**: The frozen rounds and old commit messages keep the lowercase name, so a search for the product name has to be case-insensitive.
-- **Watch out**: New prose, maps and Decision blocks must say Appine, and a distill copying old commit text into `.agents/decisions` can bring the lowercase name back.
-- **Source**: 248d79f
-
 ### D7: Maps that outgrow one Read are split along subsystems with files of their own
-- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `wayland`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/store`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `android/gpu`, `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt`, `engine/mmu`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `kernel/dbt-cache`, `kernel/store-host`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs`, plus coordinated full-refresh and hygiene passes in `5980ca1d`, `f4140be4` [26 maps, 321 claims], `2cc697a8` [24 maps, 307 claims], `557fe239` [15 maps, 221 claims], `990e92b8` [12 full refreshes / 184 claims], `b364ef16` [2 targeted syncs], and `00d2f8df` [splitting `android/native` -> `android/gpu`, compressing `.agents/MODULES.md` to `34,307 B` / `74.5%`, full-refreshing `android/native`, `android/gpu`, `kernel/files`, and `wayland` with 59 claims, compacting/syncing 8 legacy multi-line maps, and applying 3 targeted refreshes]), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
+- **What**: Oversized maps are split along clean file or contiguous-section boundaries—or condensed in place when a file is already heavily partitioned (`android/vtcore`) or candidate sections frequently change together (`android/setup`, `wayland`, `kernel/mm`, `kernel/net`, `kernel/vfs`, `kernel/store`, `kernel/mount`, `kernel/fuse`)—to stay below 80% of the 46,080 B single-read budget (adding `android/settings`, `android/reports`, `android/gpu`, `engine/dbt`, `engine/dbt-cache`, `engine/dbt-opt`, `engine/mmu`, `kernel/bug`, `kernel/cow`, `kernel/hostmem`, `kernel/dbt-cache`, `kernel/store-host`, `android/vtgestures` [registered in `02dfe2ec` without a `knowledge-loop` tag], `kernel/rawicmp`, `kernel/route`, `kernel/sysctl` and `kernel/sysfs`, plus coordinated full-refresh and hygiene passes in `5980ca1d`, `f4140be4` [26 maps, 321 claims], `2cc697a8` [24 maps, 307 claims], `557fe239` [15 maps, 221 claims], `990e92b8` [12 full refreshes / 184 claims], `b364ef16` [2 targeted syncs], `00d2f8df` [splitting `android/native` -> `android/gpu`, compressing `.agents/MODULES.md` to `34,307 B` / `74.5%`, full-refreshing `android/native`, `android/gpu`, `kernel/files`, and `wayland` with 59 claims, compacting/syncing 8 legacy multi-line maps, and applying 3 targeted refreshes], and `ade1d900` [full-refreshing 17 Tier 1–3 maps with 208 claims, keeping `kernel/direct-arena` unsplit inside `kernel/mm`, syncing `kernel/bug` and `android/tests` for `424dafa8`, and compacting `.agents/MODULES.md` to `34,478 B` / `74.8%` with 79 module IDs preserved]), while pre-split decisions keep their parent tags and live in the parent snapshot referenced by ID on child `See` lines and snapshot preambles. The fileio split leaves historical IDs with the parent, while registry boundaries and limitations follow the implemented owners.
 - **Why**: Maps near or past 46,080 B truncate on a single read (especially with line numbers), splitting tightly coupled sections makes routine changes span several maps, and moving pre-split decisions into child snapshots would not survive the next parent distill.
-- **Tradeoffs**: The registry has grown to 78 structural modules (plus `knowledge-loop`, after `android/gpu` in `00d2f8df` and `kernel/native` in D26, bringing `.agents/MODULES.md` to `36,006 B` / `78.1%`), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `cpu.c`, `interp.c`, `internal.h`, `engine.h`, `dbt_internal.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation or tighter `.agents/MODULES.md` wording leaves `wayland` unsplit (71%–100% co-change) and defers full re-verification of unchanged Tier 2 sections.
-- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, edits crossing `engine/dbt`↔`engine/dbt-cache` or `kernel/mmu`↔`engine/mmu` must read both maps, `.agents/maps/engine/dbt.md` crossed the 80% threshold in D25 (`38,659 B` / `83.9%`) alongside watch-band maps (`engine/dbt-cache` at `75.7%`, `kernel/store` at `74.0%`), and source bugs/debt confirmed in `f4140be4`, `2cc697a8`, `990e92b8`, and `00d2f8df` remain tracked in their owning maps until fixed.
-- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d, f89d75eb, 5980ca1d, f4140be4, 2cc697a8, 557fe239, 990e92b8, b364ef16, 00d2f8df
+- **Tradeoffs**: The registry holds 78 structural modules plus `knowledge-loop` (79 IDs, compacted to `34,478 B` / `74.8%` in `ade1d900` with tight descriptions), boundaries run inside shared files (`vfs/mod.rs`, `syscall/fs.rs`, `syscall/mount.rs`, `syscall/proc.rs`, `syscall/misc.rs`, `syscall/fast.rs`, `syscall/mod.rs`, `syscall/net.rs`, `kernel.rs`, `machine.rs`, `mm.rs`, `pseudo.rs`, `cpu.c`, `interp.c`, `internal.h`, `engine.h`, `dbt_internal.h`, `core/engine/src/lib.rs`, `VtView.kt`, `vt.c`), cross-boundary edits consult multiple maps and parent/child snapshots, and in-place condensation or static macOS-only full refreshes leave `wayland` and `kernel/direct-arena` unsplit while deferring runtime test-binary verification.
+- **Watch out**: Inherited decision ID lists on child `See` lines and cross-module pointers need coordinated updates during future distills and refreshes, edits crossing `engine/dbt`↔`engine/dbt-cache` or `kernel/mmu`↔`engine/mmu` must read both maps, future Tier 2 Direct Arena or `.dbt` cache waves can quickly push `engine/dbt-cache` (`65.9%` after `ade1d900`) or `.agents/MODULES.md` (`74.8%`) back toward budget thresholds, and source bugs/debt confirmed during full refreshes remain tracked in their owning maps until fixed.
+- **Source**: c008749, d2b1dc3, b320f8e; 5d18308 (made the general rule); 67d40c70 (netlink split); ce193253 (open-file split); 20137e4c; 81f60bef; 9c6c51a7; 9015b244, cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 610d623f; e0719858, 4fcd3e13, 68b70897, f495f2cc, 21e3ac71, e82eaa8d, f89d75eb, 5980ca1d, f4140be4, 2cc697a8, 557fe239, 990e92b8, b364ef16, 00d2f8df, ade1d900
 
 ### D8: Agent guidance and module knowledge use shared repository paths
 
@@ -71,133 +79,13 @@
 - **Watch out**: Skill selection alone never authorizes a commit; OpenAI metadata and cross-skill dependencies remain, and reviewing or editing a skill grants no commit permission.
 - **Source**: 83a79ec0, fee21cbd, 82dba168, 5aa15a10; d053be24; 39e55b4b
 
-### D10: The reasoning skill retains guidance without its optional evaluation bundle
+### D25: Direct Arena hardening, optimization, and tidying passes synchronize affected maps via bounded targeted refreshes
 
-- **What**: fable-mind keeps its instructions, references and metadata while the optional evaluation definitions, fixtures and grader are removed.
-- **Why**: The user wanted the reasoning guidance without maintaining evaluation projects.
-- **Tradeoffs**: Future evaluation runs require restoring the bundle from Git.
-- **Watch out**: The removed tools are unavailable in the working tree; remaining skill files have no references to them.
-- **Source**: 51cc5778; d053be24; 39e55b4b
-
-### D11: Retired performance surveys remain recoverable with their measurement conditions
-
-- **What**: Recover the Tier 0 tables with `git show 7bc780ca:docs/tier0-performance-survey.md` and Tier 1 tables with `git show 8bc0e63b:docs/tier1-fallback.md`, and read the definitions of translation fallbacks and interpreter exits beside --stats in the profiling instructions.
-- **Why**: The surveyed implementation changes and their measurements are already recorded in Git.
-- **Tradeoffs**: Per-workload comparisons require opening the historical survey files.
-- **Watch out**: Use the original compiler, workload and run conditions when comparing measurements.
-- **Source**: 426949bb
-
-### D12: Mobile GPU design evidence and hardware acceptance criteria live in `docs/mobile-gpu.md`
-
-- **What**: Record the candidate Venus architecture, distribution package evidence, hardware validation plan and device survey results in standalone English `docs/mobile-gpu.md`.
-- **Why**: Implementation and cross-device GPU evaluation need package evidence and acceptance criteria preserved together in the repository rather than chat.
-- **Tradeoffs**: Package and source references describe the specific versions examined.
-- **Watch out**: Android driver memory mapping and vendor shader defects can limit device coverage and must stay tied to tested hardware.
-- **Source**: ab1c4a7e
-
-### D13: Mobile GPU sources belong to existing module owners rather than a dedicated GPU module
-
-- **What**: Assign mobile GPU implementation, build and test sources across the existing kernel, Android and harness modules in `.agents/MODULES.md` and record measured hardware limits in their maps.
-- **Why**: GPU support integrates into boot, open files, mm, poll, procfs, vfs, native, build, tests and harness rather than forming an isolated subsystem.
-- **Tradeoffs**: Changing the device contract can touch several module maps.
-- **Watch out**: Hardware capability claims in maps must track only the devices actually tested.
-- **Source**: 87c7d9db
-
-### D14: Port mappings and listening addresses are documented in their owning maps
-
-- **What**: Trace port mappings and clipboard actions through the owning maps, with `android/service` owning `LanAddresses.kt` for both the port dialog and listening notifications.
-- **Why**: Both consumers select a phone LAN address, while the kernel, host API, JNI, service and UI each own a different part of the flow.
-- **Tradeoffs**: Changes to port ordering, empty results or clipboard routing can require updates across several maps.
-- **Watch out**: The dialog shows the phone's address, while a notification also accounts for the listener's bind address and family when reporting its endpoint.
-- **Source**: 118e3d96, 46f3f5e5, 09abc97f
-
-### D15: The Linux 6.12 upgrade plan records landed work and verification evidence
-
-- **What**: Update `docs/linux-6.12-upgrade-plan.md` in place at each milestone with landed commits, verified results, remaining work within the Linux 6.12 scope, and rebased commit-hash resyncs that preserve original hosted CI run SHAs.
-- **Why**: Probes on arm64 Linux 6.12.115 changed module priorities, and Gate ② results established which fixes passed together.
-- **Tradeoffs**: Each milestone or branch rebase requires a documentation pass, and earlier versions of the plan remain available in Git.
-- **Watch out**: Tie results to the tested commit and host configuration, recheck source references and reopen unverified hosted CI gates as fixes land or branches rebase, and keep interfaces introduced in Linux 6.13 or later outside the plan.
-- **Source**: 8b7753cf, b92083b1, 6db5a362, 0e246e11, b3086752, e07b6d75
-
-### D16: Guest system backup export and import design lives in `docs/system-backup.md`
-
-- **What**: Record the pre-implementation cross-module design for guest rootfs backup export and import—including agreed decisions, module responsibilities across `kernel/store`, Android modules, and optional `harness/cli`, failure modes, verification plan, and implementation order—in standalone English `docs/system-backup.md`.
-- **Why**: Cross-module backup and restore work needs one shared repository reference before code changes begin rather than leaving agreed design details in chat or scattered across unimplemented maps.
-- **Tradeoffs**: Adds a pre-implementation document that must stay synchronized with or be superseded by module maps once implementation lands.
-- **Watch out**: Keep `docs/system-backup.md` and `.agents/maps/` aligned if implementation changes JNI signatures, validation checks, or service states.
-- **Source**: 3fb5db01
-
-### D17: Guest audio architecture and cross-module invariants live in `docs/audio.md`
-
-- **What**: Capture the agreed cross-module audio architecture, end-to-end dataflow, module responsibilities (`kernel/files`, `kernel/vfs`, `kernel/mm`, `kernel/hostmem`, `kernel/poll`, `kernel/procfs`, `kernel/sysfs`, `android/native`, `android/service`), real-time and BKL invariants, verification plan, and future extensions in standalone `docs/audio.md`.
-- **Why**: Kernel, Android, and verification work need one shared repository reference for virtual ALSA and AAudio design before and during implementation.
-- **Tradeoffs**: Adds a pre-implementation design doc that must stay synchronized with or defer to owning module maps as implementation evolves.
-- **Watch out**: Keep `docs/audio.md` and `.agents/maps/` aligned if ALSA ioctl coverage, ring-buffer semantics, or AAudio recovery details change.
-- **Source**: 25e4f855
-
-### D18: Development workflows live in `docs/development.md` and exact Android toolchain pins in `android/README.md`
-
-- **What**: Extract contributor build and test workflows from `README.md` into task-organized `docs/development.md`, condense `README.md` into a six-item Development link hub, designate `android/README.md` as the single source of truth for exact Android SDK/NDK/CMake/Zig versions, and repoint `AGENTS.md` to `docs/development.md`.
-- **Why**: Fast-changing contributor commands and toolchain pins needed separation from the user-facing `README.md` without duplicating Android version numbers.
-- **Tradeoffs**: Contributors follow one extra link from `README.md` to reach commands, and `docs/development.md` must stay synchronized with harness scripts and CLI flags.
-- **Watch out**: Update `docs/development.md` and `android/README.md` alongside harness script, CLI, and Android toolchain changes to prevent documentation drift.
-- **Source**: 1fdbfd72
-
-### D19: Guest GUI design lives in `docs/gui.md` with `kernel/unix` display traits plus new `wayland` and `android/display` modules
-
-- **What**: Maintain the phased GUI architecture, verification evidence, and Alpine/Debian setup guidance in `docs/gui.md`, place `display.rs` and `syscall/display_tests.rs` under `kernel/unix` and `hosts/android/src/display.rs` under `android/native` in `.agents/MODULES.md`, and establish independently verified full maps for `wayland` and `android/display` alongside targeted refreshes of affected maps.
-- **Why**: Multi-phase Wayland GUI work across kernel, compositor, and Android needed one source-verified plan, clean module boundaries without a tiny `kernel/display` module, and full maps once the new crates stabilized.
-- **Tradeoffs**: `wayland` and `android/display` require ongoing targeted map refreshes and later decision distillation while `docs/gui.md` remains synchronized with landed capabilities.
-- **Watch out**: Track remaining deferred items (`buffer_transform`, `wl_surface.offset`, reactive popups) in `.agents/maps/wayland.md` and `.agents/maps/android/display.md` and keep targeted-refresh drift budgets in view.
-- **Source**: 1a1f2fc6, 7ed6797e, 9de424ff, 23a6ba8d, d61dc77c
-
-### D20: Firefox Wayland performance baselines, unbiased profiles, and Pareto roadmap live in `docs/firefox-gui-perf.md`
-
-- **What**: Keep the longitudinal Firefox Wayland benchmarks, unbiased startup and `FULL_ANIM` `perf` profiles, ruled-out hypotheses, and Waves 1–7 Pareto roadmap in standalone `docs/firefox-gui-perf.md`, while tracking confirmed source bugs (such as `#14` `dbt_flushed_invalidate_range_locked`) in the owning module map's `Confirmed bugs / technical debt` section until fixed.
-- **Why**: Multi-wave kernel, DBT, and compositor optimizations need one searchable, source-verified measurement baseline and hypothesis ledger rather than scattered docs or chat notes.
-- **Tradeoffs**: Appending every wave's Executive Summary column and profile lengthens `docs/firefox-gui-perf.md` and mixes historical wave baselines with active roadmap candidates.
-- **Watch out**: Keep A/B startup runs on VM-local ext4 rather than virtiofs, treat unmeasured Wave 8 candidates as hypotheses until controlled alternating A/B runs confirm them, and remove confirmed bugs from both `docs/firefox-gui-perf.md` and module maps when fixed.
-- **Source**: bc9ae043, 69d91ac6, ecf685fc, abb750b8, 7348d722, 5921ac67
-
-### D21: Tier 1 DBT empty-`.dbt` cold-translation profiles and wave results live in `docs/dbt-cold-translation-perf.md`
-
-- **What**: Maintain empty-`.dbt` vs. warm-`.dbt` profiling baselines, `libxul.so.dbt` structural simulations, Wave 1–4 Pareto roadmaps, and follow-up wave A/B results and `perf` symbol deltas (starting with Wave 1 `a8cbed52`) in standalone English `docs/dbt-cold-translation-perf.md`, keeping `docs/firefox-gui-perf.md` focused on Firefox GUI, warm, and interactive rounds.
-- **Why**: Empty-`.dbt` cold-translation planning and per-wave post-change hotspot deltas need one dedicated reference document so later waves build on measured hotspots and avoid revisiting ruled-out sub-variants.
-- **Tradeoffs**: Splits empty-`.dbt` cold-translation planning and wave updates from `docs/firefox-gui-perf.md` and code commits, requiring cross-references and follow-up doc syncs.
-- **Watch out**: Treat unimplemented wave savings as projections until verified with controlled alternating A/B runs, and update `docs/dbt-cold-translation-perf.md` as subsequent waves land.
-- **Source**: b895e1ad, e2b65f51
-
-### D22: Next-generation cross-layer Tier 1 DBT cold-start directions live in `docs/dbt-cold-start-directions.md`
-
-- **What**: Record the post-Wave 4a/4b architectural survey of ten cross-layer Tier 1 DBT cold-start optimization directions (D1–D10), source-verified lifecycle findings, and a four-stage falsifiable validation roadmap in standalone English `docs/dbt-cold-start-directions.md`, keeping `docs/dbt-cold-translation-perf.md` focused on completed Waves 1–4b empirical benchmarks and `perf` profiles.
-- **Why**: Future architectural directions beyond single-thread cold-translation tuning needed a dedicated, source-verified repository reference before experimental prototyping began.
-- **Tradeoffs**: Separates future architectural candidates (`docs/dbt-cold-start-directions.md`) from completed wave measurements (`docs/dbt-cold-translation-perf.md`), requiring cross-references and map migration as candidates are evaluated or adopted.
-- **Watch out**: Projected savings and analytical break-even estimates in `docs/dbt-cold-start-directions.md` remain unmeasured hypotheses until each stage's falsifiable probe and controlled alternating A/B benchmarks run.
-- **Source**: 5b33d4ec
-
-### D23: Chromium Wayland performance baselines, profiling, Debian 13 validation, and Alpine P3 status live in `docs/chromium-gui-perf.md`
-
-- **What**: Maintain the Alpine 3.24 Chromium 158 Phase 0 bring-up findings, 107-run Phase 1 baselines and unbiased profiles, Debian 13 `arm64` validation (`glibc 2.41` + GTK3), and Phase 2 P3 Option B status (exporting only `--disable-gpu-sandbox` on Alpine while noting Debian and Google Chrome need no workaround) in standalone English `docs/chromium-gui-perf.md`.
-- **Why**: Multi-phase Chromium bring-up, unbiased profiling across Alpine and Debian targets, and completed Phase 2 P3 decisions need one dedicated repository reference parallel to `docs/firefox-gui-perf.md` and `docs/dbt-cold-start-directions.md`.
-- **Tradeoffs**: Consolidates survey, Alpine Phase 0–2 results, and Debian 13 validation into one longer document (~843 lines), and Alpine users wanting to eliminate `AUTO_GPU` `llvmpipe` probe overhead must pass `--disable-gpu --disable-gpu-compositing` explicitly.
-- **Watch out**: Raw benchmark logs, `.dbt` snapshots, and `perf.data` archives stay outside Git (`/ltp/cr-prof/`, `/ltp/cr-deb-prof/`), Phase 2 projections need ABBA validation and Phase 3 Android/device validation remains pending, Alpine's `--disable-gpu-sandbox` workaround remains tied to `chromium-158`'s seccomp policy, and summary readers should consult §9.4 for Alpine's `+68.6 ms` / `+87.7 MiB` `AUTO_GPU` probe cost.
-- **Source**: 1a8a4120, a6f5d3a4, c9b9ab2c, 6152bbcc, 0dec6ca9
-
-### D24: VS Code Wayland audit, Waves 1–3 results, and 256 MiB code-cache stress verdict live in `docs/vscode-gui-perf.md`
-
-- **What**: Maintain the Debian 13 `arm64` VS Code `1.151.1` compatibility audit, Appine-vs.-native benchmarks, root-cause proofs, completed Phase 2 Waves 1–3 outcomes, and 113 s 5-round long-session stress test (§9.7, §10) recording the rationale for keeping the shared 256 MiB `DbtSpace` in standalone English `docs/vscode-gui-perf.md`.
-- **Why**: Empirical Electron/VS Code profiling, post-fix validation, and the no-action 256 MiB shared `DbtSpace` capacity-headroom verdict need one dedicated repository reference parallel to `docs/firefox-gui-perf.md` and `docs/chromium-gui-perf.md`.
-- **Tradeoffs**: Keeping the shared 256 MiB `DbtSpace` accepts an occasional ~27 ms capacity flush every ~1.5–2 min in heavy multi-isolate V8 sessions to avoid +150–200 MiB extra `RssShmem`/metadata per split space and `engine/dbt-cache` complexity, while keeping another standalone GUI report to maintain under `docs/`.
-- **Watch out**: Raw benchmark logs, `.dbt` cache files, `perf.data` archives, and stress-test logs remain outside Git under `/ltp/vs-deb-prof/`, and sustained sessions with many additional heavyweight V8 extensions could shorten the ~83–120 s flush interval and warrant revisiting if interactive hitches appear.
-- **Source**: 9dbca8b9, 61dc0202
-
-### D25: Direct Arena hardening and tidying passes synchronize affected maps via bounded targeted refreshes
-
-- **What**: Keep `hal`, `kernel/mm`, `kernel/hostmem`, `engine`, `engine/dbt`, `engine/dbt-opt`, and `engine/dbt-cache` maps synchronized with Direct Arena slab, base-cache, memop, and trace-hoisting changes through targeted refreshes that update source-verified symbols and test counts while staying under each map's 50% drift threshold.
-- **Why**: Rapid Direct Arena hardening and refactoring passes repeatedly invalidated specific symbols and test counts across seven verified maps without warranting full adversarial re-audits.
-- **Tradeoffs**: Targeted refreshes verify only changed claims and adjacent edges rather than re-auditing unchanged sections, while growth in `.agents/maps/engine/dbt.md` pushed it to `38,659 B` (`83.9%` of the `46,080 B` single-read budget).
-- **Watch out**: `.agents/maps/engine/dbt.md` now exceeds the 80% single-read budget threshold and should be condensed or split before the next substantial growth.
-- **Source**: bb7d4665, e6d04f1f, f010d700, e15b0232, 512cbbaa
+- **What**: Keep `hal`, `kernel/mm`, `kernel/mmu`, `kernel/hostmem`, `kernel/exec`, `engine`, `engine/dbt`, `engine/dbt-opt`, and `engine/dbt-cache` maps synchronized with Direct Arena slab, base-cache, memop, trace-hoisting, and Tier 2 V8/spawn optimization changes through bounded targeted `Maintained:` refreshes that update verified symbols and test counts while staying under each map's 50% drift threshold.
+- **Why**: Rapid Direct Arena hardening, refactoring, and Tier 2 optimization passes repeatedly invalidated specific symbols and invariants across verified maps without warranting full adversarial re-audits.
+- **Tradeoffs**: Targeted refreshes verify only changed claims and adjacent edges since the last full refresh, with all five maps refreshed in `6926254b` remaining well below the 80% single-read budget (`12.4–30.7 KiB`) after `ade1d900`.
+- **Watch out**: Although `ade1d900` resolved `.agents/maps/engine/dbt.md`'s earlier >80% breach, continued Direct Arena edits should watch cumulative targeted drift against the 50% full-refresh and 80% size thresholds.
+- **Source**: bb7d4665, e6d04f1f, f010d700, e15b0232, 512cbbaa, 6926254b
 
 ### D26: Tier 3 native execution registers `kernel/native`, authors its map, and syncs 16 cross-referenced maps
 
@@ -214,6 +102,22 @@
 - **Tradeoffs**: Consolidating Phases 1–5, rollout posture, sparse high-VA design, and follow-up surveys lengthens `docs/direct-arena-dynamic-upgrade.md`, keeping Tier 2 opt-in delays default user gains, and `.agents/maps/kernel/mmu.md` reached ~83% of the 46 KiB single-read budget and may need condensation or splitting later.
 - **Watch out**: Opt-in rollout surfaces rare device-specific edge cases more slowly, `.agents/maps/kernel/mmu.md` (~83% of the 46 KiB read budget) needs monitoring for condensation or splitting, and hardware-gated 39-bit Android (`P1`) measurements must be re-verified on a 4 KiB phone.
 - **Source**: 8469a1a1, 0bfef613, bdc5c2a4, a8c603be, 7e1ac748
+
+### D28: Tier 3 hardening passes keep `kernel/native` and `kernel/process` maps synchronized via bounded targeted refreshes
+
+- **What**: Apply bounded targeted `Maintained:` refreshes to `.agents/maps/kernel/native.md` and `.agents/maps/kernel/process.md` as Tier 3 hardening changes `TrackedVa`/`VA_FLAG_NO_WRITE`/`VA_FLAG_FILE_ANON`, `ExecMemfdCache`/`FreeVa`, `BOOT_CMD_MAP_SEG`, `FORK_RESUME_SET_{SP,TLS}`, helper-local syscalls (`mmap`/`brk`/`mprotect`/`mremap`/`mincore`/`msync`), async `SIGUSR2` kick handling (`interruptible_syscall6`, `TaskSync::native_host_ids`, `NATIVE_KICK_BIT`), and `native.rs` unit test counts.
+- **Why**: Rapid pre-readiness Tier 3 bug-fix passes invalidated specific symbols, VA layout invariants, and test counts in `kernel/native.md` and `kernel/process.md` right after their `2026-12-27` full refreshes without warranting full re-audits.
+- **Tradeoffs**: Relies on targeted verification since the `2026-12-27` full refreshes while keeping `.agents/maps/kernel/native.md` well within the 46,080 B single-read budget (`21,278 B` in `7984a6c4`).
+- **Watch out**: Keep `.agents/maps/kernel/native.md` and `.agents/maps/kernel/process.md` synchronized if `TrackedVa`, `ACT_RESUME` flags, `TaskSync::native_host_ids` bit layout, guest VA layout, or blocking local syscalls evolve further.
+- **Source**: 7984a6c4, 101115cf, c3f36461
+
+### D29: Tier 3 default-readiness verification plan and Gates 1–4 evaluation logs live in `docs/tier3-native-exec-readiness.md`
+
+- **What**: Maintain the source-verified Tier 3 default-readiness verification plan (Phase 0 harness/CI gaps, Gates 1–6, Go/No-Go criteria, and Evaluation Log covering completed Gates 1–4) in standalone English `docs/tier3-native-exec-readiness.md`, paired with bounded targeted refreshes of affected maps (`harness/cli`, `kernel/{native,futex,mm,process,procfs}`) and Gate 2 Tier 3 residuals recorded in `.agents/maps/kernel/native.md`.
+- **Why**: Multi-gate Tier 3 readiness evaluation across syscall compatibility, sandboxes/isolation, and performance benchmarks needed one persistent repository record separate from `docs/direct-arena-dynamic-upgrade.md` alongside synchronized module maps.
+- **Tradeoffs**: Adds another standalone top-level document under `docs/` to keep current as gates advance, and relies on targeted map verification since each map's last full refresh.
+- **Watch out**: Harness gap notes and test counts drift unless updated as Tier 3 coverage expands, Gate 2 residuals in `.agents/maps/kernel/native.md` must be pruned as later gates resolve them, and cumulative targeted churn on `.agents/maps/kernel/native.md` (`~27/105` lines added since `a1dc6e27` by Gate 3) is approaching the half-map threshold that triggers a full refresh.
+- **Source**: b4975f70, deac282a, d07969e0, fc315e4f
 
 ## Superseded
 

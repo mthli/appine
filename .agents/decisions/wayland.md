@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: wayland"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 
 ## Active
 
@@ -173,6 +173,14 @@
 - **Tradeoffs**: Uses a const-generic `visit_visible_surfaces` helper inside `state/scene_build.rs` so `visible_surface_keys()` preserves popup sorting while `has_pending_frame_callbacks()` avoids heap allocations.
 - **Watch out**: Future changes to visible-surface rules (such as new window layers or visibility predicates) must stay centralized in `visit_visible_surfaces` so scene keys and VSync work checks remain synchronized.
 - **Source**: 11984331, 6130b0d9
+
+### D22: `reconcile_focus` emits `xdg_toplevel.configure` only when `STATE_ACTIVATED` changes via `ToplevelState::configured_active`
+
+- **What**: `state/xdg.rs`, `state/scene_build.rs`, and `state/commit.rs` track `ToplevelState::configured_active: Option<bool>` (updated in `send_toplevel_configure` and cleared to `None` on null-buffer unmap) and replace unconditional `window_stack` reconfiguration in `reconcile_focus` with `CompositorState::reconfigure_toplevel_if_active_changed` (sharing `is_top_window`), verified by `focus_reconcile_reconfigures_only_toplevels_whose_active_state_changes` in `core/wayland/tests/compositor.rs`.
+- **Why**: Because initial unmapped configures already grant `STATE_ACTIVATED`, unconditionally reconfiguring every `window_stack` entry on first map emitted a redundant `[STATE_MAXIMIZED, STATE_ACTIVATED]` configure that raced with immediate follow-up requests such as WLCS's `xdg_toplevel.set_fullscreen`.
+- **Tradeoffs**: Adds one `Option<bool>` field per `ToplevelState` that must stay synchronized with every path that resets `xdg_surface` configure state.
+- **Watch out**: Clients expecting an unconditional post-map configure despite unchanged size and states no longer receive one, and any future configure-reset path outside null-buffer unmap must also clear `configured_active`.
+- **Source**: 7c279a48
 
 ## Superseded
 

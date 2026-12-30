@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/process"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D13 were seeded by hand from the retired design
+> Last distilled: 2026-12-31 (HEAD = 71622d60). D1–D13 were seeded by hand from the retired design
 > doc §6 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -139,6 +139,12 @@
 - **D110** — `Cx::write_user` short-circuits `data.is_empty()` without flushing staged inline outputs (preserving sticky `flush_fault` and VA checks; never rely on 0-byte writes as flush barriers) and `syscall::dispatch` traces syscalls after flush-fault overrides (ba3a47b7)
 - **D111** — `Cx::{try_inline_read,try_inline_write}` skips empty flushes, isolates the 4096 B copy buffer into `#[inline(never)] fn flush_staged_out_slices`, guards `Cx::unlocked` on `native_inline_active.get()`, and extracts `finalize_native_inline_io`/`is_restart_errno` in `syscall/mod.rs` (62e1521c)
 
+> Full text of D112–D114: `git show f4e0c6b853eb42301ad847dd907cd4dc1ac38d83:.agents/decisions/kernel/process.md`
+
+- **D112** — `Kernel::direct_arenas` wraps `ArenaOwners` in BKL-only `Rc<RefCell<_>>`, `task::run` reloads grown Direct Arena windows via `SpaceAttachment` (`now.3 != seen.3`), and `Machine::trim_memory` trims idle secondary superblocks off-BKL via `direct_arena::trim_idle_superblocks()` (8351a7f3)
+- **D113** — `task::run` stamps `generations.arena_activity` lock-free on `LeftGuest`/`Fallback`, checks `mm.maybe_promote_direct_arena` on `Flow::Continue` for `Tier::DirectArena`, and `Machine::trim_memory` reclaims sleeping arena owners under BKL (preserving `Rc` drop order before `Bkl::drop`) prior to trimming DBT pools and idle superblocks (69b27513)
+- **D114** — `task::run` gates `Flow::Continue` lazy Tier 2 promotion on `!cx.task.vfork.get()` (keeping `Task::vfork` accurate across `CLONE_VFORK` and `release_mm`) and passes a lazy `|| cx.task.cpu_ns()` closure into `Mm::maybe_promote_direct_arena` (8e723fcd)
+
 ## Active (full detail)
 
 ### D6: A few hot syscalls run without the BKL
@@ -176,29 +182,37 @@
 - **Watch out**: Anything added to `Hold` must stay on its cache line as a plain store, a drainer blocked on an unreleased BKL holds `Arc<Shared>` until freed, a stall storm queues lines in memory while the BKL is contended, and an unending hold still blocks `Machine`'s drop.
 - **Source**: 64a6107, d20fd3c (the blocking `ended` recorded in d9e1f0c), 1e6c63a9
 
-### D112: `Kernel::direct_arenas` wraps `ArenaOwners` in `Rc<RefCell<_>>`, `task::run` reloads dynamic arena windows via `SpaceAttachment`, and `trim_memory` trims idle superblocks
+### D115: `task::release_mm` feeds `execve` exit stats into `ArenaOwners::record_exec_exit`
 
-- **What**: `Kernel::direct_arenas` becomes `Rc<RefCell<ArenaOwners>>`, `task::run` encapsulates attachment in `SpaceAttachment` with an in-place `now.3 != seen.3` `Dbt::set_arena` reload path for live arena growth, and `Machine::trim_memory` calls `direct_arena::trim_idle_superblocks()` off-BKL.
-- **Why**: Live buddy arena expansion inside `Mm` needs access to `ArenaOwners` without threading it through every VMA syscall, `task::run` must pick up grown `(base, size)` windows cleanly, and memory trimming must return idle secondary superblocks to the host OS.
-- **Tradeoffs**: Adds an `Rc` clone per attached Direct Arena `Mm` and a `SpaceAttachment` handoff struct in `task::run`, while keeping one primary superblock warm across `trim_idle_superblocks()` so the next `execve` avoids an immediate host `mmap`.
-- **Watch out**: Any `Mm` drop or demotion path running off-BKL would violate `Rc<RefCell<ArenaOwners>>`'s BKL-only invariant already required for all `Mm` `Rc` fields.
-- **Source**: 8351a7f3
+- **What**: Pass `direct_arenas` into `task::release_mm` (and its `exit`/`exec` call sites) so when the final user detaches, `Mm::take_exec_exit_stats()` and `task.cpu_ns()` are recorded via `ArenaOwners::record_exec_exit`.
+- **Why**: Short-lived Tier 2 command deferral needs the final exit of an `execve`d address space together with its accumulated CPU time, which `Drop for Mm` cannot read directly.
+- **Tradeoffs**: Widens `task::release_mm` by one `&Rc<RefCell<ArenaOwners>>` parameter.
+- **Watch out**: `take_exec_exit_stats` consumes `exec_arena_key` only once `mm.users` becomes empty, so callers must continue running `release_mm` under the BKL.
+- **Source**: 6926254b
 
-### D113: `task::run` stamps `arena_activity` lock-free, checks Tier 2 promotion on `Flow::Continue`, and `trim_memory` reclaims sleeping arenas first
+### D116: `do_clone` forwards custom fork `stack` and `CLONE_SETTLS` into `NativeThread::new_fork_child`
 
-- **What**: `task::run` stamps `generations.arena_activity` lock-free on `FastOutcome::LeftGuest` and `FastOutcome::Fallback` (zero work on `FastOutcome::InGuest`), calls `mm.maybe_promote_direct_arena` under BKL on `Flow::Continue` when `tier.uses_direct_arena() && mm.needs_arena_promotion_check()`, and `Machine::trim_memory` reclaims all sleeping Direct Arena owners under BKL before `trim_dbt_pool()` and `trim_idle_superblocks()`.
-- **Why**: Reversible arena scheduling and Tier 1-to-Tier 2 re-promotion need live execution signals without slowing the BKL-free fast path, and `trim_memory` must release sleeping arena leases before trimming DBT pools and secondary superblocks.
-- **Tradeoffs**: Adds one `Option::is_some` check on `LeftGuest`/`Fallback` (with a vDSO monotonic clock read only when `arena_activity` is present) and one inline bool/option check on `Flow::Continue` under `Tier::DirectArena`.
-- **Watch out**: Preserve `Rc` drop ordering before `Bkl::drop` in `Machine::trim_memory`'s Direct Arena reclaim path.
-- **Source**: 69b27513
+- **What**: Pass `stack` and `(flags & CLONE_SETTLS != 0).then_some(tls)` explicitly from `do_clone` into `NativeThread::new_fork_child` for `!CLONE_VM` Tier 3 clones.
+- **Why**: `do_clone` wrote custom fork-child stack and TLS values into `child_cpu` without forwarding them to the native helper, breaking non-`CLONE_VM` clones that set a custom stack or TLS.
+- **Tradeoffs**: Adds two parameters to `NativeThread::new_fork_child` while keeping ordinary `fork()` (`stack == 0, tls == None`) on a zero-overhead fast resume path without register diffing.
+- **Watch out**: Keep `CLONE_SETTLS` handling aligned between `fork_tls` and `child_cpu.state_mut().tpidr_el0`.
+- **Source**: 7984a6c4
 
-### D114: `task::run` gates lazy Tier 2 promotion on `!task.vfork` and passes a lazy `cpu_ns()` closure
+### D117: `TaskSync::native_host_ids` packs `NATIVE_KICK_BIT` in bit 63 to eliminate startup kick races
 
-- **What**: `task::run`'s `Flow::Continue` promotion check is gated on `!cx.task.vfork.get()` and passes a lazy `|| cx.task.cpu_ns()` closure into `Mm::maybe_promote_direct_arena` so `pthread_getcpuclockid` sampling runs only after `FORK_PROMOTE_CPU_MS` elapses with fewer than `FORK_PROMOTE_EXITS` exits.
-- **Why**: Lazy fork-child promotion must trigger on syscall activity or CPU usage without promoting active `vfork` children or charging `clock_gettime` overhead to short-lived `fork + exec` children.
-- **Tradeoffs**: A pure-CPU forked child issuing no BKL syscalls waits up to `FORK_PROMOTE_TIMER_INTERVAL` (50 ms) for `direct_arena::check_maintenance` on the timer thread to promote it.
-- **Watch out**: Keep `Task::vfork` accurate across `clone(CLONE_VFORK)` and `release_mm` so `vfork` children never trigger premature promotion.
-- **Source**: 8e723fcd
+- **What**: Pack `NATIVE_KICK_BIT` (`1 << 63`) into `TaskSync::native_host_ids` (D104), decode via `unpack_native_ids`, preserve the bit across same-`pid` `set_native_ids` updates (clearing on `pid` change or `clear_native_kick()`), and short-circuit `kick_native()` with a read-only check when `pid <= 0`.
+- **Why**: Kicks targeting a newly spawned Tier 3 clone child before `refresh_slot_host_tid` observed its `host_tid` were previously lost when `native_host_ids` stored only `(host_pid, host_tid)`.
+- **Tradeoffs**: Preserves `TaskSync`'s 64-byte cache-line layout and avoids atomic RMWs for DBT tasks, relying on positive 31-bit signed host `pid_t` values (`<= i32::MAX`).
+- **Watch out**: Call `clear_native_kick()` only after the kernel thread has observed the helper back in guest RPC (never on non-guest `RPC_UNMAP_NOTIFY`) so concurrent kicks cannot be dropped.
+- **Source**: c3f36461
+
+### D118: `Task::native` stays single-thread owned with helper CPU snapshots, nice forwarding, and synchronous traced native clones
+
+- **What**: Enforce single-thread ownership of `Task::native` (routing cross-thread queries through `ThreadGroup::native_proc`), track helper CPU via `Task::{native_cpu_offset,native_cpu_frozen}` and `snapshot_native_cpu`/`snapshot_native_cpu_for_exit`/`native_cpu_pair()` (calling `release_for_exit` in `task::exit` before `finish_group`), forward `apply_host` nice to native helper `ntid`, deduplicate native ELF labeling in `label_image`, and invoke `execute_clone_thread_sync` before `ptrace::event` in `do_clone`.
+- **Why**: Cross-thread `task.native.borrow()` panicked with `RefCell already borrowed`, native CPU and nice accounting lagged or double-counted RPC threads, and traced `PTRACE_EVENT_CLONE`/`VFORK` native threads deadlocked before reaching `SIGSTOP`.
+- **Tradeoffs**: Single-threaded native helpers read exact host `MAKE_PROCESS_CPUCLOCK` while multi-threaded helpers fall back to tick-resolution `/proc/<pid>/task/<tid>/stat`.
+- **Watch out**: Never reintroduce cross-thread `task.native.borrow()` under the BKL; route all cross-thread inspection through `ThreadGroup::native_proc`.
+- **Source**: deac282a
 
 ## Superseded
 

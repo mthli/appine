@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/futex"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Futex decisions made before kernel/futex was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D26, D44 and the futex halves of D32, D33 and D37.
 
@@ -46,3 +46,11 @@
 - **Tradeoffs**: The new calls take the BKL and share validation for U32 words with optional `FUTEX2_PRIVATE`, rejecting other sizes and `FUTEX2_NUMA`.
 - **Watch out**: A zero wake count wakes nobody and a negative count wakes at most one, while waits use absolute deadlines and return `ERESTARTSYS` on interruption.
 - **Source**: 894f6e83
+
+### D6: Tier 3 native futexes unify robust lists, `futex2`/PI queues via `HDR_FLAG_KERNEL_FUTEX`, and guest pre-CAS
+
+- **What**: Extend `writable_word` for native cross-process reads/CAS, run `exit_robust_list` on native `Mm` returning woken guest addresses for helper host-futex wakes, route classic `SYS_futex` to `core/kernel` via `HDR_FLAG_KERNEL_FUTEX` once `futex2` or PI futexes are used, and pair `safe_load_u32_guest`/`safe_cas_u32_guest` pre-CAS in `guest.c` with `ERESTARTNOINTR` retry in `futex_lock_pi`.
+- **Why**: Tier 3 native tasks previously skipped `exit_robust_list` and split classic versus `futex2`/PI waiters across host and kernel queues, causing robust-mutex hangs and PI lock races.
+- **Tradeoffs**: Cross-process `process_vm_*` CAS fallback is slower than direct host-memory `AtomicU32` whenever `HDR_FLAG_NO_LOCAL_SYSCALLS` disables guest pre-CAS.
+- **Watch out**: `clear_child_tid` ownership must strictly follow `NativeProc::uses_kernel_futex()` so thread exit neither double-zeroes nor misses wakes.
+- **Source**: deac282a

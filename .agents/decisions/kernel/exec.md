@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/exec"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions on execve and the ELF loader made before kernel/exec was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D7, D17, D31, D41, D43, D46 and D51.
 
@@ -169,11 +169,11 @@
 
 ### D21: `NativeElfPlan` validates full 16 KiB/overlap/bounds invariants up front and `execve` refreshes IDs and drops `NativeProc` unlocked
 
-- **What**: Harden `NativeElfPlan` checks in `loader.rs` (`relro_start`/`relro_end` allowing standard AArch64 RELRO at `PT_LOAD` start, `ET_EXEC` interpreter overlap, `main_end <= MMAP_FLOOR`, and `checked_add`), and update `syscall/proc.rs::exec` to seed IDs from `new_cred`, refresh all six IDs under BKL post-spawn, kick if interrupted, and drop old/failed `NativeProc` inside `cx.unlocked`.
+- **What**: Harden `NativeElfPlan` checks in `loader.rs` (`relro_start`/`relro_end` allowing standard AArch64 RELRO at `PT_LOAD` start, `ET_EXEC` interpreter overlap, `main_end <= MMAP_FLOOR` (`32 GiB`), and `checked_add`), and update `syscall/proc.rs::exec` to seed IDs from `new_cred`, refresh all six IDs under BKL post-spawn, kick if interrupted, and drop old/failed `NativeProc` inside `cx.unlocked`.
 - **Why**: Earlier validation missed misaligned `relro_start`, overflow, overlapping same-protection segments, `ET_EXEC` interpreter overlap, and `MMAP_FLOOR` `brk` bounds, while `execve` seeded stale credentials and dropped `NativeProc` under the BKL.
 - **Tradeoffs**: Rejects marginal or non-16 KiB-compatible ELF layouts earlier (falling back to Tier 1 DBT) rather than attempting best-effort native mapping.
 - **Watch out**: Monitor `loader::tests` for exotic linker scripts with unusual `PT_GNU_RELRO` or overlapping `PT_LOAD` layouts that may fall back to DBT.
-- **Source**: 5fbcb237
+- **Source**: 5fbcb237, 101115cf
 
 ### D22: `NativeLoadSeg` carries an explicit `is_interp` flag for Fast-SVC segment filtering
 
@@ -214,6 +214,30 @@
 - **Tradeoffs**: `vfork + exec` children intentionally skip incrementing `execed` because they borrow the parent's `Mm` rather than creating a forked `Mm`.
 - **Watch out**: Preserve the `!cx.task.vfork.get()` guard so a `vfork` child never marks its parent's own `parent_fork_stats`.
 - **Source**: 19cfdd87
+
+### D27: Tier 2 `execve` uses `load_prepared_with_defer` and `is_compact_layout()` for short-lived deferred arenas
+
+- **What**: Add `loader::load_prepared_with_defer`, compute `exec_arena_key` and `defer_arena` (`ArenaOwners::is_short_lived_exec`) pre-unlock in `syscall/proc.rs::exec`, and gate high-VA vDSO placement in `loader.rs` on `is_compact_layout()` rather than `is_direct_arena_eligible()`.
+- **Why**: Repeated short-lived Tier 2 `execve` commands need to select the deferred `< 4 GiB` layout off-BKL and record `Mm::exec_arena_key` while keeping compact high-VA vDSO placement decoupled from immediate arena eligibility.
+- **Tradeoffs**: Adds one FNV-1a hash of the `argv[0]` basename per Tier 2 `execve`.
+- **Watch out**: Keep `load_prepared` forwarding `defer_arena = false` so existing non-`execve` callers preserve their default behavior.
+- **Source**: 6926254b
+
+### D28: Native ELF planning normalizes `filesz == 0` anonymous-only `PT_LOAD` segments to `RW[X]`
+
+- **What**: Normalize `filesz == 0` `PT_LOAD` segments to `prot::READ | prot::WRITE | (s.prot & prot::EXEC)` inside `Prepared::plan_native_with_page_size` in `loader.rs`.
+- **Why**: ELF binaries with read-only `filesz == 0` anonymous-only `PT_LOAD` segments failed `ElfTest.AnonOnlySegment` under Tier 3 when the helper tried to map and zero-fill them.
+- **Tradeoffs**: Applies a localized permission normalization during native ELF planning instead of adding a `filesz == 0` special case in `guest.c` bootstrap.
+- **Watch out**: Keep `s.prot & prot::EXEC` masked in so non-executable anonymous-only segments never gain execute permission.
+- **Source**: deac282a
+
+### D29: `execve` passes the resolved executable path `&exe` to `native::fast_svc_enabled`
+
+- **What**: Pass the resolved executable path `&exe` alongside `&envp` to `crate::native::fast_svc_enabled(&envp, &exe)` in `core/kernel/src/syscall/proc.rs::exec`.
+- **Why**: Guest binary translators launched through `execve` (such as `/usr/libexec/valgrind/memcheck-arm64-linux`) must be identified by resolved path so Tier 3 disables Fast-SVC rewriting before bootstrap.
+- **Tradeoffs**: Adds one argument at the `exec` call site with no extra allocations or path lookups.
+- **Watch out**: Symlinked or renamed binary translators whose resolved path does not match `kernel/native`'s `/valgrind/` or `qemu-aarch64*` matcher keep Fast-SVC enabled.
+- **Source**: d07969e0
 
 ## Superseded
 

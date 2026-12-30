@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/ns"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Namespace decisions made before kernel/ns was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D12, D13, D28, D40 and the id-map half of D32.
 
@@ -62,3 +62,11 @@
 - **Tradeoffs**: A mount namespace without a rootfs reports zero mounts, and walks require the initial PID namespace and initial-user-namespace `CAP_SYS_ADMIN` before fd-kind or size checks.
 - **Watch out**: The mount ioctls require at least 16 encoded bytes and preserve the buffer tail, while only walks accept a null output pointer and must reserve the fd before copying to prevent leaks on `EFAULT`.
 - **Source**: 12dc46be
+
+### D8: `setns` propagates `HDR_FLAG_TIME_NS_OFFSETS` to Tier 3 native helpers on commit
+
+- **What**: Call `nt.proc().sync_time_ns_offsets(ns.offsets_ns() != [0, 0])` in `syscall/ns.rs::commit` whenever a Tier 3 process commits a namespace switch.
+- **Why**: Entering a time namespace with non-zero monotonic or boottime offsets via `setns` previously let helper-local `clock_gettime` bypass the new offsets.
+- **Tradeoffs**: Preserves zero-overhead helper-local `clock_gettime` for the common zero-offset case.
+- **Watch out**: None known.
+- **Source**: deac282a

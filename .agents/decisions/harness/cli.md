@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -194,11 +194,11 @@
 
 ### D24: Live Tier 3 native-guest integration tests in `hosts/cli/tests/guest.rs` share `-Wall -Wextra -Werror` helper builds and freestanding PIE fixtures
 
-- **What**: Add `tier3_native_exec_runs_below_256gib_with_getpid_and_fork`, `tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps`, and `tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent` to `hosts/cli/tests/guest.rs`, sharing `TempPaths`, `compile_freestanding_pie`, `build_native_guest_helper` (`-Wall -Wextra -Werror`), and `create_empty_rootfs_tar` with `run_guest_in_empty_rootfs`.
-- **Why**: Rust unit tests alone cannot catch live C-helper (`libappine_native_guest.so`) regressions across fork/unmap `/proc/self/maps` races, `SA_NODEFER` `SIGSEGV` fault exits with invalid `clear_child_tid`, and `< 256 GiB` execution or DBT fallback.
-- **Tradeoffs**: Compiling the native helper and freestanding PIE guests adds roughly 1.8 s to `cargo test -p appine-run --test guest` on aarch64 Linux hosts and couples all Tier 3 tests to the production helper warning flags.
-- **Watch out**: All `tier3_*` tests require a host C compiler (`cc`/`clang`, present in `scripts/dev`) and skip gracefully when none is installed.
-- **Source**: 5fbcb237, 9702ecdc, d5d4ff0a, 86095e2b, 254f0694
+- **What**: Exercise the live `libappine_native_guest.so` helper across 10 `tier3_*` tests in `hosts/cli/tests/guest.rs` (covering `< 256 GiB` exec/fork, fork/unmap `/proc/self/maps` races, `SA_NODEFER` `SIGSEGV` fault exits with invalid `clear_child_tid`, `clone` without `CLONE_VM` + write-sealed RO `memfd`, multi-GiB/Electron VA cages + `MREMAP_DONTUNMAP` + 256-hint scatter, blocking `futex`/`nanosleep` kick races + local `mincore`/`msync`, `auto` mixed-tier routing/cross-tier `execve`/`APPINE_NATIVE_MAX_PROCS=2` reclamation, `ExecMemfdCache`/`OverlayStatCache` coherence, adversarial `seccomp`/`rt_sigreturn`/host-FD hygiene, and `--memory-limit 96M` helper-RSS OOM enforcement), sharing `TempPaths`, `compile_freestanding_pie`, `compile_guest_c`, `build_native_guest_helper` (`-Wall -Wextra -Werror`), `create_empty_rootfs_tar`, `init_empty_rootfs_store`, `run_tier3_rootfs_expect_ok`, and `proc_pid_dirs` with `Stdio::Console`.
+- **Why**: Rust unit tests alone cannot catch live C-helper regressions across fork/unmap races, signal/fault delivery, VA cage alignment, cache coherence, sandbox boundaries, host process/FD hygiene, multi-tier routing, and `--memory-limit` OOM enforcement.
+- **Tradeoffs**: Compiling the helper and freestanding PIE guests plus spawning isolated `appine-run` subprocesses adds a few seconds and ~900 lines to `hosts/cli/tests/guest.rs`, and couples all Tier 3 tests to the production helper warning flags.
+- **Watch out**: All `tier3_*` tests require a host C compiler (`cc`/`clang`, skipping when absent), freestanding static-PIE snippets must keep static tables relocation-free (e.g., flat 2D `char[N][M]` arrays), multi-GiB `PROT_NONE | MAP_NORESERVE` reservations assume standard overcommit defaults, `/proc` host-FD checks assume single-test `--zygote` baseline stability, and Android's SELinux-denied unsealed `memfd` path still requires on-device Android testing.
+- **Source**: 5fbcb237, 9702ecdc, d5d4ff0a, 86095e2b, 254f0694, 7984a6c4, 101115cf, c3f36461, deac282a, d07969e0, fc315e4f, 99145b23
 
 ### D25: `thread_churn_keeps_the_host_heap_intact` runs `churn` inside an empty rootfs store to exercise `Rc<Vfs>` teardown
 
@@ -215,6 +215,22 @@
 - **Tradeoffs**: Adds roughly 30–40% runtime to `cargo test -p appine-run` on 4 KiB-page ARM64 hosts, while `foot` and `Xwayland` skip Tier 0 (`Tier::Interpreter`) to avoid interpreter timeouts.
 - **Watch out**: Future tests in `hosts/cli/tests/` assuming 47-bit guest virtual addresses must account for Tier 2's 4 GiB compact layout and `VDSO_TOP_DIRECT` placement.
 - **Source**: 5fea3e7d, 7e1ac748
+
+### D27: `files_app_changes_reach_inotify_watchers` synchronizes on `/proc/$p/fdinfo/*` watch registration and per-step output
+
+- **What**: In `hosts/cli/tests/rootfs.rs`, poll `/proc/$p/fdinfo/*` for `^inotify ` (guarded by `kill -0 $p`), disable PTY echo (`stty -echo`), drive all five `browse_changing` edits synchronously from the test thread with cumulative `expect_output`, and send `\n` to unblock `read -t 10 _` before draining via `read_console`.
+- **Why**: Issuing `browse::open_write(truncate=true)` and `browse::written()` back-to-back after fixed `sleep` delays allowed slow runners to coalesce consecutive `IN_MODIFY` events in `Inotify::push` and fail the strict output assertion.
+- **Tradeoffs**: Depends on `stty -echo`, `/proc/$p/fdinfo/*` `inotify` lines, and BusyBox `read -t` inside the Alpine rootfs, while verifying both distinct `IN_MODIFY` events and cutting test time from ~4 s to ~0.5 s.
+- **Watch out**: Future BusyBox or `stty` changes that alter console echo or `inotifyd` buffering will surface immediately as exact byte mismatches in `expect_output`.
+- **Source**: 58f74b89
+
+### D28: Headless Wayland and Xwayland E2E tests in `hosts/cli/tests/wayland_apps.rs` cover `Tier::Native`
+
+- **What**: Add `find_c_compiler()` and `OnceLock`-cached `native_guest_helper()` (compiling into `target/wayland-apps/libappine_native_guest.so` via atomic temp-file rename or validating `APPINE_NATIVE_GUEST`) to `hosts/cli/tests/wayland_apps.rs`, pass `MachineOptions::native_guest` for `Tier::Native`, and include `Tier::Native` in both `tiers()` and `dbt_tiers()`.
+- **Why**: Real-client Alpine Wayland and Xwayland E2E tests previously covered only Tiers 0–2, leaving zero-copy `wl_shm` and Wayland/Xwayland client integration untested on Tier 3.
+- **Tradeoffs**: Adds ~1–2 s to `APPINE_REQUIRE_WAYLAND_APPS=1` runs to compile the helper once and run all four clients on Tier 3, and duplicates the freestanding PIE compiler flags kept in `guest.rs` and `scripts/build-native-guest`.
+- **Watch out**: Under default `APPINE_NATIVE_EXEC=auto`, Wayland clients execute natively while wrapper `/bin/sh` stays in DBT, so full forced-native Wayland runs still require `APPINE_NATIVE_EXEC=1`.
+- **Source**: 53c44809
 
 ## Superseded
 

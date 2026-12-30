@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mm"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D17 were seeded by hand from the retired design
+> Last distilled: 2026-12-31 (HEAD = 71622d60). D1–D17 were seeded by hand from the retired design
 > doc §5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -96,118 +96,54 @@
 - **D78** — Native `Mm` setup centralizes in `Mm::{from_native_spawn, fork_native}`, and `/dev/zero` memfd sizing checks `libc::off_t::try_from(aligned)` then calls `File::set_len(aligned)` with zero `unsafe` in `syscall/mem.rs` (9702ecdc)
 - **D79** — Writable `MAP_SHARED` regular-file mappings use `OvlMapHoldKind::{Persistent, Tmpfs(u64)}` via shared `make_ovl_map_hold` for native and DBT, registering `HostWriterState` when `tmpfs_dev.is_none()` and releasing on `OvlWritableMapHold::drop` (254f0694, f29e6ad7)
 
+> Full text of D80–D92: `git show f4e0c6b853eb42301ad847dd907cd4dc1ac38d83:.agents/decisions/kernel/mm.md`
+
+- **D80** — `direct_arena.rs` replaces fixed `4 × 32 GiB` slots with lazy power-of-two `PROT_NONE | MAP_NORESERVE` superblocks (`4 GiB` base, `64 KiB` guards, `mark_poisoned`, `trim_idle_superblocks()`, 39-bit `32`/`128` GiB vs 48-bit `64`/`256` GiB caps; `BTreeSet` free lists later replaced by `u16` slot bitmask in D93), gating `4 GiB - 64 KiB` `compact_layout` and elastic `ensure_arena_covers` growth (b3dfd8dd, 8351a7f3)
+- **D81** — Newborn Tier 2 admission gates on buddy headroom (`>= 25%` free, `< 16 GiB`), lock-free `ArenaActivity` drives reversible LRU `evict_direct_arena` vs permanent `demote_direct_arena` (`release_direct_arena`), cooldown-gated `try_promote_direct_arena`/`maybe_promote_direct_arena` re-promotes, and `IDLE_RECLAIM_MS` (`45 s`) or `trim_memory` reclaims sleeping owners (re-registering threads that re-enter `in_guest`) (69b27513)
+- **D82** — Lazy fork-child Tier 2 promotion converts inherited non-`memfd` `Backing::Anonymous` VMAs (`<= 64 MiB`) on demand via `try_promote_vma_for_arena`/`promote_anon_to_memfd`, mirrors `memfd` CoW borrows strictly `PROT_READ`, bounds `hint_fits` to `mmap_top` while `arena_promotable`, skips `try_retain_munmap_slab` when `has_borrowed`, and polls every `50 ms` (8e723fcd)
+- **D83** — `compact_layout` bands canonical `.so` placement in `[1.0, 3.5 GiB)` into Small (`<= 4 MiB`), Medium (`4..=32 MiB`), and Large (`> 32 MiB`) with 32 coprime probes while steering `Mm::find_free` outside the band first (honoring `STACK_GUARD_GAP` in `search_below`) (e8fab7fd)
+- **D84** — `ArenaLease` ops return typed `ArenaOpResult` with idempotent partial `ENOMEM` updates, flushing `evict_all_retained` and evicting cold sleeping VMA-holding owners (`evict_for_vma_pressure`) before demoting the faulting process and dropping `old_lease` before re-mirroring in `ensure_arena_covers` (1c1a8948)
+- **D85** — `ACTIVE_LEASES`/`has_active_arenas()` tracks active arenas, `Reread` carries `file: Option<Rc<OwnedFd>>` for `ino == 0` memfds, writable-open files skip `PrivateFile` `memfd` promotion (`no_memfd_promote`), and `reback_private_file_memfds` re-backs modified pages on writable open/truncate (5fea3e7d)
+- **D86** — Hybrid Tier 2 defers growth for `PROT_NONE` within cap, locks past-cap spaces into inherited `Mm::arena_sparse_high_va` instead of demoting, places `[vvar]`/`[vdso]` at high VA (`VDSO_TOP_DIRECT`), and allows `hint_fits` up to `DEFAULT_MMAP_TOP` while shielding `[1 GiB, 3.5 GiB)` (475d63cb, 74c92379)
+- **D87** — `SEG_POOL` carves 31 `±64 KiB`-guarded `128 MiB` Layer 2 high-VA slots per `4 GiB` `SegChunk` (`MirrorMap`/`SparseSegLease`, re-enabling `arena_prefers_memfd` outside the high-vDSO zone) and demand-mirrors `Backing::Shared` `tmpfs` pages (unmirroring via `unmap_and_unmirror` in `punch_tmpfs`) (ac68970a)
+- **D88** — `MirrorMap::ensure_mirrored_range`/`ArenaLease::ensure_mirrored_fd` skip already-covered spans and `mprotect`-upgrade shared mirrors (`mmap`ing only gaps; callers must unmirror replaced backings first), while `maybe_arm_mprotect_write_probe` arms `probe_writes` on isolated `<= EAGER_MAX` `PROT_NONE -> RW` commits and skips eager RO mirroring on non-probed writable anon commits (19cfdd87)
+- **D89** — `MirrorMap::protect_range` uses `ProtectBatch` to bridge contiguous already-matching runs up to `PROTECT_BRIDGE_MAX = 64 KiB` without crossing `PROT_NONE` holes (guarded by `sub_lo == b.contig_hi`) (e81b64de)
+- **D90** — Single-segment high-VA anonymous VMAs (`start >= win0_end`) use per-`(Mm, guest_seg)` `128 MiB` `SegMemfd`s at 1:1 offsets with lazy `UnifiedSegMap` (`PROT_NONE` `MAP_SHARED | MAP_FIXED`, pure `mprotect` mirroring, exact `non_unified: IntervalSet`, dropping `_fd` on `unmirror_all`) (1ce540eb)
+- **D91** — `Mm::hint_fits` restricts its `compact_layout` `[1 GiB, 3.5 GiB)` shield to `len >= LEAF_SPAN`, Window 0 `SegMemfd` stays reverted, and `extent_recall_and_materialize_roll_back_across_leaves` advises `MADV_NOHUGEPAGE` on `child`'s buffer (7e1ac748)
+- **D92** — Debug/`test-hooks` `Mm::break_page` (hook #2) calls `demote_direct_arena()` before poisoning `self.mmu` so soft-MMU fault injection raises `Exit::HostFault` under Tier 2 (424dafa8)
+
 ## Active (full detail)
 
 ### D18: kernel/mm covers VMA semantics and memory syscalls, with soft-MMU, OOM, CoW and host backing split out
-- **What**: kernel/mm covers address-space VMA semantics, layout, `[vvar]`/vDSO mapping, Direct Arena (`direct_arena.rs`) pooling/slab retention/demotion, Tier 3 `kernel/native` VMA/uaccess/mmap routing, memory syscalls (`syscall/mem.rs` except `process_mrelease`), FUSE `Fill`, fault order, `uaccess.rs`, file EOF/truncation/moves and maps/core-dump views (keeping `.agents/maps/kernel/mm.md` unsplit through full source-verified refresh), while the soft-MMU belongs to `kernel/mmu`, memory accounting and OOM to `kernel/oom`, fork/copy-on-write to `kernel/cow` and host backing to `kernel/hostmem`.
-- **Why**: Splitting four child modules brought `kernel/mm.md` under the single-read budget from 48,272 B (104.8%), and subsequent growth from Direct Arena, Tier 3 native integration, and `EphemeralInos` was absorbed by full source-verified refreshes in place without adding a fifth child module.
-- **Tradeoffs**: VMA mutations that settle CoW or allocate/discard host regions cross into `kernel/cow` and `kernel/hostmem`, section boundaries inside `mm.rs` live in `.agents/MODULES.md`, pre-split decisions stay here, and condensing details across `mm.rs`, `direct_arena.rs`, and `syscall/mem.rs` omits per-helper minutiae to keep the single-file map compact.
-- **Watch out**: VMA paths must preserve `kernel/cow`'s no-in-place-write rules, `kernel/hostmem`'s `RESERVED_HOST`, foreign/GPU and deferred-unmap contracts and `kernel/mmu`'s `sync` tracking, rapid Direct Arena or Tier 3 native-mm changes require targeted map refreshes, and open map bugs remain (shared-anon `mremap` regrowth, approximate `madvise`/VMA boundaries, whole-range gap failures and FUSE non-page-cache semantics).
-- **Source**: cd53f35, 44a21b7 (scope since extended by 3f3db11 and d2b1dc3; bug list since updated by 3f3db11, 1459292, 4e64e74, 400817d, 5d23297, d9e1f0c and 5760479); 36083476; 20137e4c; cf029f9a; 8a17e4a9; d053be24; 60790c14; 39e55b4b; 610d623f; 4fcd3e13; a1dc6e27
+- **What**: kernel/mm covers address-space VMA semantics, layout, `[vvar]`/vDSO mapping, Direct Arena (`direct_arena.rs`) pooling/mirroring/promotion/eviction/demotion (retained here rather than splitting `kernel/direct-arena` after `ade1d900`'s full refresh trimmed the map to `27.7 KB` / `60.2%`), Tier 3 `kernel/native` VMA/uaccess/mmap routing, memory syscalls (`syscall/mem.rs` except `process_mrelease`), FUSE `Fill`, fault order, `uaccess.rs`, file EOF/truncation/moves and maps/core-dump views, while the soft-MMU belongs to `kernel/mmu`, memory accounting and OOM to `kernel/oom`, fork/copy-on-write to `kernel/cow` and host backing to `kernel/hostmem`.
+- **Why**: Splitting four child modules brought `kernel/mm.md` under the single-read budget, and 100% of non-sweeping `direct_arena.rs` commits co-changed with `mm.rs`, making in-place deduplication against `kernel/mmu` preferable to adding a fifth child module.
+- **Tradeoffs**: Single-module Direct Arena edits read a 27.7 KB map instead of splitting mandatory two-map reads across `mm.rs` and `direct_arena.rs`, VMA mutations crossing CoW or host backing span `kernel/{cow,hostmem}`, section boundaries live in `.agents/MODULES.md`, and pre-split decisions stay here.
+- **Watch out**: VMA paths must preserve `kernel/cow`'s no-in-place-write rules, `kernel/hostmem`'s `RESERVED_HOST`/foreign/GPU/deferred-unmap contracts and `kernel/mmu`'s `sync` tracking; continued Direct Arena growth toward 75% of budget warrants revisiting a split if co-change decouples, and open map bugs remain (shared-anon `mremap` regrowth, approximate `madvise`/VMA boundaries, whole-range gap failures and FUSE non-page-cache semantics).
+- **Source**: cd53f35, 44a21b7 (scope since extended by 3f3db11 and d2b1dc3; bug list since updated by 3f3db11, 1459292, 4e64e74, 400817d, 5d23297, d9e1f0c and 5760479); 36083476; 20137e4c; cf029f9a; 8a17e4a9; d053be24; 60790c14; 39e55b4b; 610d623f; 4fcd3e13; a1dc6e27; ade1d900
 
-### D80: Buddy Direct Arena pool, 4 GiB compact layout, and elastic `ensure_arena_covers` growth
+### D93: `Superblock` uses a `u16` slot bitmask for in-place growth, raises retained slabs to `32 / 2 MiB`, and defers short-lived `execve` leases
 
-- **What**: Replace fixed `4 × 32 GiB` `CANDIDATE_BASES` slots in `direct_arena.rs` with lazy power-of-two `PROT_NONE | MAP_NORESERVE` superblocks and a buddy allocator (`orders 0..=4`, `4 GiB` base, shared `64 KiB` guards, `mark_poisoned`, `trim_idle_superblocks()`, `32`/`128` GiB caps + `128` GiB headroom floor on 39-bit vs `64`/`256` GiB on 48-bit), gate `4 GiB - 64 KiB` layout (`STACK_TOP_DIRECT`, `ET_DYN_BASE_DIRECT = 256 MiB`, `256–384 MiB` gaps, canonical `[1 GiB, 3.5 GiB)`) on `Mm::compact_layout`, and grow elastically via `Mm::ensure_arena_covers`.
-- **Why**: Fixed `32 GiB` slots capped concurrency at four processes, wasted over 90% per slot, let helpers evict foreground browsers, and demoted any `> 32 GiB` mapping (`b3dfd8dd` only patched `32 GiB` demotion fallback).
-- **Tradeoffs**: Relies on `ARENA_BASE`/`ARENA_MASK` codegen, narrows the Direct Arena canonical window to `2.5 GiB` (`1,280` 2 MiB slots), and clamps main-stack gaps to `256–384 MiB`.
-- **Watch out**: Large `.so` sets face higher probe density in `[1 GiB, 3.5 GiB)`, and concurrent Tier 2 leases increase host `vm.max_map_count` pressure without reversible admission and idle reclaim.
-- **Source**: b3dfd8dd, 8351a7f3
+- **What**: Replace `Superblock`'s `BTreeSet` free lists with `free_mask: u16` plus alignment-free `try_grow_in_place`, raise `RetainedArenaSlab` to `32 / 2 MiB` with `find_retained_by_len` and `Mm::retained_slot_for_anon_map`, clamp initial Direct Arena stack/heap reserves to `SLAB_INITIAL_RESERVE = 512 KiB` with `extend_heap_reserve`, and defer short-lived `execve` leases via `ArenaOwners::short_execs` (`ExecArenaKey`, `ExecExitStats`, `ShortExecEntry`) and `Mm::enable_direct_arena_layout_deferred`.
+- **Why**: Odd-slot `4 GiB -> 8 GiB` growth forced full arena relocation on `node`, interleaved sizes missed retained-slab reuse, and short-lived `execve`s paid two dedicated `memfd` allocations plus eager `ArenaLease` setup.
+- **Tradeoffs**: Raises per-lease `PROT_NONE` retained virtual space to `2 MiB`, adds a 64-entry per-`Kernel` `short_execs` map, and commands growing past `512 KiB` stack/heap add one extra contiguous VMA.
+- **Watch out**: Alternating short and long invocations risk false-positive deferral, mitigated by requiring `>= 2` consecutive short exits, distinguishing `busybox` applets via `exec_argv_hash`, keeping `arena_promotable = true`, and clearing the hint on promotion or any long, multithreaded, or grown run.
+- **Source**: 6926254b
 
-### D81: Reversible Direct Arena scheduling, lock-free LRU eviction, and idle reclamation
+### D94: Lightweight `Mm` native metadata covers mounts, ELF segments, partial/zero-length uaccess, coredumps, and `mlock*`
 
-- **What**: Gate newborn Tier 2 admission on buddy headroom (`>= 25%` free and `< 16 GiB` via `AcquirePolicy` / `has_newborn_headroom`), track lock-free `ArenaActivity` for reversible LRU `Mm::evict_direct_arena` vs permanent `demote_direct_arena` (sharing `release_direct_arena`), re-promote via cooldown-gated `try_promote_direct_arena`/`maybe_promote_direct_arena`, reclaim after `IDLE_RECLAIM_MS` (`45 s`) or `trim_memory` (`reclaim_all_sleeping`), and evict reversibly on pool exhaustion during `ensure_arena_covers`.
-- **Why**: FIFO eviction and permanent demotion let short-lived helpers permanently drop long-lived browsers to Tier 1 and trapped failed acquisitions on Tier 1.
-- **Tradeoffs**: Evicted/gated processes retain `direct_arena_eligible = true` (keeping slab `memfd` backing for zero-copy re-promotion), and `EVICT_MIN_IDLE_MS` (`1 s`) prevents thrashing while delaying warm contenders up to `1 s`.
-- **Watch out**: `evict_sleeping_victims` must re-register owners whose thread re-enters `in_guest` lock-free before eviction, and tuning constants (`64` exits, `200 ms` age, `1 s` idle, `45 s` reclaim) depend on monotonic clock progress.
-- **Source**: 69b27513
+- **What**: Add `NativeMapEntry::mnt`, `native_image_segs`, `native_all_locked`, zero-length short-circuits in `Mm::{read,write}`, `Mm::read_partial`, native branches in `dump_regions`/`dump_page`/`mapped_mounts`/`mapped_inos`/`maps_ino`/`resident_split`/`pagemap`, and `ACT_MLOCK_OP` plus `HDR_FLAG_MCL_FUTURE` wiring in `syscall/mem.rs` using `crate::native::SYS_MLOCK*`.
+- **Why**: Tier 3 processes lacked mount/inode tracking for busy `umount` checks, exact ELF `PT_LOAD` file-segment labels, zero-length and partial user-copy parity, coredump/smaps/pagemap/RSS hooks, and `mlock*` limit enforcement.
+- **Tradeoffs**: Avoids mirroring full shadow soft-MMU VMA trees for helper-local `mmap`s, leaving `PROCMAP_QUERY`, `PAGEMAP_SCAN`, and `MCL_FUTURE` growth (`brk`/`mremap`/stack) as tracked residuals.
+- **Watch out**: Keep `native_maps` and `native_image_segs` synchronized across `execve`, `fork_native`, `munmap`, and `mremap` so `/proc/<pid>/{maps,smaps}` and `mapped_mounts` never report stale entries.
+- **Source**: deac282a
 
-### D82: Lazy fork-child Tier 2 promotion converts `<= 64 MiB` anonymous VMAs on demand and mirrors CoW borrows RO
+### D95: Native `Mm::locked_bytes` and `Mm::size` delegate to O(1)/`/proc/<pid>/maps` helpers instead of `smaps`
 
-- **What**: Lazily convert inherited non-`memfd` `Backing::Anonymous` VMAs (`<= ANON_PROMOTE_MEMFD_MAX = 64 MiB`) on first non-borrowed access via `try_promote_vma_for_arena`/`promote_anon_to_memfd`/`collect_present_own_runs` (quiescing siblings, finishing probes, recalling lent pages, copying non-zero own pages, rolling back on OOM), extend `PrivateFile` promotion to unwritten writable copies, mirror `memfd` `Borrowed` pages strictly `PROT_READ` via `arena_mirror_borrowed_range`, bound `hint_fits` to `mmap_top` while `arena_promotable`, skip `try_retain_munmap_slab` when `has_borrowed`, and run `50 ms` `FORK_PROMOTE_TIMER_INTERVAL` checks.
-- **Why**: Promoted fork children inherit non-`memfd` anonymous VMAs and CoW borrows that would either duplicate ForkServer RAM eagerly or trap to Tier 0 if unmirrored.
-- **Tradeoffs**: Inherited non-`memfd` anonymous VMAs `> 64 MiB` stay unmirrored for own/post-CoW accesses (Tier 0 single-step; `memfd` borrowed reads still mirror RO), and promoted heaps/stacks grow via fresh `memfd` chunks.
-- **Watch out**: Promotion thresholds (`256` exits, `20 ms` CPU, `64 MiB` cap) may need tuning if workloads write heavily into inherited `> 64 MiB` non-`memfd` fork VMAs.
-- **Source**: 8e723fcd
-
-### D83: Banded `[1 GiB, 3.5 GiB)` Direct Arena canonical `.so` window and `find_free` shielding
-
-- **What**: Band `compact_layout` canonical `.so` placement into Small (`<= 4 MiB`: `[1.0, 2.0 GiB)`), Medium (`4..=32 MiB`: `[2.0, 2.5 GiB)`), and Large (`> 32 MiB`: `[2.5, 3.5 GiB)`) with `32` coprime `gcd_u64` probes, wrap-around `find_free_above`, and full-window fallback, while steering `Mm::find_free` through `[3.5 GiB, mmap_top)`, `[brk + HEAP_RESERVE, 1 GiB)`, `[GUARD_BYTES, brk_start.min(1 GiB))`, and `[4 GiB, DEFAULT_MMAP_TOP)` first (honoring `STACK_GUARD_GAP` in `search_below`).
-- **Why**: Flat hashing and top-down `find_free` spillover fragmented `[1 GiB, 3.5 GiB)` below `140 MiB` and pushed monolithic libraries (`libxul.so`, Mesa) out of canonical slots, causing `CodeGroup` evictions and `.dbt` misses.
-- **Tradeoffs**: Processes exceeding ~`1 GiB` anonymous VA (or a `> ~508 MiB` single anon mapping) grow from `4 GiB` to `8 GiB` earlier, and Tier 2 canonical VAs shifted once relative to older `.dbt` files.
-- **Watch out**: Loading `> 1 GiB` of simultaneous `> 32 MiB` libraries falls back to the full `[1.0, 3.5 GiB)` window; monitor `8 GiB` growth frequency on `1–2 GiB` anonymous workloads.
-- **Source**: e8fab7fd
-
-### D84: Typed `ArenaOpResult` relieves host `ENOMEM` pressure before demoting the faulting process
-
-- **What**: Return `ArenaOpResult::{Ok, OutOfBounds, OutOfMemory, HostError}` from `ArenaLease::{mirror_fd, protect, unmirror, evict_retained_range}` with idempotent partial updates on `ENOMEM`, flush `evict_all_retained` then evict cold sleeping owners with `host_vma_count() > 0` (`evict_for_vma_pressure`) via `arena_op_with_relief_parts`/`Mm::arena_op_or_demote`, drop `old_lease` before re-mirroring in `ensure_arena_covers`, and add `#[cfg(test)]` `INJECT_ENOMEM_COUNT`.
-- **Why**: Host `vm.max_map_count` `ENOMEM` caused silent `mirror_fd` Tier 0 trap storms or abrupt demotion on `protect`/`unmirror`, and keeping `old_lease` live during growth transiently doubled host VMAs.
-- **Tradeoffs**: Retries only on host `ENOMEM` (zero success-path cost) and permanently demotes only the faulting process when `ENOMEM` persists after exhausting sleeping victims.
-- **Watch out**: If every peer is actively `in_guest` during a host VMA spike, the faulting process demotes permanently to Tier 1 rather than retrying promotion later.
-- **Source**: 1c1a8948
-
-### D85: `PrivateFile` `memfd` compatibility preserves `Reread.file` and re-backs on writable opens
-
-- **What**: Add `ACTIVE_LEASES`/`has_active_arenas()` in `direct_arena.rs`, carry `file: Option<Rc<OwnedFd>>` on `Reread` for `ino == 0` memfds, skip `memfd` promotion (`Vma::no_memfd_promote`, `allow_private_memfd`) when open for writing, and run `Mm::reback_private_file_memfds` (gated by `SAW_PRIVATE_FILE_MEMFD` and `has_private_file_memfds`) on writable open/truncate to copy only modified pages into fresh host `MAP_PRIVATE` backing and unmirror.
-- **Why**: `MADV_DONTNEED` zeroed `memfd_create` private mappings when `Reread` only reopened store inodes, and detached `PrivateFile` `memfd`s hid subsequent file writes from clean pages (`reflink.c` `private_mapping`, `mremap(MREMAP_DONTUNMAP)`).
-- **Tradeoffs**: Simultaneously writable-opened and privately-writable-mapped files fall back to soft-MMU/Tier 0 for that VMA, and `reback_private_file_memfds` scans pages once up to `page_up(contents_len).min(v.len)`.
-- **Watch out**: External host writes outside guest `open`/`truncate` are not intercepted, and direct `Mm::map` unit tests still default to `allow_private_memfd = true`.
-- **Source**: 5fea3e7d
-
-### D86: Hybrid Tier 2 locks past-cap spaces into `arena_sparse_high_va` with high-VA `[vvar]`/`[vdso]`
-
-- **What**: Skip premature growth for `PROT_NONE` within cap (growing in `set_protection` only on `max_accessible_end`), lock past-cap spaces into `Mm::arena_sparse_high_va` (inherited across `Mm::fork`) in `check_arena_reserved_end`/`ensure_arena_covers` instead of demoting, place `[vvar]`/`[vdso]` at high VA (`VDSO_TOP_DIRECT`, `find_high_vdso_base`, exempted in `insert_vma`), and allow `hint_fits` up to `DEFAULT_MMAP_TOP` when `arena_sparse_high_va` holds while shielding `[1 GiB, 3.5 GiB)`.
-- **Why**: PartitionAlloc's `~48 GiB` GigaCage and V8's `1 TiB` sandbox exceeded `max_arena_size() - GUARD_BYTES`, forcing Chromium and VS Code through wasted arena growths or permanent Tier 1 demotion.
-- **Tradeoffs**: Sparse high-VA spaces cap Window 0 at `4 GiB` (or pre-lock size) and rely on Layer 1 Soft-TLB or Layer 2 sparse segments above Window 0.
-- **Watch out**: A transient single high-VA VMA past `max_arena_size()` locks Window 0 permanently at its current size and relies on Layer 2 segments for active high-VA regions.
-- **Source**: 475d63cb, 74c92379
-
-### D87: Layer 2 sparse `128 MiB` high-VA segments (`SegPool`) and zero-copy `Backing::Shared` `tmpfs` mirroring
-
-- **What**: Carve `31` `±64 KiB`-guarded `128 MiB` slots per `4 GiB` `SegChunk` in `SEG_POOL` with `MirrorMap`/`SparseSegLease`, re-enable `arena_prefers_memfd = direct_arena_eligible && !is_high_vdso_zone(start)` with eager/demand attachment, sticky collision handling, dead-slot reclamation, and per-segment detach (`detach_sparse_segments_in_range`), and demand-mirror present `Backing::Shared` `tmpfs` pages (unmirroring via `unmap_and_unmirror` in `punch_tmpfs`).
-- **Why**: High-VA PartitionAlloc/V8 heaps needed demand hardware-MMU windows without exhausting 39-bit host VA or demoting whole processes, and Wayland SHM / Mojo `tmpfs` buffers hit a `56.9M`-trap `SIGSEGV + Tier 0` cliff.
-- **Tradeoffs**: High-VA `memfd` backing raises host VMA counts (mitigated by slab scaling, D90 `SegMemfd`, and `trim_memory`), while `Backing::Shared` `tmpfs` preserves `v.eager_len() == 0`, per-page quota, and `PrivateFile` `tmpfs` exclusion.
-- **Watch out**: Monitor `vm.max_map_count` on 39-bit Android under heavy browser loads and keep `punch_tmpfs`/`clip_file_mappings` unmirroring every revoked shared `tmpfs` page.
-- **Source**: ac68970a
-
-### D88: Incremental `ensure_mirrored_fd` gap mapping and `mprotect(PROT_NONE -> RW)` write-probe arming
-
-- **What**: Add `MirrorMap::ensure_mirrored_range` and `ArenaLease::ensure_mirrored_fd` (with `FdMirror`) to skip spans satisfying `(old_hp & hp) == hp`, upgrade `shared` mirrors via `mprotect` (`map_gap` fallback on `HostError`), and `mmap` only gaps, while arming `probe_writes` on isolated `<= EAGER_MAX` `mprotect(PROT_NONE -> RW)` commits via `maybe_arm_mprotect_write_probe` and skipping eager RO mirroring (`skip_eager_ro_anon`) for non-probed writable anon commits.
-- **Why**: Unconditional `mirror_fd` on `Backing::Shared` `tmpfs` faults caused `54,725` `O(N^2)` `mmap(MAP_FIXED)` calls on VS Code, and keeping `mprotect(PROT_NONE -> RW)` read-only caused `18,908` first-write `SIGSEGV` traps.
-- **Tradeoffs**: Non-probed writable anon commits mirror on first access, and `ensure_mirrored_fd` requires callers to unmirror any replaced `(fd, offset)` backing first.
-- **Watch out**: Every backing-replacement path (`back_reserved`, `unshare`, `reback_private_file_memfds`, `promote_anon_to_memfd`, `materialize_range`, `extend_down`, `repossess`) must call `arena_unmirror` before `ensure_mirrored_fd` so stale host mirrors never survive.
-- **Source**: 19cfdd87
-
-### D89: `MirrorMap::protect_range` bridges `<= 64 KiB` already-matching gaps via `ProtectBatch`
-
-- **What**: Batch contiguous mirrored runs in `MirrorMap::protect_range` with `ProtectBatch` to merge host `mprotect` syscalls across contiguous already-`hp` spans up to `PROTECT_BRIDGE_MAX = 64 KiB`, trimming leading/trailing unchanged spans without crossing holes.
-- **Why**: Sparse CoW upgrades split host `mprotect` syscalls around small already-matching intervals, inflating syscall counts and blocking Linux host VMA merging.
-- **Tradeoffs**: Bridged `mprotect` calls re-touch up to `64 KiB` of already-matching PTEs to collapse syscalls and enable host VMA merging.
-- **Watch out**: Merging must stay guarded by `sub_lo == b.contig_hi` so bridged spans never expose `PROT_NONE` holes.
-- **Source**: e81b64de
-
-### D90: Per-`128 MiB` `SegMemfd` and lazy `UnifiedSegMap` unify Layer 2 mirroring via pure `mprotect`
-
-- **What**: Back single-segment high-VA anonymous VMAs (`start >= win0_end`) with per-`(Mm, guest_seg)` `128 MiB` `SegMemfd`s at 1:1 offsets (`arena_vma_fd` requiring `guest_seg == seg_tag && fd_off == seg_rel`), lazily bind `UnifiedSegMap` over `[host_base, host_base + 128 MiB)` with one `PROT_NONE` `MAP_SHARED | MAP_FIXED` `mmap` when `mirrored` is empty, mirror/unmirror via pure `host_mprotect_checked`, track external/CoW/`mremap`-shifted overwrites in `non_unified: IntervalSet`, share `MirrorMap::unmirror_with`, and drop `_fd` on `unmirror_all`.
-- **Why**: Distinct per-commit slab offsets and dedicated memfds fragmented VS Code sparse segments into `9,513` unmergeable host VMAs and `22,242` `mmap(MAP_FIXED)` calls (`128.2 ms` BKL).
-- **Tradeoffs**: Each active sparse segment adds one `128 MiB` lazy `MAP_SHARED` host mapping (`0 B` untouched RSS; global cap `256` on 39-bit / `1024` on 48-bit), and segments whose first mirror is external defer binding until `mirrored` empties.
-- **Watch out**: Keep `UnifiedSegMap::non_unified` exact across every external `mmap`, `unmirror_rel`, and `unmirror_all` so stale mappings or pinned external fds never leak.
-- **Source**: 1ce540eb
-
-### D91: `Mm::hint_fits` shields `[1 GiB, 3.5 GiB)` only for `>= 2 MiB` hints and keeps Window 0 `SegMemfd` reverted
-
-- **What**: Scope `Mm::hint_fits`'s `[1 GiB, 3.5 GiB)` shield under `compact_layout` (`475d63cb`) to `len >= LEAF_SPAN`, keep Window 0 `SegMemfd` reverted, and advise `MADV_NOHUGEPAGE` on `child`'s buffer in `extent_recall_and_materialize_roll_back_across_leaves`.
-- **Why**: Shielding `< 2 MiB` hints broke LTP `remap_file_pages02`'s 4 KiB `0x4800_0000` hint, Window 0 `SegMemfd` regressed fork+exec `7%–13%` for `< 4%` VMA gain, and host `THP=[always]` collapsed the rollback test buffer into a 2 MiB hugepage.
-- **Tradeoffs**: `< 2 MiB` non-fixed advisory hints inside `[1 GiB, 3.5 GiB)` remain permitted on `compact_layout`, and Window 0 stays on slab-pooled `memfd`s.
-- **Watch out**: A `< 2 MiB` hint overlapping a future `.so` canonical slot could trigger a single-range `CodeGroup` demotion (verified zero evictions on Chromium/VS Code).
-- **Source**: 7e1ac748
-
-### D92: `Mm::break_page` test hook #2 demotes active Direct Arena before soft-MMU fault injection
-
-- **What**: Call `self.demote_direct_arena()` inside `#[cfg(any(debug_assertions, feature = "test-hooks"))]` `Mm::break_page` so subsequent accesses fault through the poisoned soft-MMU PTE instead of hitting Window 0 arena mirrors.
-- **Why**: Under Tier 2 Direct Arena, `Mm::break_page` poisoned only `self.mmu`, causing Android `bugsKillOnlyTheGuestProcess` to bypass the poisoned PTE and exit `4` instead of raising `Exit::HostFault` (`-SIGSEGV`).
-- **Tradeoffs**: Adds zero production overhead while testing soft-MMU fault containment (Tier 2 arena `SIGSEGV` isolation under ART `libsigchain` is covered by `tier2FaultIsolationUnderArtLibsigchain`).
-- **Watch out**: Active only in debug/`test-hooks` builds; testing hook #2 while staying inside Direct Arena mode would need a separate arena-side fault hook.
-- **Source**: 424dafa8
+- **What**: Route native `Mm::locked_bytes` to `crate::native::proc_locked_bytes(pid, self)` and native `Mm::size` to `crate::native::proc_maps_size(pid)` in `core/kernel/src/mm.rs`.
+- **Why**: Full `/proc/<host_pid>/smaps` page-table walks on every native `locked_bytes` and `size` query stalled callers under the BKL.
+- **Tradeoffs**: `Mm::locked_bytes` still falls back to `parse_proc_smaps` whenever `native_all_locked` is true and host `VmLck > 0`.
+- **Watch out**: `proc_maps_size` depends on `/proc/<host_pid>/maps` excising `SIGRET_STUB_VA` using `host_page_size()`.
+- **Source**: fc315e4f
 
 ## Superseded
 
@@ -234,3 +170,4 @@
 - ~~Fixed `4 × 32 GiB` `CANDIDATE_BASES` `ArenaPool`, `32 GiB` initial Direct Arena layout, and `mmap_top < DEFAULT_MMAP_TOP` bottom-up fallback (b3dfd8dd)~~ → replaced by **D80** in 8351a7f3 (2026-12-27)
 - ~~Immediate past-cap `PROT_NONE` permanent demotion to Tier 1 (475d63cb in part)~~ → replaced by **D86** in 74c92379 (2026-12-28)
 - ~~Excluding out-of-Window-0 anonymous VMAs from `arena_prefers_memfd` (D86 in part, 74c92379)~~ → replaced by **D87** in ac68970a (2026-12-28)
+- ~~`Superblock` `BTreeSet` buddy free lists in `ArenaPool` (D80 in part, 8351a7f3)~~ → replaced by **D93** in 6926254b (2026-12-29, no SUPERSEDES declared)

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/native"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 
 ## Active
 
@@ -93,3 +93,72 @@
 - **Tradeoffs**: Overrides the `9472 B` figure from the map-refresh prompt so the architecture map reflects authoritative compile-time invariants.
 - **Watch out**: Any future change to `NativeSlot`'s `4096 B` inline input/output staging buffers must update both `protocol.h` assertions and `.agents/maps/kernel/native.md`.
 - **Source**: a1dc6e27
+
+### D12: Read-only `MAP_SHARED` `memfd` maps enforce `MAP_FD_FLAG_NO_WRITE` and non-`CLONE_VM` `clone` forwards stack/TLS
+
+- **What**: Tag write-sealed and Android read-only `MAP_SHARED` `memfd` mappings with `MAP_FD_FLAG_NO_WRITE` (`VA_FLAG_NO_WRITE` and `g_no_write_va_overflow` in `guest.c`, preserved across `mremap` and blocking `mprotect(PROT_WRITE)` with `-EACCES`) so `dup_for_map` uses `F_DUPFD_CLOEXEC` without `/proc/self/fd` reopens, and forward non-zero `child_stack`/`CLONE_SETTLS` on non-`CLONE_VM` `clone()` via `FORK_RESUME_SET_{SP,TLS}` in `RPC_FORK_DONE`'s `ACT_RESUME` reply.
+- **Why**: Android SELinux `untrusted_app` denies `{ open }` on `memfd_file` during `/proc/self/fd` `O_RDONLY` reopens (breaking Wayland keymaps and Firefox SHM), and dropping `child_stack`/`CLONE_SETTLS` on fork-style `clone()` crashed Firefox sandboxed children with `SIGSEGV`.
+- **Tradeoffs**: Unsealed read-only `MAP_SHARED` `memfd`s on Android rely on helper `TrackedVa` enforcement (failing closed on `TRACKED_VA_CAP = 4096` overflow via `g_no_write_va_overflow`) rather than a kernel `O_RDONLY` file description, while reusing existing `MAP_SHARED` tracking slots.
+- **Watch out**: Any future helper path that changes mapping protections outside `handle_mprotect`/`handle_mremap` must enforce `VA_FLAG_NO_WRITE`, and `MAP_FD_FLAG_NO_WRITE`/`FORK_RESUME_SET_{SP,TLS}` bits must stay synchronized between `protocol.h` and `native.rs`.
+- **Source**: 7984a6c4
+
+### D13: Native `< 256 GiB` VA allocation lowers `MMAP_FLOOR` to `32 GiB`, emulates `VA_FLAG_FILE_ANON` `MREMAP_DONTUNMAP`, and shares boot `PT_LOAD` segments
+
+- **What**: Lower `MMAP_FLOOR` to `32 GiB` with two-sided `g_free_va` coalescing, largest-entry retention, natural power-of-2 alignment (raised from `16 GiB` to `32 GiB` in D17), and `scan_proc_self_maps_locked` free-gap fallback, emulate file-backed `MREMAP_DONTUNMAP` on non-Fast-SVC `VA_FLAG_FILE_ANON` mappings, and share isolated unpatched boot `PT_LOAD` segments via `BOOT_MAP_FLAG_{DIRECT,EXEC_MEMFD}` (`EXEC_CACHE_MAX_SEG_BYTES = 384 MiB`, falling back to `pread_all` if SELinux denies `memfd PROT_EXEC`).
+- **Why**: Chromium and Electron/VS Code hit Oilpan `CagedHeap` `-ENOMEM`, V8 `mremap(MREMAP_DONTUNMAP)` `SIGTRAP` on anonymous-backed `.text`, and Android `lmkd` kills from duplicated 200+ MiB private anonymous `PT_LOAD` copies.
+- **Tradeoffs**: Lowers the `brk` ceiling from `64 GiB` to `32 GiB`, raises the single-segment `ExecMemfdCache` limit from `64 MiB` to `384 MiB` within the `512 MiB` global cap, and copies `VA_FLAG_FILE_ANON` pages into anonymous memory on `MREMAP_DONTUNMAP`.
+- **Watch out**: Keep `NATIVE_MMAP_FLOOR` and `BOOT_MAP_FLAG_{DIRECT,EXEC_MEMFD}` aligned between `protocol.h` and `native.rs`, and keep `VA_FLAG_FILE_ANON` duplication rejecting Fast-SVC-patched segments (`overlaps_fast_island_seg_locked`).
+- **Source**: 101115cf
+
+### D14: Blocking helper-local syscalls use `interruptible_syscall6` with `NATIVE_KICK_BIT` polling, and `mincore`/`msync` run locally
+
+- **What**: Route blocking local syscalls through `interruptible_syscall6` (`interruptible_sc_{start,svc,kicked}` checking `tctx->pending_kick` at offset `16`) with `sigusr2_handler` redirection to `LOCAL_SC_KICKED`, drain pre-entry/pre-syscall kicks (`clone_child_entry`, `drain_pre_syscall_kick`), poll `wait_slot_req` every `2 ms` with `kick_thread` re-delivery while `native_kick_pending()` is latched (bypassing `try_fast_native_rpc`), and serve `mincore`/`msync` directly in the helper via `validate_guest_mem_range`.
+- **Why**: `SIGUSR2` arriving inside helper code or before `host_tid` publication could leave threads sleeping indefinitely in local `futex`/`nanosleep`, and `mincore` falling through to Tier 3's empty `Mm` VMA table broke Mesa EGL Wayland probes.
+- **Tradeoffs**: Adds a compact assembly trampoline, a PC-range check in `sigusr2_handler`, and a `2 ms` poll timer only while a kick is latched, keeping uncontended blocking `futex`/`nanosleep` RPC-free.
+- **Watch out**: `interruptible_syscall6` hardcodes `offsetof(struct ThreadCtx, pending_kick) == 16` (guarded by `_Static_assert`), and every future blocking helper-local syscall must use `interruptible_syscall6` instead of raw `sc6`.
+- **Source**: c3f36461
+
+### D15: Platform `DEFAULT_MAX_NATIVE_PROCS`, `HDR_FLAG_*` routing, `ACT_MLOCK_OP`, altstack teardown barriers, and procfs/CPU helpers complete Gate 1/2 parity
+
+- **What**: Split `DEFAULT_MAX_NATIVE_PROCS` (`16` Android / `2048` Linux) with idempotent `release_proc_slot`, add `exit_thread_releasing_slot` and non-private `CLONE_CHILD_CLEARTID` `FUTEX_WAIT` altstack barriers, enforce single-owner `clear_child_tid` zeroing in `prepare_exit`, add `HDR_FLAG_*` routing (with `kick_idle_threads` on `0 -> 1` transitions), `ACT_MLOCK_OP` (with `scan_proc_self_maps_locked` non-`PROT_NONE` fallback), `execute_clone_thread_sync`, `helper_thread_cpu_ns`, `vm_{read,write}_force`/`vm_read_partial`, and `/proc/<host_pid>/{maps,smaps,pagemap}` helpers.
+- **Why**: Gate 1/2 differential and stress suites exposed `ACTIVE_PROCS` exhaustion and release races, altstack-reuse faults, `clear_child_tid` double-zero `SIGSEGV`s, missed mode transitions, and missing `mlock*`, CPU, procfs, and coredump parity.
+- **Tradeoffs**: Reads host `/proc/<host_pid>/{smaps,maps,pagemap,mem,task/*/stat}` on procfs/rusage/coredump paths and leaves soft-MMU-only features (`TmpfsMapping` quotas, FUSE `mmap`, `PTRACE_SINGLESTEP`) documented as known residuals.
+- **Watch out**: Every `0 -> 1` `HDR_FLAG_*` transition that shifts syscalls from local to kernel must kick idle helper threads, and `MlockRangeCtx` must stay aligned with Linux `mlock` vs `MLOCK_ONFAULT` semantics.
+- **Source**: deac282a
+
+### D16: Fast-SVC auto-disables for guest binary translators and advisory `mmap` hints avoid `[32 GiB, 192 GiB)`
+
+- **What**: Auto-disable Fast-SVC in `fast_svc_enabled(envp, exe_path)` for guest binary translators (`is_binary_translator_exe`: Valgrind tools and `qemu-aarch64*`) while gating `ACT_MAP_FD`'s anon-copy rewrite path on `g_fast_svc_enabled`, and protect `[32 GiB, 192 GiB)` (`NATIVE_LARGE_CAGE_TOP`) from advisory `mmap` hints via `should_ignore_advisory_hint` (widened from `< 64 MiB` small-only hints to all non-`MAP_GROWSDOWN` overlapping hints in D17).
+- **Why**: Valgrind's LibVEX crashed (`exit 139`) when Fast-SVC patched client `ld-linux-aarch64.so.1` into hidden islands, and V8's random `GetRandomMmapAddr()` advisory hints fragmented `[32 GiB, 220 GiB)` until parallel Node.js 24 Wasm workers hit `-ENOMEM`.
+- **Tradeoffs**: Binary translators pay `seccomp-bpf` `SIGSYS` trap overhead instead of Fast-SVC trampolines, and non-`MAP_GROWSDOWN` advisory hints in `[32 GiB, 192 GiB)` pack top-down rather than landing at the requested hint while `MAP_FIXED`/`MAP_FIXED_NOREPLACE` remain honored.
+- **Watch out**: Guest binary translators outside the Valgrind/`qemu-aarch64*` matcher would still hit Fast-SVC rewriting if they decode mapped libc/linker instructions directly, and guests expecting advisory hints in `[32 GiB, 192 GiB)` receive packed addresses above `192 GiB`.
+- **Source**: d07969e0
+
+### D17: Hot procfs queries use O(1) `/proc/<host_pid>/status` and `/maps`, multi-threaded RPC spin drops to `5–8 us`, and VA cages use `32 GiB` alignment plus a `>= 4 GiB` cursor
+
+- **What**: Replace hot BKL `/proc/<host_pid>/smaps` walks with pure-tested `/proc/<host_pid>/status` and single-pass `/proc/<host_pid>/maps` helpers (`parse_host_status_kb`, `proc_rss*_pages`, `proc_locked_bytes`, `proc_maps_*`), cut multi-threaded RPC spins to `5 us` host / `8 us` guest (`5 us` on sleep/blocking futex), add local `PR_SET_VMA_ANON_NAME` and short relative `nanosleep` (`<= 1 ms`, `rem == NULL`), fix `& g_page_mask`, raise `preferred_mmap_align` to `32 GiB`, widen `should_ignore_advisory_hint` to all non-`MAP_GROWSDOWN` hints overlapping `[32 GiB, 192 GiB)`, and add `g_large_mmap_cursor` (`>= 4 GiB` downward from `192 GiB`) with best-fit `alloc_free_va_locked`.
+- **Why**: Gate 4 profiling exposed 15–18 ms BKL stalls from `smaps` walks during status polling, 40 us multi-threaded spin contention and Go `PR_SET_VMA`/`nanosleep` RPC overhead, an inverted `& ~g_page_mask` gap check, and intermittent VS Code Oilpan `CagedHeap` OOMs from `16 GiB` alignment capping and `>= 64 MiB` advisory-hint fragmentation.
+- **Tradeoffs**: O(1) `/proc/<host_pid>/status` RSS includes the helper's own ~1.3 MiB footprint (`libappine_native_guest.so` + `NativeShm`), and all non-`MAP_GROWSDOWN` advisory hints overlapping `[32 GiB, 192 GiB)` are ignored in favor of dense top-down packing.
+- **Watch out**: Initialize `g_large_mmap_cursor` alongside `g_mmap_cursor` on boot and exec, and preserve `proc_locked_bytes`'s `parse_proc_smaps` fallback when `native_all_locked && vm_lck_kb > 0` so `mlockall` never charges helper mappings `>= 256 GiB`.
+- **Source**: fc315e4f
+
+### D18: `execute_fork` permits bounded transient burst headroom above `max_procs` and mirrors the `--zygote` PID atomically
+
+- **What**: Keep steady-state `reserve_for_exec` capped at `max_procs` (falling back to DBT) while allowing `execute_fork` transient burst headroom (`cap + cap.clamp(4, 10)`, capped at `ANDROID_FORK_BURST_CEILING = 26` on Android for `cap <= 26`) with up to `250 ms` off-BKL backoff in `ProcReservation::try_acquire_for_fork`, and expose the active `--zygote` PID via a lock-free `AtomicI32` for BKL-side OOM accounting.
+- **Why**: Enforcing steady-state Android `DEFAULT_MAX_NATIVE_PROCS = 16` on `execute_fork` made already-native processes fail `fork()` with `-EAGAIN` under saturation, breaking `fork+execve` workloads before `execve` could fall back to DBT.
+- **Tradeoffs**: Sustained non-`execve` fork storms can still return `-EAGAIN` after `250 ms` once all `26` Android burst slots fill, and up to `26` helpers plus `--zygote` and `logcat` (`28` child OS processes) can exist transiently on Android.
+- **Watch out**: If other apps on a device hold 5+ phantom processes during a peak 10-slot burst, global `max_phantom_processes = 32` can tighten, so keep burst headroom bounded below `ANDROID_FORK_BURST_CEILING`.
+- **Source**: 99145b23
+
+### D19: `wait_slot_req` skips busy-spinning on idle `ETIMEDOUT` and backs off `idle_wait_ms` from `200 ms` to `2 s`
+
+- **What**: Detect `ETIMEDOUT` in `wait_slot_req` when `!need_fast_poll`, skip the `CNTVCT_EL0` spin loop on idle timeouts, and double `idle_wait_ms` from `200 ms` up to `2 s`, resetting to `200 ms` and `5 us` post-wake spin on any non-timeout wakeup or fast-poll condition.
+- **Why**: Physical SM-S9110 power profiling showed steady-state 5 Hz per-thread timer wakeups and `5 us` post-timeout busy-spins on idle helper threads inflated Tier 3 idle CPU and context-switch rates.
+- **Tradeoffs**: External `SIGKILL` of a long-idle helper process can take up to `2 s` instead of `200 ms` to be noticed by `wait_slot_req`, while active, newly cloned, and kicked threads retain `2 ms`/`200 ms` responsiveness.
+- **Watch out**: Keep `need_fast_poll` (`host_tid == 0` or `native_kick_pending()`) bypassing backoff so thread startup and async signal kicks never stall.
+- **Source**: 71622d60
+
+## Superseded
+
+- ~~`16 GiB` preferred alignment cap in `preferred_mmap_align` (D13 in part, 101115cf)~~ → replaced by **D17** in fc315e4f (2026-12-30)
+- ~~Small-only (`< 64 MiB`) advisory-hint filtering inside `[32 GiB, 192 GiB)` (`NATIVE_SMALL_HINT_THRESH`; D16 in part, d07969e0)~~ → replaced by **D17** in fc315e4f (2026-12-30)

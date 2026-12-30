@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/ptrace"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-31 (HEAD = 71622d60)
 >
 > Decisions on kernel/ptrace made before it was split from kernel/signal keep their `kernel/signal` tags and live in `.agents/decisions/kernel/signal.md`: D5, D6, D12, the ptrace half of D14, D17, D20 and D26.
 
@@ -47,6 +47,14 @@
 - **Tradeoffs**: Releasing the BKL for a cold FUSE page fill inside `retry_user_pages` can expose concurrent queue updates on subsequent entries, matching Linux dropping `siglock` around `copy_siginfo_to_user`.
 - **Watch out**: Keep checked arithmetic on `data + copied * 128` and keep `SigInfo::encode` and `ptrace_check_attach` stop checks (`t.stopped()`) synchronized with `peeksiginfo`.
 - **Source**: 5872f977, 8a839900
+
+### D6: `PTRACE_TRACEME` and `PTRACE_ATTACH`/`SEIZE` disable Tier 3 helper-local syscalls
+
+- **What**: Call `disable_local_syscalls()` on the current thread's `NativeThread` in `traceme` and through `group.borrow().native_proc` in `attach` so traced Tier 3 helpers route all guest syscalls to `core/kernel`.
+- **Why**: Mid-run tracing of a live Tier 3 helper must intercept every guest syscall without borrowing another thread's `Task::native`.
+- **Tradeoffs**: Enables syscall and event tracing on live native helpers while hardware single-step and watchpoints remain tracked residuals.
+- **Watch out**: None known.
+- **Source**: deac282a
 
 ## Superseded
 

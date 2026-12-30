@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness"`
 >
-> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D8 were seeded by hand from the design doc §13.3
+> Last distilled: 2026-12-31 (HEAD = 71622d60). D1–D8 were seeded by hand from the design doc §13.3
 > and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Constraint index (compressed active decisions)
@@ -74,11 +74,11 @@
 - **Source**: 16ac7a2 (list since updated by 1f93e3d, 1459292 and ce8a9ce; bug list by 5d23297, 7c5e636, dcacfb6, 6d9a9e8, f5c09f7, d9e1f0c, 300d384 and ca8c583); 8a17e4a9; d053be24; 60790c14; 39e55b4b, 095afd47, 5980ca1d
 
 ### D24: CI is split into quick checks, the Android build and nightly full tests
-- **What**: ci.yml runs fmt, clippy and cargo test on pushes/PRs outside docs, `.agents`, Markdown or `android/`; android.yml runs on Android/core/script changes or manually; full.yml runs nightly at 02:00 China time (when develop had a commit in 25 hours), on pushes to master and manually, split into `build` (builds release `appine-run` as a 7-day `overwrite: true` artifact and populates Starnix/gVisor caches), parallel `checks` (network `--test rootfs`, extended lockstep, clang engine/lockstep, plus Wayland suites in D49) and a 20-job `fail-fast: false` single-lane `difftest` matrix (`tier: [1, 2]` across ten shards running `scripts/difftest -t <tier> -R`, D38, with `gvisor-fs-devices` covering filesystem and device groups and cache conditions derived from `matrix.shard`); quick workflows cancel superseded runs and the performance probe is dropped.
-- **Why**: Frequent pushes waited 16–30+ minutes for rarely changing suites, running all differential groups serially took ~35 minutes and forced full re-runs on one intermittent failure, dropping the `_programs` suffix on CLI integration targets required updating `full.yml` to `--test rootfs`, and Tier 1-only sharding left Tier 2 without automated full differential regression coverage.
-- **Tradeoffs**: Differential regressions surface nightly unless run locally/manually, sharding across Tier 1 and Tier 2 doubles `ubuntu-24.04-arm` `difftest` jobs from 10 to 20 (each shard initializes its own Alpine store in ~20 s) and passes `appine-run` via a 7-day artifact, nightly runs use master's copy of `full.yml` until merged, and Tier 1's Neoverse N2 overhead is no longer logged in CI.
-- **Watch out**: Scheduled runs read `master`'s `full.yml` until merged (`workflow_dispatch --ref <branch>` uses the branch copy), GitHub Actions concurrency limits may queue part of the 20-job matrix on busy runs, keeping `full.yml` synchronized with `hosts/cli/tests/` target names is required to avoid breaking `checks`, `Re-run failed jobs` fails after the 7-day `appine-run` artifact expires, unbalanced `core-1`/`core-2` slices can skew shard time, CI's newer kernel differs from colima 6.8 (D36), and Android build inputs outside path filters go unbuilt.
-- **Source**: 0202f1e, 48dce39; ba6200f (D36); 4083007 (`-R` and manual runs' branch); 36083476; 20137e4c; d053be24; 39e55b4b; 2e6c1894, 231480cb, 47231a42, c12367ff, 5fea3e7d
+- **What**: ci.yml runs fmt, clippy and cargo test on pushes/PRs outside docs, `.agents`, Markdown or `android/`; android.yml runs on Android/core/script changes or manually; full.yml runs nightly at 02:00 China time (when develop had a commit in 25 hours), on pushes to master and manually, split into `build` (builds release `appine-run` and `libappine_native_guest.so` via `scripts/build-native-guest` as a 7-day `overwrite: true` artifact and populates Starnix/gVisor caches), parallel `checks` (network `--test rootfs`, extended lockstep, clang engine/lockstep and `scripts/build-native-guest` ELF verification, plus Wayland suites in D49) and a 30-job `fail-fast: false` single-lane `difftest` matrix (`tier: [1, 2, 3]` across ten shards running `scripts/difftest -t <tier> -R`, D38, with optional `workflow_dispatch` `native_exec` input, `gvisor-fs-devices` covering filesystem and device groups, and cache conditions derived from `matrix.shard`); quick workflows cancel superseded runs and the performance probe is dropped.
+- **Why**: Frequent pushes waited 16–30+ minutes for rarely changing suites, running all differential groups serially took ~35 minutes and forced full re-runs on one intermittent failure, dropping the `_programs` suffix on CLI integration targets required updating `full.yml` to `--test rootfs`, and Tier 1+2-only sharding left Tier 3 without automated full differential regression coverage.
+- **Tradeoffs**: Differential regressions surface nightly unless run locally/manually, sharding across Tiers 1–3 expands `ubuntu-24.04-arm` `difftest` jobs from 20 to 30 (~50% more nightly arm64 runner minutes, with each shard initializing its own Alpine store in ~20 s) and passes `appine-run` and `libappine_native_guest.so` via a 7-day artifact, nightly runs use master's copy of `full.yml` until merged, and Tier 1's Neoverse N2 overhead is no longer logged in CI.
+- **Watch out**: Scheduled runs read `master`'s `full.yml` until merged (`workflow_dispatch --ref <branch>` uses the branch copy), GitHub Actions concurrency limits may queue part of the 30-job matrix on busy runs, keeping `full.yml` synchronized with `hosts/cli/tests/` target names is required to avoid breaking `checks`, `Re-run failed jobs` fails after the 7-day `appine-run` artifact expires, unbalanced `core-1`/`core-2` slices can skew shard time, CI's newer kernel differs from colima 6.8 (D36), and Android build inputs outside path filters go unbuilt.
+- **Source**: 0202f1e, 48dce39; ba6200f (D36); 4083007 (`-R` and manual runs' branch); 36083476; 20137e4c; d053be24; 39e55b4b; 2e6c1894, 231480cb, 47231a42, c12367ff, 5fea3e7d, 53c44809
 
 ### D37: CI saves the suite caches by themselves and uploads the differential tests' diagnostics
 - **What**: full.yml restores and saves each suite cache right around its build in `build`, restores only the needed suite cache per `difftest` shard (derived from `matrix.shard`), samples `vmstat` every 10 s during differential tests (stopped by a trap), and uploads `*.appine.err`, `failed/` outputs and `vmstat.log` as `difftest-t<tier>-<shard>-attempt-<run_attempt>` regardless of outcome before removing the store (having removed the temporary `sy-sample.log` and `strace`/`gdb` probes after the CI livelock fix in 23e3b01e).
@@ -105,11 +105,11 @@
 
 ### D48: `README.md` publishes an 8-workload dual-reference performance table backed by `docs/proot-benchmark.md`
 
-- **What**: Rerun the full `scripts/bench-proot` suite and `appine-bench` on `cde1581f` to refresh `docs/proot-benchmark.md`, and publish an 8-workload Native (1.0x) vs Appine Tier 1 vs PRoot (`seccomp`, `-l`) summary table in `README.md` with warm-session and mobile-device caveats.
-- **Why**: Presenting Appine's architecture trade-offs in `README.md` required current post-optimization dual-reference measurements rather than stale `2026-11-30` numbers.
-- **Tradeoffs**: Published numbers come from an Apple Silicon ARM64 Linux VM rather than a physical Android phone and will drift unless refreshed after major performance changes.
+- **What**: Publish an 8-workload Native (1.0x) vs. Appine Tier 1, Appine Tier 2 (Direct Arena), and PRoot 5.4.0 (`seccomp`, `-l`) summary table in `README.md` backed by clean `scripts/bench-proot --tier2` runs in `docs/proot-benchmark.md` (with warm-session and mobile-core caveats), and document `--tier2` usage in `docs/development.md`.
+- **Why**: Presenting Appine's current architecture trade-offs in `README.md`, `docs/proot-benchmark.md`, and `docs/development.md` required verified Tier 1 + Tier 2 Direct Arena comparisons rather than earlier Tier 1-only measurements.
+- **Tradeoffs**: Published numbers remain Route A Apple Silicon ARM64 Linux VM figures (annotated with Route B mobile-core caveats) and drift unless refreshed after major performance changes.
 - **Watch out**: Future DBT, kernel, or PRoot benchmark changes can make `README.md` lag behind `docs/proot-benchmark.md` or `HEAD` if not updated together.
-- **Source**: 04369f55
+- **Source**: 04369f55, 6926254b
 
 ### D49: Curated Canonical WLCS conformance and Wayland E2E/fuzz suites run in nightly CI
 
@@ -159,6 +159,14 @@
 - **Watch out**: Future build-time macros added to `core/engine/build.rs` and referenced by compiled `src/c/*.c` files must also receive defaults in `tests/bench/proot/run.py`.
 - **Source**: 9fcb60d5
 
+### D55: `scripts/build-native-guest` centralizes Tier 3 helper builds and ELF64 verification across harness scripts, benchmarks, and CI
+
+- **What**: Centralize freestanding static-PIE `libappine_native_guest.so` compilation and Perl ELF64 invariant verification in `scripts/build-native-guest` (re-execing via `scripts/dev` off Linux aarch64), forward `APPINE_NATIVE_{EXEC,FAST_SVC,ZYGOTE,MAX_PROCS,GUEST}` in `scripts/dev`, wire auto-build/discovery and fail-loudly `--native-guest` checks into `scripts/ltp` and `scripts/survey`, add `--tier3` (`appine-t3`=`auto` and `appine-t3-all`=`1`) to `scripts/bench-proot`/`tests/bench/proot/run.py`, add a Tier 3 (`APPINE_NATIVE_EXEC=1`) column and `--skip-tier3`/`--native-guest` flags to `tests/bench/src/main.rs`, and wire the helper and 30-job `tier: [1, 2, 3]` matrix into `full.yml` (D24).
+- **Why**: Linux test scripts, benchmarks, and nightly CI lacked a shared Tier 3 helper build and ELF verification step, dropped `APPINE_NATIVE_*` toggles in containers, and had no Tier 3 coverage across LTP, surveys, benchmarks, or `full.yml`.
+- **Tradeoffs**: Running `--tier3` in `scripts/bench-proot` adds two engines (`appine-t3` and `appine-t3-all`) per group, and `full.yml`'s 30-job `difftest` matrix increases nightly arm64 runner minutes by ~50%.
+- **Watch out**: Mirror compiler/linker flag changes from `BuildNativeGuestTask` (`android/app/build.gradle.kts`) in `scripts/build-native-guest`, and note that `appine-bench` skips Tier 3 with a stderr hint rather than failing when no explicit helper path is passed and the sibling helper is absent.
+- **Source**: 53c44809
+
 ## Superseded
 
 - ~~Line-discipline scenarios skipped by group until fixed (24ecd25)~~ → replaced by **D18** in 8dc166b (2026-11-07)
@@ -177,3 +185,5 @@
 - ~~The five-shard full differential workflow~~ → replaced by **D24** in 231480cb (2026-11-24)
 - ~~The nine-shard full differential workflow~~ → replaced by **D24** in 47231a42 (2026-11-24)
 - ~~The ten-shard Tier 1-only `difftest` matrix in D24 (47231a42) and un-tiered `difftest-<shard>-attempt-<run_attempt>` artifact naming in D37 (2e6c1894, f5220571)~~ → replaced by **D24 and D37** in 5fea3e7d (2026-12-27, implicit refinement)
+- ~~Tier 1-only `README.md` and `docs/proot-benchmark.md` performance tables in D48 (04369f55)~~ → replaced by **D48** in 6926254b (2026-12-29, implicit refinement)
+- ~~The 20-job Tier 1+2 `difftest` matrix in `.github/workflows/full.yml` (5fea3e7d, D24)~~ → replaced by **D24 and D55** in 53c44809 (2026-12-29)
