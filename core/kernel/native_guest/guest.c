@@ -142,6 +142,7 @@
 #define MAP_PRIVATE         0x02
 #define MAP_FIXED           0x10
 #define MAP_ANONYMOUS       0x20
+#define MAP_GROWSDOWN       0x0100
 #define MAP_LOCKED          0x2000
 #define MAP_NORESERVE       0x4000
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -636,7 +637,8 @@ static uint64_t g_brk_cur;
 static uint64_t g_brk_limit;
 static uint64_t g_mmap_cursor;
 
-#define FREE_VA_CAP 256
+#define FREE_VA_CAP              256
+#define NATIVE_SMALL_HINT_THRESH (64ULL << 20) /* 64 MiB */
 struct FreeVa {
     uint64_t start;
     uint64_t len;
@@ -1214,6 +1216,18 @@ static void islands_cleanup_on_munmap_locked(uint64_t start, uint64_t len) {
     }
 }
 
+/* Returns non-zero when a small non-MAP_GROWSDOWN advisory hint lands inside the primary 160 GiB
+ * large-cage zone [NATIVE_MMAP_FLOOR, NATIVE_LARGE_CAGE_TOP). Runtimes like V8 call
+ * GetRandomMmapAddr() for every 256 KiB heap page, which otherwise peppers the 256 GiB window
+ * with tiny VMAs and fragments away >= 10 GiB contiguous gaps needed by Wasm/PartitionAlloc/Oilpan
+ * cages; falling through to g_free_va / top-down g_mmap_cursor packs small mappings densely. */
+static inline int should_ignore_advisory_hint(uint64_t h, uint64_t aligned_len, uint32_t flags) {
+    return (flags & MAP_GROWSDOWN) == 0 &&
+           aligned_len < NATIVE_SMALL_HINT_THRESH &&
+           h < NATIVE_LARGE_CAGE_TOP &&
+           h + aligned_len > NATIVE_MMAP_FLOOR;
+}
+
 /* Maps [va, va + len) strictly below NATIVE_GUEST_VA_LIMIT using MAP_FIXED_NOREPLACE. */
 static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
                                     uint32_t flags, int fd, uint64_t off) {
@@ -1236,13 +1250,14 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
         return r;
     }
 
-    /* 2. Respect non-zero hint if inside safe guest window (without forcing MAP_FIXED_NOREPLACE,
-     * so Linux enforces MAP_GROWSDOWN guard gaps on unfixed hints). */
+    /* 2. Respect non-zero advisory hint if inside safe guest window (without forcing
+     * MAP_FIXED_NOREPLACE, so Linux enforces MAP_GROWSDOWN guard gaps on unfixed hints). */
     if (hint != 0) {
         uint64_t h = page_down(hint);
         uint64_t hint_limit = NATIVE_STACK_TOP - NATIVE_STACK_SIZE;
         if (h >= NATIVE_GUEST_VA_MIN && h < hint_limit &&
             aligned_len <= hint_limit - h &&
+            !should_ignore_advisory_hint(h, aligned_len, flags) &&
             !overlaps_protected_va_locked(h, aligned_len)) {
             long r = sc6(SYS_mmap, (long)h, (long)aligned_len, (long)prot,
                          (long)flags, (long)fd, (long)off);
@@ -2141,7 +2156,7 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
         /* When Fast-SVC rewriting is not requested, try direct file-backed PROT_EXEC mmap first
          * so Linux VMA / CoW semantics stay intact on hosts that permit it; fall back to
          * anonymous pread_all when Android SELinux denies PROT_EXEC on app_data_file. */
-        int patch_fast_svc = (aux_u32 & MAP_FD_FLAG_NO_REWRITE) == 0;
+        int patch_fast_svc = g_fast_svc_enabled && ((aux_u32 & MAP_FD_FLAG_NO_REWRITE) == 0);
         if (!patch_fast_svc) {
             map_res = map_guest_region_locked(addr, mlen, prot, (uint32_t)flags, recv_fd, offset);
             int selinux_denied =

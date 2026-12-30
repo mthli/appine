@@ -1041,6 +1041,16 @@ __attribute__((noreturn)) void _start(void) {
     const uint64_t va_limit = 0x4000000000ULL;
     const uint64_t pg = 65536ULL; /* compatible with both 4 KiB and 16 KiB hosts */
 
+    /* 0. Spray 256 small (64 KiB) non-MAP_FIXED advisory hints every 512 MiB across
+     *    [32 GiB, 160 GiB) (matching V8 GetRandomMmapAddr() across multiple Worker isolates).
+     *    Small advisory hints must not fragment the 160 GiB large-cage zone [32 GiB, 192 GiB),
+     *    so all subsequent 16-32 GiB cages still succeed cleanly. */
+    for (uint64_t i = 0; i < 256; i++) {
+        uint64_t hint = (32ULL * gib) + i * (512ULL << 20);
+        long s = sc6(222, (long)hint, (long)pg, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+        if (s < 0 || (uint64_t)s + pg > va_limit) sc6(94, 9, 0, 0, 0, 0, 0);
+    }
+
     /* 1. Multi-GiB Chromium/V8/PartitionAlloc/Oilpan-style VA reservations + fragmentation. */
     long p1 = sc6(222, 0, (long)(16ULL * gib), 0 /* PROT_NONE */, 0x4022 /* PRIVATE|ANON|NORESERVE */, -1, 0);
     if (p1 < 0 || (uint64_t)p1 + 16ULL * gib > va_limit) sc6(94, 10, 0, 0, 0, 0, 0);
@@ -1751,6 +1761,871 @@ __asm__(
             stderr(&out)
         );
     }
+}
+
+fn compile_guest_c(
+    cc: &str,
+    name: &str,
+    extra_flags: &[&str],
+    src: &str,
+    temps: &mut Vec<PathBuf>,
+) -> PathBuf {
+    let (_, base) = output(name);
+    let src_path = base.with_extension("c");
+    let bin_path = base.with_extension("bin");
+    temps.push(src_path.clone());
+    temps.push(bin_path.clone());
+    std::fs::write(&src_path, src).unwrap();
+    compile_freestanding_pie(cc, extra_flags, &[&src_path], &bin_path, name);
+    bin_path
+}
+
+fn init_empty_rootfs_store(prefix: &str, temps: &mut Vec<PathBuf>) -> PathBuf {
+    let (_, store_dir) = output(&format!("{prefix}_store"));
+    let (_, empty_dir) = output(&format!("{prefix}_empty"));
+    let (_, tar_base) = output(&format!("{prefix}_tar"));
+    let tar_path = tar_base.with_extension("tar.gz");
+    temps.push(store_dir.clone());
+    temps.push(empty_dir.clone());
+    temps.push(tar_path.clone());
+    let _ = std::fs::remove_dir_all(&store_dir);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    store_dir
+}
+
+fn run_tier3_rootfs_expect_ok(
+    store_dir: &Path,
+    helper_path: &Path,
+    guest_path: &str,
+    expected_stdout: &str,
+    label: &str,
+) {
+    for fast_svc in ["1", "0"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(["--rootfs"])
+            .arg(store_dir)
+            .args(["--tier", "3", "--native-guest"])
+            .arg(helper_path)
+            .args([
+                "--env",
+                "APPINE_NATIVE_EXEC=1",
+                "--env",
+                &format!("APPINE_NATIVE_FAST_SVC={fast_svc}"),
+                guest_path,
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {label}: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label} (fast_svc={fast_svc}) failed: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), expected_stdout);
+        assert!(
+            !stderr(&out).contains("appine: internal error"),
+            "unexpected internal error in stderr: {}",
+            stderr(&out)
+        );
+    }
+}
+
+fn proc_pid_dirs() -> Vec<(String, PathBuf)> {
+    let mut dirs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for ent in entries.flatten() {
+            let pid = ent.file_name().to_string_lossy().into_owned();
+            if pid.bytes().all(|b| b.is_ascii_digit()) {
+                dirs.push((pid, ent.path()));
+            }
+        }
+    }
+    dirs
+}
+
+#[test]
+fn tier3_cache_coherence_exec_overwrite_and_overlay_shared_map_fork() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_cache_coherence_exec_overwrite_and_overlay_shared_map_fork: no C compiler found"
+        );
+        return;
+    };
+
+    let mut temps = Vec::new();
+    let (_, helper_path) = output("libappine_native_guest_cache_coherence.so");
+    temps.push(helper_path.clone());
+    build_native_guest_helper(&cc, &helper_path);
+
+    let exit_prog_src = |code: u8| {
+        format!(
+            r#"
+__attribute__((noreturn)) void _start(void) {{
+    register long x8 __asm__("x8") = 94; /* SYS_exit_group */
+    register long x0 __asm__("x0") = {code};
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
+    __builtin_unreachable();
+}}
+"#
+        )
+    };
+    let prog1_bin_path = compile_guest_c(
+        &cc,
+        "tier3_cache_coherence_prog1",
+        &[],
+        &exit_prog_src(11),
+        &mut temps,
+    );
+    let prog2_bin_path = compile_guest_c(
+        &cc,
+        "tier3_cache_coherence_prog2",
+        &[],
+        &exit_prog_src(22),
+        &mut temps,
+    );
+
+    const DRIVER_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) static void fail(int code) {
+    sc6(94 /* SYS_exit_group */, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static void copy_file(const char *src, const char *dst, int mode, int err_base) {
+    long in_fd = sc6(56 /* SYS_openat */, -100, (long)src, 0 /* O_RDONLY */, 0, 0, 0);
+    if (in_fd < 0) fail(err_base + 1);
+    long out_fd = sc6(56 /* SYS_openat */, -100, (long)dst,
+                      1 | 0x40 | 0x200 /* O_WRONLY|O_CREAT|O_TRUNC */, mode, 0, 0);
+    if (out_fd < 0) fail(err_base + 2);
+    static uint8_t buf[16384];
+    for (;;) {
+        long n = sc6(63 /* SYS_read */, in_fd, (long)buf, sizeof(buf), 0, 0, 0);
+        if (n < 0) fail(err_base + 3);
+        if (n == 0) break;
+        long off = 0;
+        while (off < n) {
+            long w = sc6(64 /* SYS_write */, out_fd, (long)(buf + off), n - off, 0, 0, 0);
+            if (w <= 0) fail(err_base + 4);
+            off += w;
+        }
+    }
+    sc6(57 /* SYS_close */, in_fd, 0, 0, 0, 0, 0);
+    sc6(57 /* SYS_close */, out_fd, 0, 0, 0, 0, 0);
+}
+
+static int run_prog(const char *path, char **envp, int err_base) {
+    long child = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+    if (child < 0) fail(err_base + 1);
+    if (child == 0) {
+        char *argv_c[2] = { (char *)path, 0 };
+        sc6(221 /* SYS_execve */, (long)path, (long)argv_c, (long)envp, 0, 0, 0);
+        sc6(94, 99, 0, 0, 0, 0, 0);
+    }
+    int status = -1;
+    if (sc6(260 /* SYS_wait4 */, child, (long)&status, 0, 0, 0, 0) != child) fail(err_base + 2);
+    if ((status & 0x7f) != 0) fail(err_base + 3);
+    return (status >> 8) & 0xff;
+}
+
+static int call_mapped_lib(const char *path, int err_base) {
+    long fd = sc6(56 /* SYS_openat */, -100, (long)path, 0 /* O_RDONLY */, 0, 0, 0);
+    if (fd < 0) fail(err_base + 1);
+    long p = sc6(222 /* SYS_mmap */, 0, 65536, 5 /* PROT_READ|PROT_EXEC */, 2 /* MAP_PRIVATE */, fd, 0);
+    sc6(57 /* SYS_close */, fd, 0, 0, 0, 0, 0);
+    if (p < 0) fail(err_base + 2);
+    int (*fn)(void) = (int (*)(void))(uintptr_t)p;
+    int val = fn();
+    if (sc6(215 /* SYS_munmap */, p, 65536, 0, 0, 0, 0) != 0) fail(err_base + 3);
+    return val;
+}
+
+struct k_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t __pad1;
+    int64_t  st_size;
+    int32_t  st_blksize;
+    int32_t  __pad2;
+    int64_t  st_blocks;
+    int64_t  st_atime;
+    int64_t  st_atime_nsec;
+    int64_t  st_mtime;
+    int64_t  st_mtime_nsec;
+    int64_t  st_ctime;
+    int64_t  st_ctime_nsec;
+    uint32_t __unused[2];
+};
+
+static volatile uint32_t g_fork_stop = 0;
+static volatile uint32_t g_fork_done = 0;
+static volatile uint32_t g_fork_count = 0;
+static uint8_t g_fork_stack[65536] __attribute__((aligned(16)));
+
+static void fork_spinner(void) {
+    while (__atomic_load_n(&g_fork_stop, __ATOMIC_ACQUIRE) == 0) {
+        long c = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (c == 0) {
+            sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+        }
+        if (c > 0) {
+            int st = -1;
+            sc6(260 /* SYS_wait4 */, c, (long)&st, 0, 0, 0, 0);
+            __atomic_fetch_add(&g_fork_count, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&g_fork_done, 1u, __ATOMIC_RELEASE);
+    sc6(93 /* SYS_exit */, 0, 0, 0, 0, 0, 0);
+}
+
+static long spawn_fork_spinner(void *stack_top) {
+    unsigned long flags = 0x00010f00UL; /* CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD */
+    unsigned long sp = ((unsigned long)stack_top & ~15UL);
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)sp;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register long x8 __asm__("x8") = 220;
+    register void (*x9)(void) __asm__("x9") = fork_spinner;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "br x9\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8), "r"(x9)
+        : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) void _start_c(long *stack) {
+    long argc = stack[0];
+    char **argv = (char **)&stack[1];
+    char **envp = &argv[argc + 1];
+
+    /* 1. ExecMemfdCache coherence: overwrite in-place (O_TRUNC) and rename-replace both
+     *    executed binaries and PROT_EXEC shared code mappings mid-session. */
+    for (int iter = 0; iter < 5; iter++) {
+        copy_file("/prog_v1", "/prog_live", 0755, 10);
+        copy_file("/lib_v1.bin", "/lib_live.bin", 0755, 15);
+        if (run_prog("/prog_live", envp, 20) != 11) fail(24);
+        if (call_mapped_lib("/lib_live.bin", 25) != 11) fail(29);
+
+        /* Overwrite in place (truncate + write). */
+        copy_file("/prog_v2", "/prog_live", 0755, 30);
+        copy_file("/lib_v2.bin", "/lib_live.bin", 0755, 35);
+        if (run_prog("/prog_live", envp, 40) != 22) fail(44);
+        if (call_mapped_lib("/lib_live.bin", 45) != 22) fail(49);
+
+        /* Atomic rename replacement over the live paths. */
+        copy_file("/prog_v1", "/prog_stage", 0755, 50);
+        copy_file("/lib_v1.bin", "/lib_stage.bin", 0755, 55);
+        if (sc6(276 /* SYS_renameat2 */, -100, (long)"/prog_stage", -100, (long)"/prog_live", 0, 0) != 0) {
+            fail(58);
+        }
+        if (sc6(276 /* SYS_renameat2 */, -100, (long)"/lib_stage.bin", -100, (long)"/lib_live.bin", 0, 0) != 0) {
+            fail(59);
+        }
+        if (run_prog("/prog_live", envp, 60) != 11) fail(64);
+        if (call_mapped_lib("/lib_live.bin", 65) != 11) fail(69);
+    }
+
+    /* 2. OverlayStatCache + OvlWritableMapHold + RPC_RELEASE_HOLD fork barrier stress. */
+    /* Flat 2D array avoids R_AARCH64_RELATIVE pointer relocations in freestanding no-interp PIE. */
+    static const char ovl_dirs[5][16] = {
+        "/ovl", "/ovl/lower", "/ovl/upper", "/ovl/work", "/ovl/merged"
+    };
+    for (int i = 0; i < 5; i++) {
+        long r = sc6(34 /* SYS_mkdirat */, -100, (long)ovl_dirs[i], 0755, 0, 0, 0);
+        if (r != 0 && r != -17 /* -EEXIST */) fail(70 + i);
+    }
+
+    long lfd = sc6(56, -100, (long)"/ovl/lower/shared.dat", 2 | 0x40 | 0x200, 0644, 0, 0);
+    if (lfd < 0) fail(75);
+    if (sc6(46 /* SYS_ftruncate */, lfd, 4096, 0, 0, 0, 0) != 0) fail(76);
+    sc6(57, lfd, 0, 0, 0, 0, 0);
+
+    if (sc6(40 /* SYS_mount */, (long)"overlay", (long)"/ovl/merged", (long)"overlay", 0,
+            (long)"lowerdir=/ovl/lower,upperdir=/ovl/upper,workdir=/ovl/work", 0) != 0) {
+        fail(77);
+    }
+
+    if (spawn_fork_spinner(g_fork_stack + sizeof(g_fork_stack)) <= 0) fail(78);
+
+    for (uint32_t i = 1; i <= 25; i++) {
+        long fd = sc6(56, -100, (long)"/ovl/merged/shared.dat", 2 /* O_RDWR */, 0, 0, 0);
+        if (fd < 0) fail(80);
+        long mapped = sc6(222 /* SYS_mmap */, 0, 4096, 3 /* PROT_READ|PROT_WRITE */,
+                          1 /* MAP_SHARED */, fd, 0);
+        if (mapped < 0) fail(81);
+        volatile uint32_t *words = (volatile uint32_t *)(uintptr_t)mapped;
+        words[0] = 0x5a000000u | i;
+        words[1] = ~i;
+        /* Stat while writable MAP_SHARED hold is active, then release hold via munmap racing fork(). */
+        struct k_stat st;
+        if (sc6(79 /* SYS_newfstatat */, -100, (long)"/ovl/merged/shared.dat", (long)&st, 0, 0, 0) != 0) {
+            fail(82);
+        }
+        if (sc6(215 /* SYS_munmap */, mapped, 4096, 0, 0, 0, 0) != 0) fail(83);
+        /* Resize via ftruncate and verify OverlayStatCache immediately reports the new st_size. */
+        int64_t new_sz = 4096 + (int64_t)(i * 64);
+        if (sc6(46 /* SYS_ftruncate */, fd, new_sz, 0, 0, 0, 0) != 0) fail(84);
+        if (sc6(79, -100, (long)"/ovl/merged/shared.dat", (long)&st, 0, 0, 0) != 0) fail(85);
+        if (st.st_size != new_sz) fail(86);
+        uint32_t check[2] = { 0, 0 };
+        if (sc6(67 /* SYS_pread64 */, fd, (long)check, 8, 0, 0, 0) != 8) fail(87);
+        if (check[0] != (0x5a000000u | i) || check[1] != ~i) fail(88);
+        sc6(57, fd, 0, 0, 0, 0, 0);
+    }
+
+    __atomic_store_n(&g_fork_stop, 1u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_fork_done, __ATOMIC_ACQUIRE) == 0) {
+        sc6(124 /* SYS_sched_yield */, 0, 0, 0, 0, 0, 0);
+    }
+    if (__atomic_load_n(&g_fork_count, __ATOMIC_ACQUIRE) == 0) fail(89);
+
+    static const char ok[] = "cache_coherence_ok\n";
+    sc6(64, 1, (long)ok, sizeof(ok) - 1, 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+__asm__(
+    ".global _start\n"
+    "_start:\n"
+    "  mov x0, sp\n"
+    "  b _start_c\n"
+);
+"#;
+
+    let driver_bin_path = compile_guest_c(
+        &cc,
+        "tier3_cache_coherence_driver",
+        &["-mno-outline-atomics"],
+        DRIVER_SRC,
+        &mut temps,
+    );
+    let store_dir = init_empty_rootfs_store("tier3_cache_coherence", &mut temps);
+    let _cleanup = TempPaths(temps);
+
+    for (guest_path, host_path) in [
+        ("/driver", &driver_bin_path),
+        ("/prog_v1", &prog1_bin_path),
+        ("/prog_v2", &prog2_bin_path),
+    ] {
+        appine_kernel::write_file(
+            &store_dir,
+            guest_path,
+            &std::fs::read(host_path).unwrap(),
+            0o755,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+    }
+    let make_code_blob = |ret_val: u32| -> Vec<u8> {
+        let mut blob = vec![0u8; 65536];
+        // mov w0, #ret_val ; ret
+        let mov = 0x5280_0000u32 | (ret_val << 5);
+        blob[0..4].copy_from_slice(&mov.to_le_bytes());
+        blob[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        blob
+    };
+    for (guest_path, ret_val) in [("/lib_v1.bin", 11u32), ("/lib_v2.bin", 22u32)] {
+        appine_kernel::write_file(
+            &store_dir,
+            guest_path,
+            &make_code_blob(ret_val),
+            0o755,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+    }
+
+    run_tier3_rootfs_expect_ok(
+        &store_dir,
+        &helper_path,
+        "/driver",
+        "cache_coherence_ok\n",
+        "tier3 cache coherence",
+    );
+}
+
+#[test]
+fn tier3_security_boundary_adversarial_and_host_hygiene() {
+    use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_security_boundary_adversarial_and_host_hygiene: no C compiler found"
+        );
+        return;
+    };
+
+    let mut temps = Vec::new();
+    let (_, helper_path) = output("libappine_native_guest_sec_hygiene.so");
+    temps.push(helper_path.clone());
+    build_native_guest_helper(&cc, &helper_path);
+
+    const ADV_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) static void fail(int code) {
+    sc6(94 /* SYS_exit_group */, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static int contains(const char *hay, long hay_len, const char *needle) {
+    long nlen = 0;
+    while (needle[nlen]) nlen++;
+    if (nlen == 0 || nlen > hay_len) return 0;
+    for (long i = 0; i <= hay_len - nlen; i++) {
+        long j = 0;
+        while (j < nlen && hay[i + j] == needle[j]) j++;
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static uint64_t parse_hex(const char *s, const char **end_out) {
+    uint64_t v = 0;
+    while ((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f') || (*s >= 'A' && *s <= 'F')) {
+        uint64_t d = (*s <= '9') ? (uint64_t)(*s - '0')
+                   : (*s <= 'F') ? (uint64_t)(*s - 'A' + 10)
+                                 : (uint64_t)(*s - 'a' + 10);
+        v = (v << 4) | d;
+        s++;
+    }
+    if (end_out) *end_out = s;
+    return v;
+}
+
+static uint8_t g_child_stack[65536] __attribute__((aligned(16)));
+static uint8_t g_forged_frame[4688] __attribute__((aligned(16)));
+static volatile int g_fault_kind = 0;
+static volatile uint64_t g_fault_ctid = 0;
+
+__attribute__((noreturn)) static void fault_child_entry(void) {
+    sc6(96 /* SYS_set_tid_address */, (long)g_fault_ctid, 0, 0, 0, 0, 0);
+    int kind = g_fault_kind;
+    if (kind == 1) {
+        /* SIGSEGV (11) */
+        *(volatile uint32_t *)0 = 1u;
+    } else if (kind == 2) {
+        /* SIGBUS (7): read beyond 0-length memfd mapping */
+        long mfd = sc6(279 /* SYS_memfd_create */, (long)"bus", 0, 0, 0, 0, 0);
+        if (mfd < 0) sc6(94, 90, 0, 0, 0, 0, 0);
+        long p = sc6(222 /* SYS_mmap */, 0, 4096, 1 /* PROT_READ */, 1 /* MAP_SHARED */, mfd, 0);
+        if (p < 0) sc6(94, 91, 0, 0, 0, 0, 0);
+        volatile uint32_t sink = *(volatile uint32_t *)(uintptr_t)p;
+        (void)sink;
+    } else if (kind == 3) {
+        /* SIGILL (4): UDF #0 */
+        __asm__ volatile(".inst 0x00000000");
+    } else if (kind == 4) {
+        /* SIGFPE (8) */
+        long pid = sc6(172, 0, 0, 0, 0, 0, 0);
+        long tid = sc6(178, 0, 0, 0, 0, 0, 0);
+        sc6(131 /* SYS_tgkill */, pid, tid, 8 /* SIGFPE */, 0, 0, 0);
+    }
+    sc6(94, 99, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static long spawn_vm_fault_child(void *stack_top) {
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    register long x0 __asm__("x0") = 0x100 | 17; /* CLONE_VM | SIGCHLD */
+    register long x1 __asm__("x1") = (long)stack_top;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register void (*x9)(void) __asm__("x9") = fault_child_entry;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "br x9\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x9)
+        : "memory", "cc");
+    return x0;
+}
+
+static void forge_sigreturn_child(uint64_t bad_pc, uint64_t bad_sp) {
+    for (unsigned long i = 0; i < sizeof(g_forged_frame); i++) g_forged_frame[i] = 0;
+    /* AArch64 struct rt_sigframe offsets: SP=560, PC=568, PSTATE=576, RESERVED=592 */
+    *(uint64_t *)(g_forged_frame + 560) = bad_sp;
+    *(uint64_t *)(g_forged_frame + 568) = bad_pc;
+    *(uint64_t *)(g_forged_frame + 576) = 0; /* EL0t */
+    *(uint32_t *)(g_forged_frame + 592) = 0x46508001u; /* FPSIMD_MAGIC */
+    *(uint32_t *)(g_forged_frame + 596) = 528u;        /* FPSIMD_SIZE */
+    register uint64_t frame __asm__("x9") = (uint64_t)(uintptr_t)g_forged_frame;
+    __asm__ volatile(
+        "mov sp, %0\n"
+        "mov x8, #139\n" /* SYS_rt_sigreturn */
+        "svc #0\n"
+        :
+        : "r"(frame)
+        : "x8", "memory");
+    sc6(94, 98, 0, 0, 0, 0, 0);
+}
+
+__attribute__((noreturn)) void _start(void) {
+    /* 1. Adversarial unpatched JIT `svc #0` outside Fast-SVC `.text`: must still trap through
+     *    seccomp-bpf into Appine kernel (guest PID + guest VFS), never executing host syscalls. */
+    long jit = sc6(222 /* SYS_mmap */, 0, 65536, 7 /* RWX */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (jit < 0) fail(10);
+    uint32_t *insns = (uint32_t *)(uintptr_t)jit;
+    /* Stub 0: mov x8, #172 (SYS_getpid); svc #0; ret */
+    insns[0] = 0xd2801588u;
+    insns[1] = 0xd4000001u;
+    insns[2] = 0xd65f03c0u;
+    /* Stub 1 at +16: mov x8, #56 (SYS_openat); svc #0; ret */
+    insns[4] = 0xd2800708u;
+    insns[5] = 0xd4000001u;
+    insns[6] = 0xd65f03c0u;
+    __asm__ volatile(
+        "dc cvau, %0\n"
+        "dsb ish\n"
+        "ic ivau, %0\n"
+        "dsb ish\n"
+        "isb\n"
+        :
+        : "r"(insns)
+        : "memory");
+    long (*jit_getpid)(void) = (long (*)(void))(uintptr_t)&insns[0];
+    long (*jit_openat)(long, const char *, long, long) =
+        (long (*)(long, const char *, long, long))(uintptr_t)&insns[4];
+
+    long expected_pid = sc6(172, 0, 0, 0, 0, 0, 0);
+    if (jit_getpid() != expected_pid) fail(11);
+    if (jit_openat(-100, "/etc/hostname", 0, 0) != -2 /* -ENOENT in empty guest rootfs */) fail(12);
+    long gfd = jit_openat(-100, "/guest_marker", 0, 0);
+    if (gfd < 0) fail(13);
+    sc6(57, gfd, 0, 0, 0, 0, 0);
+    sc6(215, jit, 65536, 0, 0, 0, 0);
+
+    /* 2. Adversarial forged rt_sigreturn frames pointing >= 256 GiB (both PC and SP). */
+    for (int which = 0; which < 2; which++) {
+        long child = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (child < 0) fail(20 + which);
+        if (child == 0) {
+            uint64_t valid_pc = (uint64_t)(uintptr_t)&_start;
+            uint64_t valid_sp = (uint64_t)(uintptr_t)(g_child_stack + sizeof(g_child_stack));
+            if (which == 0) forge_sigreturn_child(0x4000000000ULL, valid_sp);
+            else forge_sigreturn_child(valid_pc, 0x4000000000ULL);
+        }
+        int st = 0;
+        if (sc6(260 /* SYS_wait4 */, child, (long)&st, 0, 0, 0, 0) != child) fail(24 + which);
+        if ((st & 0x7f) != 11 /* SIGSEGV */) fail(26 + which);
+    }
+
+    /* 3. SIGSEGV, SIGBUS, SIGILL, SIGFPE in CLONE_VM children with invalid clear_child_tid
+     *    (both unmapped < 256 GiB and >= 256 GiB) must never kill the parent or host. */
+    const int expected_sigs[4] = { 11, 7, 4, 8 };
+    const uint64_t bad_ctids[2] = { 0x00100000ULL, 0x4000001000ULL };
+    for (int ci = 0; ci < 2; ci++) {
+        for (int ki = 0; ki < 4; ki++) {
+            g_fault_kind = ki + 1;
+            g_fault_ctid = bad_ctids[ci];
+            long child = spawn_vm_fault_child(g_child_stack + sizeof(g_child_stack));
+            if (child <= 0) fail(30 + ci * 4 + ki);
+            int st = 0;
+            if (sc6(260, child, (long)&st, 0, 0, 0, 0) != child) fail(40 + ci * 4 + ki);
+            if ((st & 0x7f) != expected_sigs[ki]) fail(50 + ci * 4 + ki);
+        }
+    }
+
+    /* 4. /proc/self/maps must never expose >= 256 GiB, SIGRET_STUB_VA, or host helper paths. */
+    long mfd = sc6(56, -100, (long)"/proc/self/maps", 0, 0, 0, 0);
+    if (mfd < 0) fail(60);
+    static char maps[65536];
+    long total = 0;
+    while (total < (long)sizeof(maps) - 1) {
+        long n = sc6(63, mfd, (long)(maps + total), (long)sizeof(maps) - 1 - total, 0, 0, 0);
+        if (n < 0) fail(61);
+        if (n == 0) break;
+        total += n;
+    }
+    sc6(57, mfd, 0, 0, 0, 0, 0);
+    if (total <= 0) fail(62);
+    maps[total] = '\0';
+    if (contains(maps, total, "libappine_native_guest") ||
+        contains(maps, total, "linker64") ||
+        contains(maps, total, "base.apk")) {
+        fail(63);
+    }
+    const char *p = maps;
+    while (p < maps + total) {
+        const char *dash = 0;
+        const char *space = 0;
+        uint64_t lo = parse_hex(p, &dash);
+        if (!dash || *dash != '-') fail(64);
+        uint64_t hi = parse_hex(dash + 1, &space);
+        if (lo == 0x3ff8000000ULL || hi > 0x4000000000ULL) fail(65);
+        while (p < maps + total && *p != '\n') p++;
+        if (p < maps + total) p++;
+    }
+
+    static const char ok[] = "security_boundary_ok\n";
+    sc6(64, 1, (long)ok, sizeof(ok) - 1, 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    let adv_bin_path = compile_guest_c(&cc, "tier3_sec_adversarial", &[], ADV_SRC, &mut temps);
+
+    const SLEEP_SRC: &str = r#"
+struct ts { long s; long ns; };
+__attribute__((noreturn)) void _start(void) {
+    struct ts req = { 60, 0 };
+    static const char ready[] = "ready\n";
+    register long x8 __asm__("x8") = 64;
+    register long x0 __asm__("x0") = 1;
+    register long x1 __asm__("x1") = (long)ready;
+    register long x2 __asm__("x2") = 6;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory", "cc");
+    x8 = 101; /* SYS_nanosleep */
+    x0 = (long)&req;
+    x1 = 0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory", "cc");
+    x8 = 94;
+    x0 = 0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
+    __builtin_unreachable();
+}
+"#;
+    let sleep_bin_path = compile_guest_c(&cc, "tier3_hygiene_sleeper", &[], SLEEP_SRC, &mut temps);
+
+    const CRASH_SRC: &str = r#"
+__attribute__((noreturn)) void _start(void) {
+    *(volatile unsigned int *)0 = 1u;
+    __builtin_unreachable();
+}
+"#;
+    let crash_bin_path = compile_guest_c(&cc, "tier3_hygiene_crasher", &[], CRASH_SRC, &mut temps);
+
+    let store_dir = init_empty_rootfs_store("tier3_sec_hygiene", &mut temps);
+    let _cleanup = TempPaths(temps);
+    appine_kernel::write_file(
+        &store_dir,
+        "/adv",
+        &std::fs::read(&adv_bin_path).unwrap(),
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+    appine_kernel::write_file(&store_dir, "/guest_marker", b"ok\n", 0o644, true, 0, 0).unwrap();
+
+    // Part A: adversarial security checks (both Fast-SVC on and off).
+    run_tier3_rootfs_expect_ok(
+        &store_dir,
+        &helper_path,
+        "/adv",
+        "security_boundary_ok\n",
+        "tier3 adversarial security",
+    );
+
+    // Part B: external SIGKILL of appine-run must leave zero orphan/zygote helper processes.
+    let helper_name = helper_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let count_matching_helpers = || -> Vec<String> {
+        proc_pid_dirs()
+            .into_iter()
+            .filter_map(|(pid, path)| {
+                let cmd = std::fs::read(path.join("cmdline")).unwrap_or_default();
+                let cmd_str = String::from_utf8_lossy(&cmd).replace('\0', " ");
+                cmd_str
+                    .contains(&helper_name)
+                    .then(|| format!("pid={pid} cmd={cmd_str}"))
+            })
+            .collect()
+    };
+    let mut sleeper = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=1"])
+        .arg(&sleep_bin_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sleeper appine-run");
+    {
+        use std::io::Read;
+        let mut buf = [0u8; 6];
+        sleeper
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut buf)
+            .expect("wait for sleeper ready");
+        assert_eq!(&buf, b"ready\n");
+    }
+    sleeper.kill().expect("SIGKILL appine-run");
+    let _ = sleeper.wait();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let lingering = count_matching_helpers();
+        if lingering.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lingering helper/zygote processes after SIGKILL of appine-run: {lingering:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Part C: repeated Machine::start -> native guest crash/sleep -> Machine::shutdown cycles
+    // must leak zero SHM/ctrl FDs and leave zero zombie helper children.
+    let count_open_fds = || -> (usize, usize) {
+        let mut total = 0usize;
+        let mut shm = 0usize;
+        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+            for ent in entries.flatten() {
+                total += 1;
+                if let Ok(target) = std::fs::read_link(ent.path())
+                    && target.to_string_lossy().contains("appine-native-shm")
+                {
+                    shm += 1;
+                }
+            }
+        }
+        (total, shm)
+    };
+    let count_zombie_children = || -> Vec<String> {
+        let my_pid = std::process::id().to_string();
+        proc_pid_dirs()
+            .into_iter()
+            .filter_map(|(pid, path)| {
+                let status = std::fs::read_to_string(path.join("status")).ok()?;
+                let is_my_child = status
+                    .lines()
+                    .any(|l| l.strip_prefix("PPid:").is_some_and(|v| v.trim() == my_pid));
+                let is_zombie = status
+                    .lines()
+                    .any(|l| l.starts_with("State:") && l.contains("Z (zombie)"));
+                (is_my_child && is_zombie).then_some(pid)
+            })
+            .collect()
+    };
+
+    let run_cycle = |crash: bool| {
+        let machine = Machine::start(&MachineOptions {
+            tier: Tier::Native,
+            native_guest: Some(helper_path.clone()),
+            rootfs: None,
+            dbt_cache_dir: None,
+            memory_limit: None,
+            low_port_offset: None,
+            always_map_low_ports: false,
+            exception_trace: false,
+        })
+        .expect("Machine::start Tier::Native");
+        let console = machine.open_console(24, 80).expect("open_console");
+        let pid = if crash {
+            machine
+                .spawn(
+                    crash_bin_path.as_os_str().as_bytes(),
+                    &[b"crash".to_vec()],
+                    &[b"APPINE_NATIVE_EXEC=1".to_vec()],
+                    Stdio::Console(console),
+                )
+                .expect("spawn crasher")
+        } else {
+            // Run the sleeper and terminate the whole machine via shutdown/drop mid-sleep.
+            machine
+                .spawn(
+                    sleep_bin_path.as_os_str().as_bytes(),
+                    &[b"sleeper".to_vec()],
+                    &[b"APPINE_NATIVE_EXEC=1".to_vec()],
+                    Stdio::Console(console),
+                )
+                .expect("spawn sleeper")
+        };
+        if crash {
+            assert!(
+                matches!(
+                    machine.wait(pid),
+                    ExitStatus::Signaled { signal, .. } if signal.number() == 11
+                ),
+                "expected SIGSEGV exit status for crasher"
+            );
+        } else {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        machine.shutdown(appine_kernel::Power::PowerOff, Duration::from_secs(2));
+        drop(machine);
+    };
+
+    // Warm up once so process-lifetime --zygote is established before measuring deltas.
+    run_cycle(true);
+    let (fds_base, shm_base) = count_open_fds();
+    for i in 0..6 {
+        run_cycle(i % 2 == 0);
+    }
+    let (fds_after, shm_after) = count_open_fds();
+    assert_eq!(
+        shm_after, shm_base,
+        "leaked appine-native-shm FDs across Machine start/crash/shutdown cycles: before={shm_base} after={shm_after}"
+    );
+    assert!(
+        fds_after <= fds_base + 1,
+        "leaked host FDs across Machine start/crash/shutdown cycles: before={fds_base} after={fds_after}"
+    );
+    let zombies = count_zombie_children();
+    assert!(
+        zombies.is_empty(),
+        "zombie helper child processes remained after Machine::shutdown: {zombies:?}"
+    );
 }
 
 #[test]

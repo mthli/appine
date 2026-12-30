@@ -388,7 +388,7 @@ impl Machine {
                 let mut spawned_native = None;
                 if let Some((reservation, helper)) = native_reservation {
                     let native_ids = [tid as u32, INIT as u32, 0, 0, 0, 0];
-                    let fast_svc = crate::native::fast_svc_enabled(envp);
+                    let fast_svc = crate::native::fast_svc_enabled(envp, &exe);
                     // Re-acquire the BKL if `spawn_and_load` unwinds so outer `Rc` locals (`vfs`,
                     // `exe`) never drop outside the BKL.
                     struct Relock<'a, 'b> {

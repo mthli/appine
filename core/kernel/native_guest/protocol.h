@@ -17,8 +17,9 @@
 #define NATIVE_GUEST_VA_HI32    0x40u
 
 #define NATIVE_ET_DYN_BASE      0x0400000000ULL /* 16 GiB */
-#define NATIVE_MMAP_TOP         0x3700000000ULL /* 220 GiB */
 #define NATIVE_MMAP_FLOOR       0x0800000000ULL /* 32 GiB */
+#define NATIVE_LARGE_CAGE_TOP   0x3000000000ULL /* 192 GiB (160 GiB protected from small hints) */
+#define NATIVE_MMAP_TOP         0x3700000000ULL /* 220 GiB */
 #define NATIVE_INTERP_BASE      0x3800000000ULL /* 224 GiB */
 #define NATIVE_STACK_TOP        0x3ff0000000ULL /* ~255.75 GiB */
 #define NATIVE_STACK_SIZE       0x0000800000ULL /* 8 MiB */

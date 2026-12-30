@@ -1121,7 +1121,7 @@ fn exec(
         cx.unlocked(move || drop(proc));
     };
     let native_ids = native_ids_for(&cx.t.group.borrow(), &new_cred);
-    let fast_svc = crate::native::fast_svc_enabled(&envp);
+    let fast_svc = crate::native::fast_svc_enabled(&envp, &exe);
     // The new address space is built with the BKL released: mapping the program's segments and
     // building the initial stack took most of execve's time under the lock, and processes at both
     // ends of a pipe or exec'ing at once in a parallel build used to queue. Meanwhile only the new

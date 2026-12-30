@@ -1059,27 +1059,60 @@ fn mode_for_envp(envp: &[Vec<u8>]) -> NativeMode {
     )
 }
 
+/// Binary translators (Valgrind tools, QEMU user-mode) inspect `/proc/self/maps` strictly and
+/// decode raw instructions from client ELF mappings (`ld-linux`, `libc.so`) in their own JIT.
+/// Rewriting `svc #0` into branches to helper-created Fast-SVC islands (`b <island> -> br x17`
+/// above 256 GiB) breaks their decoders and address-space trackers; keep them native on Tier 3
+/// using pure `seccomp-bpf` `SIGSYS` instead.
+fn is_binary_translator_exe(exe_path: &[u8]) -> bool {
+    if exe_path
+        .windows(b"/valgrind/".len())
+        .any(|w| w == b"/valgrind/")
+    {
+        return true;
+    }
+    let base = exe_path.rsplit(|&b| b == b'/').next().unwrap_or(exe_path);
+    const TRANSLATOR_PREFIXES: &[&[u8]] = &[
+        b"memcheck-",
+        b"helgrind-",
+        b"drd-",
+        b"massif-",
+        b"callgrind-",
+        b"cachegrind-",
+        b"dhat-",
+        b"lackey-",
+        b"none-",
+        b"exp-bbv-",
+        b"exp-sgcheck-",
+        b"qemu-aarch64",
+    ];
+    base == b"valgrind" || TRANSLATOR_PREFIXES.iter().any(|p| base.starts_with(p))
+}
+
 #[cfg(test)]
-fn fast_svc_enabled_with_host(envp: &[Vec<u8>], host_val: Option<&[u8]>) -> bool {
-    resolve_env_with_host(
-        envp,
-        b"APPINE_NATIVE_FAST_SVC=",
-        host_val,
-        parse_toggle,
-        true,
-    )
+fn fast_svc_enabled_with_host(envp: &[Vec<u8>], exe_path: &[u8], host_val: Option<&[u8]>) -> bool {
+    !is_binary_translator_exe(exe_path)
+        && resolve_env_with_host(
+            envp,
+            b"APPINE_NATIVE_FAST_SVC=",
+            host_val,
+            parse_toggle,
+            true,
+        )
 }
 
 /// Whether Phase 2 Fast-SVC load-time ELF `.text` rewriting is enabled (default `true`; set
 /// `APPINE_NATIVE_FAST_SVC=0` to force `SIGSYS`-only mode for A/B benchmarking or debugging).
-pub(crate) fn fast_svc_enabled(envp: &[Vec<u8>]) -> bool {
-    resolve_env(
-        envp,
-        "APPINE_NATIVE_FAST_SVC",
-        b"APPINE_NATIVE_FAST_SVC=",
-        parse_toggle,
-        true,
-    )
+/// Disabled automatically for guest binary translators such as Valgrind tools and QEMU user-mode.
+pub(crate) fn fast_svc_enabled(envp: &[Vec<u8>], exe_path: &[u8]) -> bool {
+    !is_binary_translator_exe(exe_path)
+        && resolve_env(
+            envp,
+            "APPINE_NATIVE_FAST_SVC",
+            b"APPINE_NATIVE_FAST_SVC=",
+            parse_toggle,
+            true,
+        )
 }
 
 #[cfg(test)]
@@ -7029,15 +7062,39 @@ mod tests {
     #[test]
     fn fast_svc_toggle_and_lib_filter() {
         // Fast-SVC defaults on, honors explicit disable and host fallback
-        assert!(fast_svc_enabled_with_host(&[], None));
+        assert!(fast_svc_enabled_with_host(&[], b"/usr/bin/node", None));
         assert!(!fast_svc_enabled_with_host(
             &[b"APPINE_NATIVE_FAST_SVC=0".to_vec()],
+            b"/usr/bin/node",
             None
         ));
         assert!(fast_svc_enabled_with_host(
             &[b"APPINE_NATIVE_FAST_SVC=1".to_vec()],
+            b"/usr/bin/node",
             Some(b"0")
         ));
+        // Guest binary translators disable Fast-SVC even when the env toggle is on.
+        for translator in [
+            b"/usr/bin/valgrind".as_slice(),
+            b"/usr/libexec/valgrind/memcheck-arm64-linux",
+            b"/usr/libexec/valgrind/helgrind-arm64-linux",
+            b"/usr/bin/qemu-aarch64-static",
+        ] {
+            assert!(
+                !fast_svc_enabled_with_host(&[], translator, None),
+                "expected Fast-SVC disabled for {}",
+                String::from_utf8_lossy(translator)
+            );
+            assert!(
+                !fast_svc_enabled_with_host(
+                    &[b"APPINE_NATIVE_FAST_SVC=1".to_vec()],
+                    translator,
+                    None
+                ),
+                "expected Fast-SVC disabled for {} even with explicit env=1",
+                String::from_utf8_lossy(translator)
+            );
+        }
 
         // Fast-SVC library scanning targets only libc and dynamic-linker shared objects.
         for scanned in [
