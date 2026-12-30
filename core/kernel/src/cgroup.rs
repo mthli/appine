@@ -866,9 +866,9 @@ pub(crate) fn file(
         b"cpuset.cpus.partition" => "member".to_owned(),
         // The root's memory is the whole app's, measured by the OOM killer; a child cgroup's is
         // the sum of its processes' resident memory
-        b"memory.current" if root => k.oom.measure().to_string(),
+        b"memory.current" if root => crate::oom::measure(k).to_string(),
         b"memory.peak" if root => {
-            k.oom.measure();
+            crate::oom::measure(k);
             k.oom.peak.get().to_string()
         }
         b"memory.current" => {
@@ -988,7 +988,7 @@ fn events(e: &Events) -> String {
 /// so inactive_file is 0. .NET's GC computes usage as `memory.current` minus inactive_file, and
 /// without this file looks only at its own process's RSS.
 fn memory_stat(k: &Kernel) -> String {
-    let u = crate::oom::app_memory().unwrap_or_default();
+    let u = crate::oom::app_memory(k).unwrap_or_default();
     memory_stat_with(u.anon + u.swap, u.shmem, subtree_pgtables(k, ROOT))
 }
 
@@ -1786,7 +1786,7 @@ pub(crate) fn measure_memory(k: &Kernel, id: u64) -> u64 {
 /// Reset the peak to the current whole-app footprint or child subtree usage.
 fn reset_memory_peak(k: &Kernel, id: u64) -> u64 {
     if id == ROOT {
-        return k.oom.reset_peak();
+        return crate::oom::reset_peak(k);
     }
     let used = subtree_rss(k, id);
     if let Some(g) = k.cgroups.get(id) {

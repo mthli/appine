@@ -11847,9 +11847,14 @@ impl Mm {
         self.mmu.table_pages()
     }
 
-    /// Exact swapped 4 KiB pages in this address space from `/proc/self/pagemap` (bit 62).
-    /// Returns `None` when `/proc/self/pagemap` cannot be read (e.g. SELinux-enforced Android).
+    /// Exact swapped 4 KiB pages in this address space from `/proc/self/pagemap` (bit 62), or
+    /// `/proc/<host_pid>/status` `VmSwap` for Tier 3 native helpers (available even when
+    /// `/proc/self/pagemap` is blocked by SELinux).
+    /// Returns `None` when `/proc/self/pagemap` cannot be read for a non-native address space.
     pub fn exact_swap_pages(&self) -> Option<u64> {
+        if let Some(pid) = self.native_pid() {
+            return Some(crate::native::proc_swap_pages(pid));
+        }
         if !appine_hal::pagemap_readable() {
             return None;
         }
@@ -11906,6 +11911,11 @@ impl Mm {
     /// can still appear non-resident here, so callers must bound and scale this estimate by the
     /// host process's aggregate `VmSwap`.
     pub fn swappable_nonresident_pages(&self) -> u64 {
+        if self.native_pid().is_some() {
+            // Native helpers report exact VmSwap from /proc/<host_pid>/status and are not part of
+            // the host process's VmSwap fallback pool.
+            return 0;
+        }
         let mut nonresident = 0u64;
         for (&s, v) in &self.vmas {
             let host_len = v.host_len();

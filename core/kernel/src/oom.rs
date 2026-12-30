@@ -92,18 +92,6 @@ impl Default for Oom {
 }
 
 impl Oom {
-    /// The app's current memory usage (0 when it cannot be measured), noting the peak on the way.
-    pub fn measure(&self) -> u64 {
-        let used = footprint().unwrap_or(0);
-        self.note(used);
-        used
-    }
-
-    /// Reset the root memory peak to the current whole-app footprint.
-    pub fn reset_peak(&self) -> u64 {
-        self.reset_peak_with(footprint)
-    }
-
     fn reset_peak_with(&self, measure: impl FnOnce() -> Option<u64>) -> u64 {
         let used = measure().unwrap_or(0);
         self.peak.set(used);
@@ -120,6 +108,19 @@ impl Oom {
     pub fn recheck(&mut self) {
         self.next = None;
     }
+}
+
+/// The app's current whole-tree memory usage (0 when it cannot be measured), noting the peak on
+/// the way. Includes active Tier 3 native helper processes alongside the host process.
+pub(crate) fn measure(k: &Kernel) -> u64 {
+    let used = footprint(k).unwrap_or(0);
+    k.oom.note(used);
+    used
+}
+
+/// Reset the root memory peak to the current whole-tree footprint.
+pub(crate) fn reset_peak(k: &Kernel) -> u64 {
+    k.oom.reset_peak_with(|| footprint(k))
 }
 
 /// The counts in `memory.events`: how often usage exceeded `memory.high` (`high`), how often usage
@@ -168,12 +169,14 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
     let mut over = None;
     let mut near = false;
     if k.oom.limit != u64::MAX {
+        let native_pids = live_native_pids(k);
+        let needs_pss = crate::direct_arena::has_active_arenas() || !native_pids.is_empty();
         match measure_root_check(
             &k.oom,
             k.oom.limit,
-            crate::direct_arena::has_active_arenas(),
-            fast_footprint,
-            footprint,
+            needs_pss,
+            || fast_app_memory(&native_pids).map(usage_bytes),
+            || app_memory_for(&native_pids).map(usage_bytes),
             reclaim_dbt_memory,
         ) {
             Some(used) => {
@@ -278,7 +281,7 @@ fn reclaim_over_limit(k: &Kernel, domain: u64, used: u64, limit: u64) -> u64 {
         return used;
     }
     if domain == ROOT {
-        footprint()
+        footprint(k)
             .inspect(|&used| k.oom.note(used))
             .unwrap_or(used)
     } else {
@@ -303,20 +306,21 @@ fn measure_root(
     sample().or(Some(used))
 }
 
-/// Whole-app root check for [`check`]: without active Direct Arenas this is identical to
-/// [`measure_root`] (`~2 µs` `/proc/self/status`). With active Direct Arenas, `/proc/self/status`
-/// `RssShmem` double-counts `memfd` pages mapped in both `HostRegion` and `DirectArena`; so
-/// `fast_measure` serves as a cheap upper bound and `accurate_measure` (`/proc/self/smaps_rollup`
-/// PSS) is consulted only when `fast > limit` or `fast > pss_watermark`.
+/// Whole-app root check for [`check`]: without active Direct Arenas or Tier 3 native helpers this
+/// is identical to [`measure_root`] (`~2 µs` `/proc/self/status`). With active Direct Arenas or
+/// Tier 3 native helpers, `/proc/<pid>/status` `RssShmem` double-counts shared `memfd`s (Direct
+/// Arena mirrors, `NativeShm`, `ExecMemfdCache`, `wl_shm`, IPC shmem); so `fast_measure` serves
+/// as a cheap O(1) upper bound and `accurate_measure` (`/proc/<pid>/smaps_rollup` PSS) is
+/// consulted only when `fast > limit` or `fast > pss_watermark`.
 fn measure_root_check(
     oom: &Oom,
     limit: u64,
-    has_active_arenas: bool,
+    needs_pss: bool,
     fast_measure: impl Fn() -> Option<u64>,
     accurate_measure: impl Fn() -> Option<u64>,
     reclaim: impl FnOnce(),
 ) -> Option<u64> {
-    if !has_active_arenas {
+    if !needs_pss {
         return measure_root(oom, limit, fast_measure, reclaim);
     }
     let fast = fast_measure()?;
@@ -335,36 +339,96 @@ fn measure_root_check(
         .or(Some(accurate))
 }
 
-/// Fast upper-bound footprint from `/proc/self/status` minus writable W^X code views.
-fn fast_footprint() -> Option<u64> {
-    fast_app_memory().map(|u| u.anon + u.shmem + u.swap)
+/// Unique live Tier 3 native helper host PIDs owned by `k` (plus the active `--zygote` spawner
+/// when at least one native helper is live in `k`).
+fn live_native_pids(k: &Kernel) -> Vec<i32> {
+    let mut pids = Vec::new();
+    for group in k.groups.values() {
+        if let Ok(g) = group.try_borrow()
+            && let Some(proc) = g.native_proc.as_ref()
+        {
+            let pid = proc.host_pid();
+            if pid > 0 && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    if !pids.is_empty()
+        && let Some(zpid) = crate::native::zygote_host_pid()
+        && !pids.contains(&zpid)
+    {
+        pids.push(zpid);
+    }
+    pids
 }
 
-/// The app's memory usage (bytes): the sum of the items of [`app_memory`]. Returns None when it
-/// cannot be read.
-fn footprint() -> Option<u64> {
-    app_memory().map(|u| u.anon + u.shmem + u.swap)
+fn sum_helper_usage(
+    mut total: appine_hal::MemoryUsage,
+    pids: &[i32],
+    measure: impl Fn(i32) -> Option<appine_hal::MemoryUsage>,
+) -> appine_hal::MemoryUsage {
+    for &pid in pids {
+        if let Some(u) = measure(pid) {
+            total.anon = total.anon.saturating_add(u.anon);
+            total.shmem = total.shmem.saturating_add(u.shmem);
+            total.swap = total.swap.saturating_add(u.swap);
+        }
+    }
+    total
+}
+
+fn usage_bytes(u: appine_hal::MemoryUsage) -> u64 {
+    u.anon.saturating_add(u.shmem).saturating_add(u.swap)
+}
+
+/// The app's whole-tree memory usage (bytes) for kernel `k`.
+fn footprint(k: &Kernel) -> Option<u64> {
+    app_memory(k).map(usage_bytes)
 }
 
 /// Fast `/proc/self/status` memory usage with W^X writable code views subtracted from `RssShmem`.
-fn fast_app_memory() -> Option<appine_hal::MemoryUsage> {
+fn fast_self_memory() -> Option<appine_hal::MemoryUsage> {
     let mut u = appine_hal::memory_usage()?;
     u.shmem = u.shmem.saturating_sub(appine_engine::written_code_bytes());
     Some(u)
 }
 
-/// The app's memory usage, item by item. When Direct Arenas are active, prefers
-/// [`appine_hal::memory_usage_pss`] (`/proc/self/smaps_rollup` `Pss_Anon` / `Pss_Shmem` /
-/// `SwapPss`), which deduplicates `memfd` pages mapped in both `HostRegion` and `DirectArena`
-/// (as well as W^X code views) to their true physical share. Falls back to `/proc/self/status`
-/// minus `written_code_bytes()` when no Direct Arena is active or `smaps_rollup` lacks PSS fields.
-pub(crate) fn app_memory() -> Option<appine_hal::MemoryUsage> {
-    if crate::direct_arena::has_active_arenas()
-        && let Some(u) = appine_hal::memory_usage_pss()
-    {
-        return Some(u);
+/// Fast upper-bound whole-tree usage from `/proc/self/status` (minus writable W^X code views) plus
+/// O(1) `/proc/<host_pid>/status` across active native helpers.
+fn fast_app_memory(native_pids: &[i32]) -> Option<appine_hal::MemoryUsage> {
+    let base = fast_self_memory()?;
+    if native_pids.is_empty() {
+        return Some(base);
     }
-    fast_app_memory()
+    Some(sum_helper_usage(
+        base,
+        native_pids,
+        crate::native::proc_memory_usage,
+    ))
+}
+
+fn app_memory_for(native_pids: &[i32]) -> Option<appine_hal::MemoryUsage> {
+    let needs_pss = crate::direct_arena::has_active_arenas() || !native_pids.is_empty();
+    if !needs_pss {
+        return fast_self_memory();
+    }
+    let base = appine_hal::memory_usage_pss().or_else(fast_self_memory)?;
+    if native_pids.is_empty() {
+        return Some(base);
+    }
+    Some(sum_helper_usage(base, native_pids, |pid| {
+        crate::native::proc_memory_usage_pss(pid).or_else(|| crate::native::proc_memory_usage(pid))
+    }))
+}
+
+/// The app's whole-tree memory usage, item by item. When Direct Arenas or Tier 3 native helpers
+/// are active, prefers `/proc/<pid>/smaps_rollup` (`Pss_Anon` / `Pss_Shmem` / `SwapPss`) across
+/// the host process and active helpers, which deduplicates shared `memfd`s (Direct Arena mirrors,
+/// W^X code views, `NativeShm`, `ExecMemfdCache`, `wl_shm`, IPC shmem) to their true physical
+/// share. Falls back to `/proc/<pid>/status` when no arena/helper is active or `smaps_rollup`
+/// lacks PSS fields.
+pub(crate) fn app_memory(k: &Kernel) -> Option<appine_hal::MemoryUsage> {
+    app_memory_for(&live_native_pids(k))
 }
 
 /// Gives an exiting victim time to release memory, then tries droppable reclaim before
@@ -543,6 +607,9 @@ fn fallback_swap_context(k: &Kernel, host_swap_pages: u64) -> SwapContext {
 }
 
 fn swap_pages_for_mm(mm: &crate::mm::Mm, ctx: &SwapContext) -> u64 {
+    if mm.native_pid().is_some() {
+        return mm.exact_swap_pages().unwrap_or(0);
+    }
     match ctx {
         SwapContext::Exact => mm.exact_swap_pages().unwrap_or(0),
         SwapContext::Zero => 0,
@@ -675,7 +742,7 @@ pub(crate) fn proc_score(k: &Kernel, g: &ThreadGroup) -> u64 {
         let points = badness_points(g, rss_tables.saturating_add(swap), total);
         ((1000 + points * 1000 / total) * 2 / 3).max(0) as u64
     };
-    if appine_hal::pagemap_readable() {
+    if mm.native_pid().is_some() || appine_hal::pagemap_readable() {
         return scaled(mm.exact_swap_pages().unwrap_or(0));
     }
     let host_swap = appine_hal::host_swap_bytes().unwrap_or(0) / PAGE_SIZE;
@@ -740,12 +807,19 @@ fn log_killed(k: &Kernel, g: &ThreadGroup, task: Option<&crate::task::Task>) {
         let mm = res.mm.borrow();
         vm = mm.size() / 1024;
         pgtables = mm.pgtables_bytes() / 1024;
-        for r in mm.regions() {
-            let pages = mm.resident_in(r.start, r.end - r.start);
-            match (r.file, r.shared) {
-                (Some(_), _) => file += pages * 4,
-                (None, true) => shmem += pages * 4,
-                (None, false) => anon += pages * 4,
+        if mm.native_pid().is_some() {
+            let (a, f, s) = mm.resident_split();
+            anon = a * 4;
+            file = f * 4;
+            shmem = s * 4;
+        } else {
+            for r in mm.regions() {
+                let pages = mm.resident_in(r.start, r.end - r.start);
+                match (r.file, r.shared) {
+                    (Some(_), _) => file += pages * 4,
+                    (None, true) => shmem += pages * 4,
+                    (None, false) => anon += pages * 4,
+                }
             }
         }
     }
@@ -1137,14 +1211,14 @@ mod tests {
         let init = Mm::new().into_shared();
         let init_addr = dirty_mapping(&init, 16, 0x13, flags::MAP_DROPPABLE);
         let _init = add_process(&mut k, INIT, 0, ROOT, init.clone());
-        let baseline = footprint().unwrap();
+        let baseline = footprint(&k).unwrap();
         let addr = dirty_mapping(&mm, 4096, 0x32, flags::MAP_DROPPABLE);
-        let used = footprint().unwrap();
+        let used = footprint(&k).unwrap();
         assert!(used > baseline + (8 << 20));
         k.oom.limit = baseline + (used - baseline) / 2;
 
         check(&mut k, &shared);
-        assert!(footprint().unwrap() <= k.oom.limit);
+        assert!(footprint(&k).unwrap() <= k.oom.limit);
         assert!(!task.killed.get());
         let events = k.cgroups.get(ROOT).unwrap().mem_events;
         assert_eq!((events.max, events.oom, events.oom_kill), (0, 0, 0));
@@ -1296,10 +1370,11 @@ mod tests {
         oom.note(1024);
         assert_eq!(oom.peak.get(), 1024);
 
-        oom.peak.set(u64::MAX);
-        let used = oom.reset_peak();
+        let k = Kernel::new(Tier::Interpreter);
+        k.oom.peak.set(u64::MAX);
+        let used = reset_peak(&k);
         assert!(used < u64::MAX);
-        assert_eq!(oom.peak.get(), used);
+        assert_eq!(k.oom.peak.get(), used);
     }
 
     #[test]
@@ -1388,7 +1463,7 @@ mod tests {
 
         // Start from a clean pool so we can observe real pooled DBT memory being reclaimed.
         appine_engine::trim_dbt_pool();
-        let baseline = footprint().expect("footprint readable on Linux");
+        let baseline = footprint(&k).expect("footprint readable on Linux");
 
         // Populate the DBT pool with keyed instances containing translated blocks: each distinct
         // key keeps its code cache + translation tables in the pool when dropped.
@@ -1419,7 +1494,7 @@ mod tests {
         }
         unsafe { appine_hal::unmap(code, code_len) };
 
-        let with_pool = footprint().unwrap();
+        let with_pool = footprint(&k).unwrap();
         assert!(
             with_pool > baseline,
             "pooled DBT instances should increase footprint: baseline={baseline}, with_pool={with_pool}"
@@ -1431,7 +1506,7 @@ mod tests {
 
         let _ = check(&mut k, &shared);
 
-        let after = footprint().unwrap();
+        let after = footprint(&k).unwrap();
         assert!(
             after <= limit,
             "trim_dbt_pool during oom::check should drop footprint below limit: \
@@ -1503,11 +1578,11 @@ mod tests {
                 * appine_hal::page_size()
         };
         let mapped = virtual_bytes();
-        k.oom.limit = footprint().unwrap() - (2 << 20);
+        k.oom.limit = footprint(&k).unwrap() - (2 << 20);
         check(&mut k, &shared);
         assert_eq!(appine_engine::written_code_bytes(), 0);
         assert!(virtual_bytes() + 8 * 64 * 1024 <= mapped);
-        let after = footprint().unwrap();
+        let after = footprint(&k).unwrap();
         assert!(
             after <= k.oom.limit,
             "footprint {after} exceeds {}",
@@ -1764,5 +1839,33 @@ mod tests {
         assert!(reclaimed.get());
         assert_eq!(accurate_calls.get(), 3);
         assert_eq!(oom.peak.get(), 4100u64 << 20);
+    }
+
+    #[test]
+    fn sum_helper_usage_aggregates_native_helpers_and_ignores_exited() {
+        let base = appine_hal::MemoryUsage {
+            anon: 10 << 20,
+            shmem: 2 << 20,
+            swap: 1 << 20,
+        };
+        let pids = [101, 102, 103];
+        let total = sum_helper_usage(base, &pids, |pid| match pid {
+            101 => Some(appine_hal::MemoryUsage {
+                anon: 40 << 20,
+                shmem: 4 << 20,
+                swap: 2 << 20,
+            }),
+            102 => None, // helper exited mid-scan
+            103 => Some(appine_hal::MemoryUsage {
+                anon: 30 << 20,
+                shmem: 1 << 20,
+                swap: 0,
+            }),
+            _ => unreachable!(),
+        });
+        assert_eq!(total.anon, 80 << 20);
+        assert_eq!(total.shmem, 7 << 20);
+        assert_eq!(total.swap, 3 << 20);
+        assert_eq!(usage_bytes(total), 90 << 20);
     }
 }

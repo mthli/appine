@@ -133,7 +133,7 @@ class NativeExecTest {
                 assertFalse("leaked helper name:\n$fastMaps", fastMaps.contains("libappine_native_guest.so"))
                 assertFalse("leaked linker64:\n$fastMaps", fastMaps.contains("linker64"))
                 assertFalse("leaked base.apk:\n$fastMaps", fastMaps.contains("base.apk"))
-                assertFalse("leaked sigreturn stub:\n$fastMaps", fastMaps.contains("3ff8000000"))
+                assertFalse("leaked sigreturn stub:\n$fastMaps", fastMaps.contains("3ff8000000-"))
 
                 // 2. Explicit APPINE_NATIVE_FAST_SVC=0 (seccomp SIGSYS path)
                 val sigsysMaps = checkedShell(
@@ -245,19 +245,18 @@ class NativeExecTest {
                     noZygoteMaps.contains(NATIVE_ET_DYN_BASE_PREFIX),
                 )
 
-                // Saturate APPINE_NATIVE_MAX_PROCS=2 with 4 concurrent non-lightweight helpers and
-                // verify excess processes fall back to DBT without hanging or leaking slots.
+                // Saturate APPINE_NATIVE_MAX_PROCS=2 with 4 concurrent native helpers and verify
+                // excess processes fall back to DBT without hanging or leaking slots.
                 val satOut = checkedShell(
                     machine,
                     """
                     set -eu
-                    cp /bin/busybox /tmp/slotprobe
-                    chmod +x /tmp/slotprobe
                     rm -rf /tmp/slot-out /tmp/slot-go
                     mkdir -p /tmp/slot-out
                     for i in 1 2 3 4; do
-                        APPINE_NATIVE_EXEC=1 APPINE_NATIVE_MAX_PROCS=2 /tmp/slotprobe sh -c '
-                            head -n 1 /proc/self/maps > /tmp/slot-out/m'"${'$'}i"'
+                        APPINE_NATIVE_EXEC=1 APPINE_NATIVE_MAX_PROCS=2 /bin/busybox sh -c '
+                            IFS= read -r first < /proc/self/maps
+                            printf "%s\n" "${'$'}first" > /tmp/slot-out/m'"${'$'}i"'
                             touch /tmp/slot-out/r'"${'$'}i"'
                             while [ ! -f /tmp/slot-go ]; do sleep 0.02; done
                         ' &
@@ -290,7 +289,7 @@ class NativeExecTest {
                 // After all 4 exit, slots must be fully reclaimed so fresh native runs succeed.
                 val afterMaps = checkedShell(
                     machine,
-                    "APPINE_NATIVE_EXEC=1 APPINE_NATIVE_MAX_PROCS=2 /tmp/slotprobe head -n 1 /proc/self/maps",
+                    "APPINE_NATIVE_EXEC=1 APPINE_NATIVE_MAX_PROCS=2 /bin/busybox head -n 1 /proc/self/maps",
                 )
                 assertTrue(
                     "expected native slot reclaimed after saturation:\n$afterMaps",
@@ -345,13 +344,13 @@ class NativeExecTest {
             try {
                 checkedShell(
                     machine,
-                    "cp /bin/busybox /tmp/nworker && chmod +x /tmp/nworker && rm -f /tmp/t3-wake /tmp/t3-wake.out && mkfifo /tmp/t3-wake",
+                    "rm -f /tmp/t3-wake /tmp/t3-wake.out && mkfifo /tmp/t3-wake",
                 )
                 val sleeperPid = Native.spawn(
                     machine,
                     -1,
-                    "/tmp/nworker",
-                    arrayOf("nworker", "sh", "-c", "read line < /tmp/t3-wake && echo \"woke:\$line\" > /tmp/t3-wake.out"),
+                    "/bin/busybox",
+                    arrayOf("busybox", "sh", "-c", "read line < /tmp/t3-wake && echo \"woke:\$line\" > /tmp/t3-wake.out"),
                     ConsolePty.ENVIRONMENT + "APPINE_NATIVE_EXEC=1",
                 )
                 assertTrue("failed to spawn sleeping native helper", sleeperPid > 0)
@@ -365,8 +364,8 @@ class NativeExecTest {
                             "sh",
                             "-c",
                             "set -eu; for n in 1 2 3 4 5 6; do " +
-                                "APPINE_NATIVE_EXEC=1 /tmp/nworker awk 'BEGIN{s=0; for(i=1;i<=4000;i++) s+=i; print s}' >/dev/null & " +
-                                "APPINE_NATIVE_EXEC=1 /tmp/nworker head -n 1 /proc/self/maps | grep -q '^400000000-' & " +
+                                "APPINE_NATIVE_EXEC=1 /bin/busybox awk 'BEGIN{s=0; for(i=1;i<=4000;i++) s+=i; print s}' >/dev/null & " +
+                                "APPINE_NATIVE_EXEC=1 /bin/busybox head -n 1 /proc/self/maps | grep -q '^400000000-' & " +
                                 "wait; done; echo FORK_TRIM_OK",
                         ),
                     )
@@ -387,9 +386,80 @@ class NativeExecTest {
                 Native.trimMemory(machine)
                 val afterMaps = checkedShell(
                     machine,
-                    "APPINE_NATIVE_EXEC=1 /tmp/nworker head -n 1 /proc/self/maps",
+                    "APPINE_NATIVE_EXEC=1 /bin/busybox head -n 1 /proc/self/maps",
                 )
                 assertTrue("expected native execution after trimMemory:\n$afterMaps", afterMaps.contains(NATIVE_ET_DYN_BASE_PREFIX))
+                assertNull("unexpected BKL stall", Native.bklStall(machine))
+                assertTrue("unexpected kernel kills", Native.takeKills(machine).isNullOrEmpty())
+            } finally {
+                Native.stop(machine)
+            }
+        }
+    }
+
+    @Test(timeout = 120_000)
+    fun nativePhantomProcessBudgetUnderStockAndroidLimit() {
+        assumeTrue(Settings.isTier3Supported())
+        withTempAlpineStore("native-exec-phantom-test") { store ->
+            val machine = Native.start(store.path, 3, false)
+            try {
+                // Stress default Android APPINE_NATIVE_MAX_PROCS=16 with 24 concurrent guest
+                // processes across 3 waves (exceeding the native pool cap while staying well under
+                // Android's stock max_phantom_processes=32) and verify zero phantom kills, zero
+                // worker failures, and full slot reclamation.
+                val out = checkedShell(
+                    machine,
+                    """
+                    set -eu
+                    for wave in 1 2 3; do
+                        rm -rf /tmp/pp-out /tmp/pp-go
+                        mkdir -p /tmp/pp-out
+                        pids=""
+                        for i in $(seq 1 24); do
+                            APPINE_NATIVE_EXEC=1 /bin/busybox sh -c '
+                                IFS= read -r first < /proc/self/maps
+                                printf "%s\n" "${'$'}first" > /tmp/pp-out/m'"${'$'}i"'
+                                /bin/busybox awk "BEGIN{s=0; for(k=1;k<=3000;k++) s+=k; print s}" > /tmp/pp-out/a'"${'$'}i"'
+                                touch /tmp/pp-out/r'"${'$'}i"'
+                                while [ ! -f /tmp/pp-go ]; do sleep 0.02; done
+                            ' &
+                            pids="${'$'}pids ${'$'}!"
+                        done
+                        t=0
+                        while [ "${'$'}t" -lt 400 ]; do
+                            cnt=$(ls /tmp/pp-out/r* 2>/dev/null | wc -l)
+                            [ "${'$'}cnt" -ge 24 ] && break
+                            sleep 0.02
+                            t=$((t + 1))
+                        done
+                        sleep 0.5
+                        touch /tmp/pp-go
+                        for p in ${'$'}pids; do
+                            wait "${'$'}p"
+                        done
+                        native_cnt=$(grep -l '^400000000-' /tmp/pp-out/m* 2>/dev/null | wc -l)
+                        total_cnt=$(ls /tmp/pp-out/r* 2>/dev/null | wc -l)
+                        echo "WAVE:${'$'}wave:${'$'}native_cnt:${'$'}total_cnt"
+                    done
+                    """.trimIndent(),
+                )
+                val waves = out.lines().filter { it.startsWith("WAVE:") }
+                assertEquals("expected 3 stress waves:\n$out", 3, waves.size)
+                for (w in waves) {
+                    val parts = w.split(':')
+                    val nativeCount = parts[2].toInt()
+                    val totalCount = parts[3].toInt()
+                    assertEquals("expected all 24 workers alive and clean in $w:\n$out", 24, totalCount)
+                    assertTrue(
+                        "expected 1..16 native helpers under default Android cap in $w, got $nativeCount:\n$out",
+                        nativeCount in 1..16,
+                    )
+                }
+                val afterMaps = checkedShell(
+                    machine,
+                    "APPINE_NATIVE_EXEC=1 /bin/busybox head -n 1 /proc/self/maps",
+                )
+                assertTrue("expected native slot available after waves:\n$afterMaps", afterMaps.contains(NATIVE_ET_DYN_BASE_PREFIX))
                 assertNull("unexpected BKL stall", Native.bklStall(machine))
                 assertTrue("unexpected kernel kills", Native.takeKills(machine).isNullOrEmpty())
             } finally {

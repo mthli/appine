@@ -1407,9 +1407,52 @@ pub(crate) struct ProcReservation {
     committed: bool,
 }
 
+/// Hard ceiling on transient `fork()` burst slots on Android when `cap <= 26`, keeping total
+/// child OS processes (helpers + `--zygote` + `logcat`) safely below stock Android's
+/// `max_phantom_processes = 32`.
+#[cfg(target_os = "android")]
+const ANDROID_FORK_BURST_CEILING: usize = 26;
+
+/// Returns the transient `ACTIVE_PROCS` limit used by `execute_fork` so an already-native process
+/// can still `fork()` (e.g. `fork+execve` where the child drops back to DBT at `execve`) even when
+/// `ACTIVE_PROCS` has reached the steady-state `execve` admission cap `cap`.
+fn fork_burst_cap(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let burst = cap.saturating_add(cap.clamp(4, 10));
+    #[cfg(target_os = "android")]
+    if cap <= ANDROID_FORK_BURST_CEILING {
+        return burst.min(ANDROID_FORK_BURST_CEILING);
+    }
+    burst
+}
+
 impl ProcReservation {
     fn try_acquire(cap: usize) -> Option<Self> {
-        if cap == 0 {
+        Self::try_acquire_with_limit(cap, cap)
+    }
+
+    /// Acquires a helper slot for `execute_fork` (runs strictly off-BKL): allows transient burst
+    /// headroom above `cap` via [`fork_burst_cap`] and waits briefly if burst slots are momentarily
+    /// saturated by concurrent `fork+execve` children transitioning back to DBT.
+    fn try_acquire_for_fork(cap: usize) -> Option<Self> {
+        let limit = fork_burst_cap(cap);
+        if let Some(r) = Self::try_acquire_with_limit(cap, limit) {
+            return Some(r);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if let Some(r) = Self::try_acquire_with_limit(cap, limit) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    fn try_acquire_with_limit(cap: usize, limit: usize) -> Option<Self> {
+        if limit == 0 {
             ACTIVE_PROCS.fetch_add(1, Ordering::AcqRel);
             return Some(Self {
                 cap,
@@ -1418,7 +1461,7 @@ impl ProcReservation {
         }
         let mut cur = ACTIVE_PROCS.load(Ordering::Acquire);
         loop {
-            if cur >= cap {
+            if cur >= limit {
                 return None;
             }
             match ACTIVE_PROCS.compare_exchange_weak(
@@ -3616,7 +3659,7 @@ pub(crate) fn execute_fork(
     proc: &Arc<NativeProc>,
     slot_idx: usize,
 ) -> Result<(Arc<NativeProc>, i32, ForkFlightGuard), Errno> {
-    let reservation = ProcReservation::try_acquire(proc.max_procs).ok_or(Errno::EAGAIN)?;
+    let reservation = ProcReservation::try_acquire_for_fork(proc.max_procs).ok_or(Errno::EAGAIN)?;
     let child_shm = ShmMapping::create()?;
     let (child_host_ctrl, child_guest_ctrl) = create_ctrl_socketpair()?;
 
@@ -4206,6 +4249,7 @@ impl ZygoteClient {
         Self::set_socket_timeouts(host_sock.as_raw_fd());
         let pid = spawn_via_persistent_thread(helper, None, z_sock.as_raw_fd(), true)?;
         drop(z_sock);
+        ZYGOTE_HOST_PID.store(pid, Ordering::Release);
         Ok(Self {
             helper: helper.clone(),
             pid,
@@ -4232,6 +4276,8 @@ impl ZygoteClient {
         };
         if wr == self.pid || (wr < 0 && last_errno(0) == Errno::ECHILD) {
             self.reaped.store(true, Ordering::Release);
+            let _ =
+                ZYGOTE_HOST_PID.compare_exchange(self.pid, 0, Ordering::AcqRel, Ordering::Relaxed);
             true
         } else {
             false
@@ -4313,6 +4359,7 @@ impl ZygoteClient {
 
 impl Drop for ZygoteClient {
     fn drop(&mut self) {
+        let _ = ZYGOTE_HOST_PID.compare_exchange(self.pid, 0, Ordering::AcqRel, Ordering::Relaxed);
         if self.pid > 0 && !self.reaped.swap(true, Ordering::AcqRel) {
             unsafe {
                 libc::kill(self.pid, libc::SIGKILL);
@@ -4330,6 +4377,15 @@ impl Drop for ZygoteClient {
 }
 
 static ZYGOTE_SPAWNER: Mutex<Option<ZygoteClient>> = Mutex::new(None);
+/// Lock-free mirror of the active `--zygote` spawner PID for OOM accounting under the BKL
+/// (never locks `ZYGOTE_SPAWNER`, which can be held across 2 s spawn RPCs).
+static ZYGOTE_HOST_PID: AtomicI32 = AtomicI32::new(0);
+
+/// Returns the active `--zygote` helper host PID without acquiring `ZYGOTE_SPAWNER`.
+pub(crate) fn zygote_host_pid() -> Option<i32> {
+    let pid = ZYGOTE_HOST_PID.load(Ordering::Acquire);
+    (pid > 0).then_some(pid)
+}
 
 fn alloc_helper_channels() -> Result<(ShmMapping, OwnedFd, OwnedFd), Errno> {
     let shm = ShmMapping::create()?;
@@ -6575,6 +6631,7 @@ pub(crate) fn parse_proc_smaps(host_pid: i32, mm: &crate::mm::Mm) -> Vec<NativeS
 struct HostStatusKb {
     vm_lck_kb: u64,
     vm_rss_kb: u64,
+    vm_swap_kb: u64,
     rss_anon_kb: u64,
     rss_file_kb: u64,
     rss_shmem_kb: u64,
@@ -6588,6 +6645,8 @@ fn parse_host_status_kb(raw: &str) -> HostStatusKb {
             st.vm_lck_kb = parse_kb_field(rest);
         } else if let Some(rest) = line.strip_prefix("VmRSS:") {
             st.vm_rss_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("VmSwap:") {
+            st.vm_swap_kb = parse_kb_field(rest);
         } else if let Some(rest) = line.strip_prefix("RssAnon:") {
             st.rss_anon_kb = parse_kb_field(rest);
             st.has_split = true;
@@ -6600,6 +6659,29 @@ fn parse_host_status_kb(raw: &str) -> HostStatusKb {
         }
     }
     st
+}
+
+fn parse_smaps_rollup_usage(raw: &str) -> Option<appine_hal::MemoryUsage> {
+    let mut pss_anon_kb = None;
+    let mut pss_shmem_kb = None;
+    let mut swap_pss_kb = None;
+    let mut swap_kb = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Pss_Anon:") {
+            pss_anon_kb = Some(parse_kb_field(rest));
+        } else if let Some(rest) = line.strip_prefix("Pss_Shmem:") {
+            pss_shmem_kb = Some(parse_kb_field(rest));
+        } else if let Some(rest) = line.strip_prefix("SwapPss:") {
+            swap_pss_kb = Some(parse_kb_field(rest));
+        } else if let Some(rest) = line.strip_prefix("Swap:") {
+            swap_kb = Some(parse_kb_field(rest));
+        }
+    }
+    Some(appine_hal::MemoryUsage {
+        anon: pss_anon_kb?.saturating_mul(1024),
+        shmem: pss_shmem_kb?.saturating_mul(1024),
+        swap: swap_pss_kb.or(swap_kb).unwrap_or(0).saturating_mul(1024),
+    })
 }
 
 /// Reads O(1) memory counters from the helper's `/proc/<host_pid>/status` (no kernel page-table
@@ -6629,6 +6711,37 @@ pub(crate) fn proc_rss_split_pages(host_pid: i32) -> (u64, u64, u64) {
 pub(crate) fn proc_rss_pages(host_pid: i32) -> u64 {
     let (anon, file, shmem) = proc_rss_split_pages(host_pid);
     anon + file + shmem
+}
+
+/// Computes swapped 4 KiB pages (`VmSwap`) for a native helper process from O(1)
+/// `/proc/<host_pid>/status` counters (works even when `/proc/self/pagemap` is unreadable).
+pub(crate) fn proc_swap_pages(host_pid: i32) -> u64 {
+    read_host_status_kb(host_pid).map_or(0, |st| st.vm_swap_kb / 4)
+}
+
+/// Reads O(1) anonymous + shmem + swap memory usage (bytes) for a native helper process from
+/// `/proc/<host_pid>/status`, used as the fast upper bound in root OOM polling.
+pub(crate) fn proc_memory_usage(host_pid: i32) -> Option<appine_hal::MemoryUsage> {
+    let st = read_host_status_kb(host_pid)?;
+    let (anon_kb, shmem_kb) = if st.has_split {
+        (st.rss_anon_kb, st.rss_shmem_kb)
+    } else {
+        (st.vm_rss_kb, 0)
+    };
+    Some(appine_hal::MemoryUsage {
+        anon: anon_kb.saturating_mul(1024),
+        shmem: shmem_kb.saturating_mul(1024),
+        swap: st.vm_swap_kb.saturating_mul(1024),
+    })
+}
+
+/// Reads proportional anonymous + shmem + swap memory usage (bytes) for a native helper process
+/// from `/proc/<host_pid>/smaps_rollup` (`Pss_Anon`, `Pss_Shmem`, `SwapPss` / `Swap`), so shared
+/// `NativeShm`, `ExecMemfdCache`, `wl_shm`, and IPC `memfd`s are deduplicated across the process
+/// tree during root OOM accounting.
+pub(crate) fn proc_memory_usage_pss(host_pid: i32) -> Option<appine_hal::MemoryUsage> {
+    let raw = std::fs::read_to_string(format!("/proc/{host_pid}/smaps_rollup")).ok()?;
+    parse_smaps_rollup_usage(&raw)
 }
 
 /// Computes total locked guest bytes (`VmLck`, `RLIMIT_MEMLOCK`) for a native helper process,
@@ -9799,6 +9912,78 @@ RssShmem:\t      40 kB\n";
         main_thread.release_for_exit();
         drop(main_thread);
         drop(proc);
+        assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base);
+    }
+
+    #[test]
+    fn parse_host_status_and_smaps_rollup_usage_handles_swap_and_pss() {
+        let status = "\
+Name:\tguest\n\
+VmRSS:\t  12340 kB\n\
+RssAnon:\t  8192 kB\n\
+RssFile:\t  2048 kB\n\
+RssShmem:\t  2100 kB\n\
+VmLck:\t     64 kB\n\
+VmSwap:\t   4096 kB\n";
+        let st = parse_host_status_kb(status);
+        assert_eq!(st.vm_rss_kb, 12340);
+        assert_eq!(st.rss_anon_kb, 8192);
+        assert_eq!(st.rss_file_kb, 2048);
+        assert_eq!(st.rss_shmem_kb, 2100);
+        assert_eq!(st.vm_lck_kb, 64);
+        assert_eq!(st.vm_swap_kb, 4096);
+        assert!(st.has_split);
+
+        let rollup = "\
+00000000-ffffffff ---p 00000000 00:00 0 [rollup]\n\
+Rss:               12340 kB\n\
+Pss:                9000 kB\n\
+Pss_Anon:           8000 kB\n\
+Pss_File:            500 kB\n\
+Pss_Shmem:           500 kB\n\
+Swap:               4096 kB\n\
+SwapPss:            2048 kB\n";
+        let pss = parse_smaps_rollup_usage(rollup).expect("rollup parsed");
+        assert_eq!(pss.anon, 8000 * 1024);
+        assert_eq!(pss.shmem, 500 * 1024);
+        assert_eq!(pss.swap, 2048 * 1024);
+
+        // Missing SwapPss falls back to Swap; missing Pss_Anon/Pss_Shmem returns None.
+        let rollup_no_swappss = "Pss_Anon: 100 kB\nPss_Shmem: 40 kB\nSwap: 16 kB\n";
+        let pss2 = parse_smaps_rollup_usage(rollup_no_swappss).expect("rollup fallback");
+        assert_eq!(pss2.swap, 16 * 1024);
+        assert!(parse_smaps_rollup_usage("Rss: 100 kB\n").is_none());
+
+        // Self-check against the live test process.
+        let my_pid = std::process::id() as i32;
+        let live = proc_memory_usage(my_pid).expect("self /proc/<pid>/status readable");
+        assert!(live.anon + live.shmem > 0);
+        if let Some(live_pss) = proc_memory_usage_pss(my_pid) {
+            assert!(live_pss.anon + live_pss.shmem > 0);
+        }
+    }
+
+    #[test]
+    fn fork_burst_reservation_permits_fork_when_exec_cap_is_saturated() {
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
+        let base = ACTIVE_PROCS.load(Ordering::Acquire);
+        let cap = base + 2;
+        assert_eq!(fork_burst_cap(0), 0);
+        assert!(fork_burst_cap(2) >= 6);
+        assert!(fork_burst_cap(16) <= 26);
+
+        let r1 = ProcReservation::try_acquire(cap).expect("slot 1");
+        let r2 = ProcReservation::try_acquire(cap).expect("slot 2");
+        // Steady-state exec admission is now saturated.
+        assert!(ProcReservation::try_acquire(cap).is_none());
+        // An already-native process calling fork() still gets a transient burst slot while
+        // preserving the child's soft cap (`cap`).
+        let rf = ProcReservation::try_acquire_for_fork(cap).expect("fork burst slot");
+        assert_eq!(rf.cap(), cap);
+        assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base + 3);
+        drop(rf);
+        drop(r2);
+        drop(r1);
         assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base);
     }
 }

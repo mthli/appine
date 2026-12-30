@@ -2635,6 +2635,163 @@ __attribute__((noreturn)) void _start(void) {
 }
 
 #[test]
+fn tier3_oom_memory_limit_accounts_for_helper_rss_and_kills_hog() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping tier3_oom_memory_limit: no C compiler found");
+        return;
+    };
+    let (_, helper_path) = output("libappine_native_guest_oom.so");
+    let (_, src_base) = output("tier3_oom_hog");
+    let src_path = src_base.with_extension("c");
+    let (_, bin_path) = output("tier3_oom_hog_bin");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        src_path.clone(),
+        bin_path.clone(),
+    ]);
+    build_native_guest_helper(&cc, &helper_path);
+
+    // Freestanding static AArch64 guest that maps and dirties `mb` MiB of private anonymous memory
+    // in 4 MiB chunks with a brief 10 ms nanosleep between chunks so Appine's 20 ms OOM poller
+    // observes helper RSS growth cleanly.
+    std::fs::write(
+        &src_path,
+        r#"
+typedef unsigned long u64;
+typedef long i64;
+struct timespec { i64 sec; i64 nsec; };
+
+static i64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    register u64 x8 __asm__("x8") = nr;
+    register u64 x0 __asm__("x0") = a0;
+    register u64 x1 __asm__("x1") = a1;
+    register u64 x2 __asm__("x2") = a2;
+    register u64 x3 __asm__("x3") = a3;
+    register u64 x4 __asm__("x4") = a4;
+    register u64 x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+        : "memory");
+    return (i64)x0;
+}
+
+static u64 parse_u64(const char *s) {
+    u64 v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (u64)(*s - '0');
+        s++;
+    }
+    return v;
+}
+
+void c_main(u64 *sp) {
+    u64 argc = sp[0];
+    u64 target_mb = 16;
+    if (argc >= 2) {
+        target_mb = parse_u64((const char *)sp[2]);
+    }
+    const u64 chunk = 4ULL << 20;
+    u64 n_chunks = (target_mb + 3) / 4;
+    struct timespec ts = { 0, 10000000 }; // 10 ms
+    for (u64 i = 0; i < n_chunks; i++) {
+        i64 addr = sc6(222, 0, chunk, 3, 0x22, (u64)-1, 0); // mmap RW PRIVATE|ANON
+        if (addr < 0) sc6(94, 2, 0, 0, 0, 0, 0);
+        volatile unsigned char *p = (volatile unsigned char *)(u64)addr;
+        for (u64 off = 0; off < chunk; off += 4096) {
+            p[off] = (unsigned char)(i ^ (off >> 12));
+        }
+        sc6(101, (u64)&ts, 0, 0, 0, 0, 0); // nanosleep
+    }
+    // Hold pages briefly after reaching target so the OOM poller runs at least twice.
+    for (int i = 0; i < 6; i++) {
+        sc6(101, (u64)&ts, 0, 0, 0, 0, 0);
+    }
+    sc6(94, 0, 0, 0, 0, 0, 0); // exit_group(0)
+    for (;;) {}
+}
+
+__asm__(
+    ".globl _start\n"
+    "_start:\n"
+    "  mov x0, sp\n"
+    "  bl c_main\n"
+    "  b .\n"
+);
+"#,
+    )
+    .unwrap();
+
+    let status = Command::new(&cc)
+        .args([
+            "-O2",
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-Wl,--build-id=none",
+            "-o",
+        ])
+        .arg(&bin_path)
+        .arg(&src_path)
+        .status()
+        .expect("compile oom_hog");
+    assert!(status.success(), "compiling oom_hog failed");
+
+    let run_hog = |mb: &str| {
+        Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args([
+                "--tier",
+                "3",
+                "--native-guest",
+                helper_path.to_str().unwrap(),
+                "--memory-limit",
+                "96M",
+                "--",
+                bin_path.to_str().unwrap(),
+                mb,
+            ])
+            .env("APPINE_NATIVE_EXEC", "1")
+            .output()
+            .expect("run oom_hog")
+    };
+
+    // 1. Staying well under --memory-limit 96M succeeds without false OOM kills.
+    let ok_out = run_hog("20");
+    assert!(
+        ok_out.status.success(),
+        "20 MiB Tier 3 helper should survive --memory-limit 96M; status={:?}, stderr={}",
+        ok_out.status,
+        stderr(&ok_out)
+    );
+
+    // 2. Exceeding --memory-limit 96M inside the Tier 3 helper must trigger Appine's OOM killer
+    //    and report the helper's real RSS instead of letting helpers bypass the limit.
+    let kill_out = run_hog("200");
+    let err = stderr(&kill_out);
+    assert_eq!(
+        kill_out.status.code(),
+        Some(137),
+        "200 MiB Tier 3 helper must be SIGKILLed (137) under --memory-limit 96M; status={:?}, stderr={err}",
+        kill_out.status
+    );
+    assert!(
+        err.contains("appine: out of memory: killed process"),
+        "expected Appine OOM kill message in stderr, got: {err}"
+    );
+    // Verify the OOM line reports a real helper RSS (>= 32 MiB), not 0 kB.
+    let rss_kb = err
+        .split("rss:")
+        .nth(1)
+        .and_then(|s| s.split("kB").next())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(
+        rss_kb >= 32 * 1024,
+        "expected helper RSS >= 32768 kB in OOM kill report, got {rss_kb} kB; stderr={err}"
+    );
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");
