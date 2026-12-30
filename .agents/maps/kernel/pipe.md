@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/pipe.md` for the paired decision history (decisions from before the split are D31 and D54 in `.agents/decisions/kernel/vfs.md`).
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 13 confirmed, 1 partial patched, 0 refuted; 3 confirmed technical debt items)
+>
+> Maintained: 2026-12-31 (targeted verification only since the full mapping; latest change: optional VmSource::mapping PageWatch for Tier 3 native vmsplice direct Mm::read)
 
 ## Responsibilities
 
@@ -19,7 +21,7 @@ Outside: fd tables/reopens (`kernel/files`), regular-file/sendfile I/O (`kernel/
 - `FastPipe` — `Sync` bridge holding `kernel_id`, `lock: Mutex<()>` (`try_lock` only), `poll_state: AtomicU32` (low 16 bits read events, bits 16..30 write events, bit 31 `FAST_PIPE_DYNAMIC` for FIFO/external-source/dropped pipes), and `inner: UnsafeCell<PipeCore>`.
 - `PipeCore` — `Send` core state: `PipeBytes` (power-of-two `MaybeUninit<u8>` ring buffer with raw-pointer copy support), `slots: VecDeque<CoreSlot>` (`start`, `end`, `mergeable`), `vm_slots`, `reserved`, `capacity`, `readers`, `writers`, `ino`, `fifo: Option<Ino>`, `reader_opens`, `writer_opens`, `writes`/`room` (`EPOLLET` counters), `splicing`, `fast_atime_ns`/`fast_mtime_ns`, and `has_external_source`.
 - `PipeUserPage<'a>` (`pub(crate)`) — single-page translated guest slice (`1..=PIPE_BUF`, no page crossing) for raw-pointer copies without constructing `&[u8]`/`&mut [u8]` over guest RAM.
-- `VmSource` — live `vmsplice` backing (`Weak<RefCell<Mm>>`, guest `page`, `appine_engine::PageWatch`).
+- `VmSource` — live `vmsplice` backing (`Weak<RefCell<Mm>>`, guest `page`, `Option<appine_engine::PageWatch>` — `None` for Tier 3 native address spaces).
 - `PipeEnd` (`FileKind::Pipe`) — open pipe handle (`pipe`, `read`, `write`, `hup_after: Option<u64>`).
 - `FastPipeFd` (`fd.rs`) — cached anonymous pipe entry (`SyncWeak<FastPipe>`, `watch_bit`, `read`, `write`) for `fd < FAST_PIPE_MAX_FD` (`1024`).
 - `FastPipeSync` / `FastPipeGate` (`kernel.rs`) — cache-line-aligned gate (`BKL_ACTIVE` MSB + admitted fast count) and 64-bit `watch_mask` Bloom filter on `Shared`.
@@ -70,7 +72,7 @@ Pipe-to-file waits for data (`SPLICE_F_NONBLOCK` or input `O_NONBLOCK`) and `!sp
 
 File-to-pipe reads one request from `/dev/fuse` (`dev_read_with`) using device `O_NONBLOCK` (`EIO` if `message.len().div_ceil(PIPE_BUF) > free_slots`). Other inputs (`splice_into_pipe`) wait for room (`SPLICE_F_NONBLOCK` or output `O_NONBLOCK`), acquire `PosGuard` and recheck room/readers, align regular-file slot offsets to `pos % PIPE_BUF`, hold `PipeSlots` reservation across `splice_read` (`ENOTCONN` -> `EINVAL`), and push non-mergeable slots. `splice_read` uses input `O_NONBLOCK` except `AF_UNIX` `SOCK_STREAM` also honors `SPLICE_F_NONBLOCK` and output `O_NONBLOCK`.
 
-`tee` checks flags, `len == 0`, access modes, and distinct pipes before delegating to `pipe_to_pipe`. `vmsplice` validates flags, modes (`EBADF`), `iovecs` (`0` if total 0), and pipe (`EBADF`); writable fds (including `O_RDWR` FIFOs) push `VmSource` + snapshot at guest page boundaries (`base % PIPE_BUF`), while read-only fds call `pipe_read_user`, ignoring pipe `O_NONBLOCK` and skipping waits only on `SPLICE_F_NONBLOCK`. `copy_out`/`transfer` read live bytes while `VmSource::read` succeeds (live unborrowed `Mm`, current `PageWatch`, readable PTE, `mm.read` ok), falling back to the snapshot otherwise.
+`tee` checks flags, `len == 0`, access modes, and distinct pipes before delegating to `pipe_to_pipe`. `vmsplice` validates flags, modes (`EBADF`), `iovecs` (`0` if total 0), and pipe (`EBADF`); writable fds (including `O_RDWR` FIFOs) push `VmSource` + snapshot at guest page boundaries (`base % PIPE_BUF`, leaving `VmSource::mapping` as `None` for Tier 3 native `Mm`s instead of calling `watch_readable_page`), while read-only fds call `pipe_read_user`, ignoring pipe `O_NONBLOCK` and skipping waits only on `SPLICE_F_NONBLOCK`. `copy_out`/`transfer` read live bytes while `VmSource::read` succeeds (live unborrowed `Mm` plus either `Some(watch)` with current `PageWatch`, readable PTE, and `mm.read` ok, or `None` with `mm.is_native()` and `mm.read` ok), falling back to the snapshot otherwise.
 
 ## Dependencies (inbound / outbound)
 

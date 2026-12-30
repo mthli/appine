@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/ipc.md` for the paired decision history.
 >
 > Verified: 2026-12-29 (Phase 1 research across SysV msg/sem, shm, and POSIX mqueues; Phase 2 verification 8 confirmed, 3 partial patched, 4 confirmed bugs/debt items recorded)
+>
+> Maintained: 2026-12-31 (targeted verification only since the full mapping; latest change: Tier 3 native SysV shm backing via SharedMemory::new_with_tier, PendingAction::MapFd shmat, and native_detach_shm shmdt)
 
 ## Responsibilities
 
@@ -19,7 +21,7 @@ Per-IPC-namespace System V IPC (`msg`, `sem`, `shm`) and POSIX message queues (`
 - `Tunables` — SysV sysctl state (`msgmax`, `msgmnb`, `msgmni`, `sem[4]`, `shmmax`, `shmall`, `shmmni`).
 - `MsgQueue` / `Msg` — SysV message queue (`msgs: VecDeque<Msg>`, `qbytes`, `cbytes`, timestamps, `lspid`/`lrpid`).
 - `SemSet` / `SemOp` / `SemUndo` — SysV semaphore array (`vals`, `pids`, `ncnt`, `zcnt`), operation descriptor, and process/thread `Rc<SemUndo>` sharing handle (`TaskState::sem_undo`).
-- `ShmSeg` / `ShmKey` — SysV shared memory segment (`mem: SharedMemory`, requested `size`, timestamps, `cpid`/`lpid`) and attachment tag `(ipc_ns_id, shmid)` stored alongside `attach_base` in `Mm` `Vma::shm`.
+- `ShmSeg` / `ShmKey` — SysV shared memory segment (`mem: SharedMemory`, requested `size`, timestamps, `cpid`/`lpid`) and attachment tag `(ipc_ns_id, shmid)` stored alongside `attach_base` in `Mm` `Vma::shm` (or `NativeMapEntry::shm` on Tier 3 native).
 
 ### POSIX message queues
 
@@ -39,7 +41,7 @@ Per-IPC-namespace System V IPC (`msg`, `sem`, `shm`) and POSIX message queues (`
 
 ### Lifecycle, VFS, procfs, and poll hooks
 
-- SysV exit, namespace, shm, and procfs/sysctl hooks: `ipc::exit`, `ipc::leave_undo`, `ipc::reap_shm`, `ipc::proc_listing`, `Tunables::{read, write}`, `Kernel::new_ipc_ns`, `Kernel::collect_ipc`, and `Mm::{attach_shm, detach_shm, shm_attachments}`.
+- SysV exit, namespace, shm, and procfs/sysctl hooks: `ipc::exit`, `ipc::leave_undo`, `ipc::reap_shm`, `ipc::proc_listing`, `Tunables::{read, write}`, `Kernel::new_ipc_ns`, `Kernel::collect_ipc`, and `Mm::{attach_shm, detach_shm, native_detach_shm, shm_attachments}`.
 - POSIX mqueue hooks: `mqueue::{new_queue, insert_queue, remove_queue, find, closed}`, `MessageQueue::{readiness, arrivals, status, stat, set_mode, set_owner, set_times}`, `MqDir::{new, stat}`, `MqLimits::{get, set}`, and `wake::of`.
 
 ## Data flow / lifecycle
@@ -59,10 +61,10 @@ Per-IPC-namespace System V IPC (`msg`, `sem`, `shm`) and POSIX message queues (`
 
 ### SysV shared memory
 
-- `shmget` calls `reap_shm` first, checks `shmmni` (in `Table::get_or_create`), validates `SHMMIN..=shmmax` and `!SHM_HUGETLB`, checks `shmall`, and backs segments via `SharedMemory::new_with_arena` (Direct Arena memfd pool when enabled/eligible, else anonymous `HostRegion`).
-- `shmat` validates alignment (`SHM_RND`), rejects `(addr == 0 && SHM_REMAP)`, enforces `below_min_addr`, `Perm::check`, and `mm.lock_future` (`RLIMIT_MEMLOCK` via `check_memlock_future`), and installs a `Backing::Shared` VMA tagged with `shm = Some(((ns, id), start))` (`may_write = true`).
-- `shmdt` removes contiguous VMAs matching `Some((id, addr))`, updates `dtime`/`lpid` in the attach-time namespace if still live, and runs `reap_shm`.
-- `nattch` computes attachments dynamically across live `k.tasks` `Mm`s (deduplicated by `Mm` pointer and attachment `base`). `shmctl(IPC_RMID)` marks `SHM_DEST` + `IPC_PRIVATE` and removes immediately iff `nattch == 0`; otherwise `reap_shm` frees unattached `SHM_DEST` segments on `shmget`, `shmdt`, `shmctl`, `munmap`, `mremap`, `MAP_FIXED mmap`, `execve`, and `task::exit`. `SHM_LOCK`/`SHM_UNLOCK` toggle `SHM_LOCKED` on `Perm::mode` only.
+- `shmget` calls `reap_shm` first, checks `shmmni` (in `Table::get_or_create`), validates `SHMMIN..=shmmax` and `!SHM_HUGETLB`, checks `shmall`, and backs segments via `SharedMemory::new_with_tier(size, direct_arena, uses_native)` (dedicated `MAP_SHARED` host `memfd` aligned to `host_page_size().max(PAGE_SIZE)` and exposed via `SharedMemory::shm_fd()` under Tier 3 native so native helpers and DBT fallback tasks share physical pages zero-copy; else Direct Arena memfd pool when enabled/eligible, or anonymous `HostRegion`).
+- `shmat` validates alignment (`SHM_RND`), rejects `(addr == 0 && SHM_REMAP)`, enforces `below_min_addr`, `Perm::check`, and `mm.lock_future` (`RLIMIT_MEMLOCK` via `check_memlock_future`). When `cx.mm().is_native()`, it runs `check_mmap_prot`, requires `mem.shm_fd()` (`ENOMEM`), checks `addr + mem.len() <= GUEST_VA_LIMIT` (`EINVAL`) when `addr != 0`, maps `SHM_REMAP` to `MAP_FIXED` vs `MAP_FIXED_NOREPLACE`, stages `PendingAction::MapFd` via `NativeThread::stage_map_fd` (labeled `/SYSV<id:08x> (deleted)` with `shm: Some((ns, id))`), updates `atime`/`lpid`, and returns `Ok(0)` for the `kernel/native` RPC handshake; non-native tasks install a `Backing::Shared` VMA tagged with `shm = Some(((ns, id), start))` (`may_write = true`).
+- `shmdt` detaches native tasks via `Mm::native_detach_shm(addr)` (removing contiguous `native_maps` entries matching `Some((id, addr))`), updates `dtime`/`lpid` in the attach-time namespace if still live, runs `reap_shm`, and stages `PendingAction::Unmap` via `NativeThread::stage_unmap`; non-native tasks remove contiguous VMAs via `Mm::detach_shm`, update `dtime`/`lpid`, and run `reap_shm`.
+- `nattch` computes attachments dynamically across live `k.tasks` `Mm`s (deduplicated by `Mm` pointer and attachment `base` across both `vmas` and `native_maps`). `shmctl(IPC_RMID)` marks `SHM_DEST` + `IPC_PRIVATE` and removes immediately iff `nattch == 0`; otherwise `reap_shm` frees unattached `SHM_DEST` segments on `shmget`, `shmdt`, `shmctl`, `munmap`, `mremap`, `MAP_FIXED mmap`, `execve`, and `task::exit`. `SHM_LOCK`/`SHM_UNLOCK` toggle `SHM_LOCKED` on `Perm::mode` only.
 
 ### POSIX message queues
 
@@ -81,8 +83,9 @@ Per-IPC-namespace System V IPC (`msg`, `sem`, `shm`) and POSIX message queues (`
 
 ### Outbound
 
-- `kernel/hostmem` — `SharedMemory::new_with_arena`.
-- `kernel/mm` — `Mm::{attach_shm, detach_shm, shm_attachments}`, `below_min_addr`, `check_memlock_future`.
+- `kernel/hostmem` — `SharedMemory::{new_with_tier, shm_fd}`.
+- `kernel/mm` — `Mm::{attach_shm, detach_shm, native_detach_shm, shm_attachments, check_mmap_prot}`, `below_min_addr`, `check_memlock_future`.
+- `kernel/native` — `NativeThread::{stage_map_fd, stage_unmap}`, `MapFdArgs`, `GUEST_VA_LIMIT`.
 - `kernel/process`, `kernel/cred`, `kernel/ns` — `Kernel`, `Cx`, `UserNs`, `Cred`, `PidNs::vnr`, capabilities (`IPC_OWNER`, `SYS_ADMIN`, `IPC_LOCK`, `SYS_RESOURCE`, `SYS_RAWIO`, `FOWNER`).
 - `kernel/signal`, `kernel/netlink`, `kernel/time`, `kernel/files` — `ERESTARTNOHAND`/`SIGEV_SIGNAL`, `NetlinkSocket::enqueue`, `Expiry` (`CLOCK_REALTIME`), `OpenFile`/`FileKind`, `appine_hal::clock_gettime`.
 
