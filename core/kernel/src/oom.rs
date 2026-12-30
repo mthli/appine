@@ -44,6 +44,10 @@ use crate::process::{ExitStatus, Signal, ThreadGroup};
 const INTERVAL: Duration = Duration::from_millis(20);
 /// Interval between checks once usage passes 3/4 of the limit.
 const NEAR_INTERVAL: Duration = Duration::from_millis(5);
+/// Interval between checks when every non-kernel-sleeping thread is blocked inside a Tier 3
+/// native helper syscall (e.g. helper-local `SYS_futex`), avoiding 50 Hz idle timer wakeups
+/// while still catching memory growth if a helper thread later wakes locally without an RPC.
+const IDLE_NATIVE_INTERVAL: Duration = Duration::from_secs(1);
 /// The check interval is at least this many times the time one check takes (measuring a cgroup's
 /// memory needs mincore; see [`check`]).
 const MEASURE_SHARE: u32 = 20;
@@ -168,9 +172,11 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
     // The scope that is over (the root being the whole app), usage, limit
     let mut over = None;
     let mut near = false;
+    let mut has_native = false;
     if k.oom.limit != u64::MAX {
         let native_pids = live_native_pids(k);
-        let needs_pss = crate::direct_arena::has_active_arenas() || !native_pids.is_empty();
+        has_native = !native_pids.is_empty();
+        let needs_pss = crate::direct_arena::has_active_arenas() || has_native;
         match measure_root_check(
             &k.oom,
             k.oom.limit,
@@ -226,7 +232,16 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
     // Measuring cgroups holds the BKL, and takes a millisecond or two with many processes and large
     // mappings: the interval is at least MEASURE_SHARE times this check's duration, taking no more
     // than 1/MEASURE_SHARE of the BKL's time
-    let interval = if near { NEAR_INTERVAL } else { INTERVAL };
+    let interval = if near {
+        NEAR_INTERVAL
+    } else if over.is_none()
+        && (has_native || k.groups.values().any(|g| g.borrow().native_proc.is_some()))
+        && all_sleeping_including_native(k)
+    {
+        IDLE_NATIVE_INTERVAL
+    } else {
+        INTERVAL
+    };
     k.oom.next = Some(now + interval.max(now.elapsed() * MEASURE_SHARE));
     // The memory of a process that just exited goes back to the host only after it releases the
     // BKL (mm::release_unmapped)
@@ -1000,6 +1015,28 @@ pub(crate) fn unmap_code_views(k: &mut Kernel, shared: &Shared) -> Option<Instan
 /// will not be written either.
 fn all_sleeping(k: &Kernel) -> bool {
     k.tasks.values().all(|t| t.sleeping.load(Ordering::SeqCst))
+}
+
+/// All guest threads are either waiting in the kernel or blocked inside a Tier 3 native helper
+/// syscall (e.g. helper-local `SYS_futex`).
+fn all_sleeping_including_native(k: &Kernel) -> bool {
+    k.tasks.values().all(|t| {
+        if t.sleeping.load(Ordering::SeqCst) {
+            return true;
+        }
+        let (hpid, htid) = t.sync.native_ids();
+        if hpid <= 0 || htid <= 0 {
+            return false;
+        }
+        let Some(group) = k.groups.get(&t.tgid) else {
+            return true;
+        };
+        group
+            .borrow()
+            .native_proc
+            .as_ref()
+            .is_some_and(|p| p.is_tid_host_sleeping(htid))
+    })
 }
 
 #[cfg(test)]

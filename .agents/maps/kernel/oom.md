@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 12 confirmed, 1 partial patched, 1 external_unverifiable)
 >
-> Maintained: 2026-12-30 (targeted verification only since the full mapping; latest change: include Tier 3 native helper processes and zygote in root OOM accounting, PSS deduplication, native VmSwap scoring, and kill logs)
+> Maintained: 2026-12-30 (targeted verification only since the full mapping; latest change: slow idle OOM polling to 1 s when all non-kernel-sleeping threads block inside Tier 3 native helpers)
 
 ## Responsibilities
 
@@ -28,7 +28,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `RssPlan` (`mm.rs`, private) — `fixed` 4 KiB pages known without `mincore` (borrowed pages and `FileResidency`-cached pieces) plus sorted host `(addr, len)` `spans` merged across contiguous runs on measurement.
 - `FileResidency` (`mm.rs`, private) — process-wide `Mutex<Option<HashMap<FilePiece, (u64, Instant)>>>` cache keyed by `(dev, ino, offset, len)` with 1 s TTL and 4096-entry cap (cleared wholesale when full), accessed via single-lock `FileResidency::with` sessions (`FileResidencySession`).
 - `Usage` (`mm.rs`) — cross-address-space resident page accumulator (`fixed`, `spans`, `counted: HashSet<FilePiece>`).
-- Constants (`oom.rs`, `mm.rs`): `INTERVAL` (20 ms), `NEAR_INTERVAL` (5 ms above 3/4 of a limit), `MEASURE_SHARE` (20), `VICTIM_TIMEOUT` (1 s), `OOM_SCORE_ADJ_MIN` (-1000), `CODE_VIEW_INTERVAL` (1 s), `RssPlan::SMALL` (256 pages = 1 MiB).
+- Constants (`oom.rs`, `mm.rs`): `INTERVAL` (20 ms), `NEAR_INTERVAL` (5 ms above 3/4 of a limit), `IDLE_NATIVE_INTERVAL` (1 s when every non-kernel-sleeping thread is blocked inside a Tier 3 native helper), `MEASURE_SHARE` (20), `VICTIM_TIMEOUT` (1 s), `OOM_SCORE_ADJ_MIN` (-1000), `CODE_VIEW_INTERVAL` (1 s), `RssPlan::SMALL` (256 pages = 1 MiB).
 
 ## Public entry points
 
@@ -90,7 +90,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
   3. Measures root via `measure_root_check`: without active Direct Arenas or native helpers, runs `measure_root` on `fast_app_memory(&[])`; with active Direct Arenas or native helpers, checks O(1) `fast_app_memory(&native_pids)` (`/proc/<pid>/status` across self + helpers) first and consults `app_memory_for(&native_pids)` (`smaps_rollup` PSS) only when `fast > limit` or `fast > pss_watermark` (advancing `pss_watermark` by `max(fast / 16, 1 MiB)` and noting `peak` from PSS, reset to 0 by `reset_peak`). If the accurate sample still exceeds `limit`, runs `reclaim_dbt_memory()` (`trim_dbt_pool()` + `unmap_written_code()` + `native::clear_exec_cache()`) and resamples, then runs `reclaim_over_limit` (droppable reclaim across `ROOT` + resample).
   4. Iterates child `memory.max` limits until `over.is_some()` (root over-limit skips child `memory.max` checks; at most one OOM scope per round), reclaiming droppable pages and resampling on discard, caching `used` for `memory.high`.
   5. Iterates child `memory.high` limits (reusing cached samples). When `UNMAPPING == 0` and `note_memory_high_state` reports a new crossing or growth (`used > mem_high_last`; resets to 0 when `used <= high`), runs `handle_memory_high` (`high += 1`, `reclaim_dbt_memory`, subtree `reclaim_droppable`; never kills).
-  6. Schedules `k.oom.next = Some(now + interval.max(now.elapsed() * 20))`, where `interval` is 5 ms above `3/4` of any limit and 20 ms otherwise.
+  6. Schedules `k.oom.next = Some(now + interval.max(now.elapsed() * 20))`, where `interval` is 5 ms above `3/4` of any limit, `1 s` (`IDLE_NATIVE_INTERVAL`) when `over.is_none()` and `all_sleeping_including_native(k)` confirms all non-kernel-sleeping threads are blocked inside Tier 3 native helpers (`is_tid_host_sleeping`), and 20 ms otherwise.
   7. If `over` is `Some((domain, used, limit))`, skips when `UNMAPPING != 0` or `waiting_for_victim(k, now)`; else increments `mem_events.max` (hierarchical) and calls `out_of_memory`.
 - Direct cgroup writes (`cgroup::write`): writing child `memory.max` calls `k.oom.recheck()` and if `used > max` invokes `out_of_memory` directly (without incrementing `max` or checking `UNMAPPING`); writing child `memory.high` calls `recheck()` (resetting `mem_high_last = 0` on `max` writes) and if `note_memory_high_state` is true invokes `handle_memory_high`. For both `memory.max` and `memory.high`, `syscall/fs.rs` calls `recheck()` and wakes `shared.timers`.
 

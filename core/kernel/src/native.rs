@@ -3929,15 +3929,20 @@ fn wait_slot_req(
     sync: Option<&TaskSync>,
     event: Option<&Event>,
 ) -> WaitResult {
+    const IDLE_POLL_MIN_MS: u64 = 200;
+    const IDLE_POLL_MAX_MS: u64 = 2_000;
     let slot = proc.shm.slot(slot_idx);
     #[cfg(target_arch = "aarch64")]
     let mut spin_ticks = host_spin_ticks_us(if proc.is_multithreaded() { 5 } else { 40 });
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut do_spin = true;
+    let mut idle_wait_ms = IDLE_POLL_MIN_MS;
     loop {
         if let Some(res) = poll_slot_req(proc, slot, sync, event) {
             return res;
         }
         #[cfg(target_arch = "aarch64")]
-        {
+        if spin_ticks > 0 {
             let deadline = host_cntvct().wrapping_add(spin_ticks);
             loop {
                 for _ in 0..16 {
@@ -3952,7 +3957,7 @@ fn wait_slot_req(
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        if do_spin {
             for _ in 0..2000 {
                 if let Some(res) = poll_slot_req(proc, slot, sync, event) {
                     return res;
@@ -3981,17 +3986,21 @@ fn wait_slot_req(
         }
         // Use a short 2 ms timeout until a newly cloned thread publishes `slot.host_tid` or while
         // an async kick is pending (covering the brief post-check epilogue window before returning
-        // to guest PC < 256 GiB), then 200 ms so an unexpected helper death never hangs forever.
+        // to guest PC < 256 GiB), then exponentially back off 200 ms -> 2 s so idle sleeping helper
+        // threads avoid steady-state timer wakeups while unexpected helper death still cannot hang.
         let need_fast_poll = sync.is_some_and(|s| s.native_ids().1 == 0 || s.native_kick_pending());
-        let ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: if need_fast_poll {
-                2_000_000
-            } else {
-                200_000_000
-            },
+        let ts = if need_fast_poll {
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 2_000_000,
+            }
+        } else {
+            libc::timespec {
+                tv_sec: (idle_wait_ms / 1_000) as libc::time_t,
+                tv_nsec: ((idle_wait_ms % 1_000) * 1_000_000) as libc::c_long,
+            }
         };
-        unsafe {
+        let futex_rc = unsafe {
             libc::syscall(
                 libc::SYS_futex,
                 slot.state() as *const AtomicU32,
@@ -4000,8 +4009,10 @@ fn wait_slot_req(
                 &ts as *const libc::timespec,
                 std::ptr::null::<u32>(),
                 0u32,
-            );
-        }
+            )
+        };
+        let timed_out = futex_rc == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT);
         slot.host_wait().store(0, Ordering::Relaxed);
         if let Some(s) = sync
             && s.native_kick_pending()
@@ -4012,9 +4023,27 @@ fn wait_slot_req(
                 kick_thread(pid, tid);
             }
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            spin_ticks = host_spin_ticks_us(5);
+        if timed_out && !need_fast_poll {
+            // Skip busy-spinning on idle safety-poll timeouts and back off up to 2 s.
+            #[cfg(target_arch = "aarch64")]
+            {
+                spin_ticks = 0;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                do_spin = false;
+            }
+            idle_wait_ms = (idle_wait_ms.saturating_mul(2)).min(IDLE_POLL_MAX_MS);
+        } else {
+            #[cfg(target_arch = "aarch64")]
+            {
+                spin_ticks = host_spin_ticks_us(5);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                do_spin = true;
+            }
+            idle_wait_ms = IDLE_POLL_MIN_MS;
         }
     }
 }

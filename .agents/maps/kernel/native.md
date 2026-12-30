@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-27 (full refresh: 15 claims independently verified — 14 confirmed, 1 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-30 (targeted verification only since the full mapping; latest change: fork burst reservation headroom for saturated pools and per-helper status/smaps_rollup OOM memory helpers)
+> Maintained: 2026-12-30 (targeted verification only since the full mapping; latest change: skip spin on idle futex timeout with 200 ms -> 2 s backoff in wait_slot_req and physical-device Venus/39-bit VA/power verification)
 
 ## Responsibilities
 
@@ -59,7 +59,7 @@ Outside the module: `Machine::start_kernel`/`spawn` Tier 3 wiring (`kernel/boot`
 
 ### Shared-memory RPC, 4-slice inline I/O, `OverlayStatCache`, and `ExecMemfdCache`
 
-- Guest `rpc_exchange` and host `wait_slot_req` pair `SLOT_REQ_READY`/`SLOT_RESP_READY` with `CNTVCT_EL0` spinning (`40 us` single-threaded active, `8 us` multi-threaded guest `g_spin_mt_ticks`, `5 us` multi-threaded host `wait_slot_req` and short/blocking/post-wake RPCs including `nanosleep`/`clock_nanosleep`/blocking `futex`) before `SeqCst` `FUTEX_WAIT`/`FUTEX_WAKE` (`2 ms` poll while `host_tid == 0` or `TaskSync::native_kick_pending()` with `kick_thread` re-delivery, then `200 ms`).
+- Guest `rpc_exchange` and host `wait_slot_req` pair `SLOT_REQ_READY`/`SLOT_RESP_READY` with `CNTVCT_EL0` spinning (`40 us` single-threaded active, `8 us` multi-threaded guest `g_spin_mt_ticks`, `5 us` multi-threaded host `wait_slot_req` and short/blocking/post-wake RPCs including `nanosleep`/`clock_nanosleep`/blocking `futex`) before `SeqCst` `FUTEX_WAIT`/`FUTEX_WAKE` (`2 ms` poll while `host_tid == 0` or `TaskSync::native_kick_pending()` with `kick_thread` re-delivery, else exponential `200 ms -> 2 s` idle backoff skipping busy-spin on `ETIMEDOUT`).
 - Before `RPC_SYSCALL`, `guest.c` copies short paths (`<= 255 B`) via `safe_copy_cstr_from_guest` and runs `stage_inline_io_for_syscall` (`<= 4` `4096 B` input slices + LL/SC `safe_probe_writable` output caps, restricting stateful/stat-fast-path `out_caps` to `g_ever_multithreaded == 0` and skipping `MAP_SHARED`/`g_shared_va_overflow`).
 - In `run_loop`: first handles `RPC_RELEASE_HOLD` (`wait_unmap_fork_barrier` + `UnmapCommitGuard` + `Mm::native_release_ovl_hold`), then attempts BKL-free `try_fast_native_rpc` -> `Fast::native_syscall` (`faccessat`/`readlinkat`/`newfstatat`/`fstat`/`statx`/`faccessat2`) over `Cached` (`ROOT_MOUNT`) or `OverlayStatCache`, replying via `write_inline_resume` (`<= 512 B`).
 - On BKL fallback, `run_loop` loads `NativeInlineIo` via `SlotRef::load_inline_io` (`InlineIoGuard`), runs `syscall::dispatch` (`Cx::{read_user,write_user,write_user_partial,unlocked,wait_for}` and `finalize_native_inline_io` enforcing strict write-order flushes and sticky `flush_fault` `EFAULT` overrides), refreshes `fast` and populates `OverlayStatCache` (`record_native_stat_cache` keyed by pre-dispatch `ovl_start_epoch`), updates/disables `id_state` on cred/ns syscalls, handles `RPC_UNMAP_NOTIFY`, `RPC_KICK`, and `RPC_FAULT`, and on `reply_cpu_state` sends `INLINE_FLAG_OUT_VALID` via `write_inline_out` (`ACT_RESUME`) or flushes via `vm_write` on PC/SP redirect/`ACT_SIGRETURN`. Guest `apply_inline_out_slices` forces `-EFAULT` on copy fault, and `finish_syscall_dispatch` drains `g_released_holds` (`RPC_RELEASE_HOLD`) and `pending_kick`.
@@ -102,4 +102,4 @@ None.
 
 ## To verify
 
-- Physical-device hardware-specific paths not testable on ARM64 emulators: SME1 `smstop sm` on SME-capable SoCs, zero-copy Venus Vulkan GPU `ACT_MAP_FD` (AHB/`dma-buf` on e.g. Adreno 740), 39-bit host VA hardware, and real-device A/B power/thermals/LMKD (in-place `/system/bin/linker64 <apk>!/...` launch, Android 17 `untrusted_app` SELinux Enforcing, 4 KiB & 16 KiB `AT_PAGESZ`, virtual ALSA `ACT_MAP_FD`, and stock `max_phantom_processes = 32` were verified on 4 KiB and 16 KiB Android 17 AVDs).
+- Physical-device hardware paths not yet tested on matching silicon: SME1 `smstop sm` on SME-capable SoCs and physical 16 KiB-page hardware (zero-copy Venus Vulkan GPU `ACT_MAP_FD` / AHB `dma-buf`, 39-bit host VA, and real-device A/B power/thermals/LMKD were verified on physical `SM-S9110` Adreno 740 Android 16; Android 17 `untrusted_app` SELinux Enforcing, in-place `/system/bin/linker64 <apk>!/...`, 4 KiB & 16 KiB `AT_PAGESZ`, virtual ALSA `ACT_MAP_FD`, and stock `max_phantom_processes = 32` were verified on Android 17 AVDs and `SM-S9110`).
