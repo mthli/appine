@@ -1342,10 +1342,15 @@ pub(super) fn process_mrelease(cx: &mut Cx<'_>, pidfd: i32, flags: u32) -> SysRe
     // than assumed. Sample peak resident memory (ru_maxrss of each exiting process's wait) before
     // the memory goes.
     if let Ok(mut m) = mm.try_borrow_mut() {
+        let mut native_proc = None;
         for g in std::iter::once(&group).chain(&sharers) {
-            g.borrow_mut().sample_rss(&m);
+            let mut gb = g.borrow_mut();
+            gb.sample_rss(&m);
+            if native_proc.is_none() {
+                native_proc = gb.native_proc.clone();
+            }
         }
-        m.release();
+        m.release_with_native(native_proc.as_ref());
     }
     Ok(0)
 }

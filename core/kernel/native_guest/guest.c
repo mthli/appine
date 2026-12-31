@@ -155,6 +155,7 @@
 #define MS_INVALIDATE       2ULL
 #define MS_SYNC             4ULL
 #define MLOCK_ONFAULT       1ULL
+#define MADV_DONTNEED       4ULL
 
 #define CLOCK_REALTIME          0
 #define CLOCK_MONOTONIC         1
@@ -1032,20 +1033,21 @@ static inline int parse_hex_nibble(unsigned char c) {
     return -1;
 }
 
-/* Streams host /proc/self/maps line-by-line (zero heap allocation, arbitrary line length) and
- * invokes `cb(start, end, prot, ctx)` for every VMA until EOF or `cb` returns non-zero.
- * Returns 0 on success or -1 if /proc/self/maps could not be opened. */
-static int scan_proc_self_maps_locked(int (*cb)(uint64_t start, uint64_t end, uint32_t prot,
-                                                void *ctx),
-                                      void *ctx) {
+/* Streams host /proc/self/maps line-by-line (zero heap allocation, async-signal-safe, arbitrary
+ * line length) and invokes `cb(start, end, prot, is_shared, ctx)` for every VMA until EOF or
+ * `cb` returns non-zero. Returns 0 on success or -1 if /proc/self/maps could not be opened. */
+static int scan_proc_self_maps(int (*cb)(uint64_t start, uint64_t end, uint32_t prot,
+                                         int is_shared, void *ctx),
+                               void *ctx) {
     long mfd = sc4(SYS_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
     if (mfd < 0) return -1;
 
-    int state = 0; /* 0=start hex, 1=end hex, 2=perms (rwx), 3=skip to '\n' */
+    int state = 0; /* 0=start hex, 1=end hex, 2=perms (rwxp/s), 3=skip to '\n' */
     uint64_t cur_start = 0;
     uint64_t cur_end = 0;
     int perm_idx = 0;
     uint32_t perm_bits = 0;
+    int is_shared = 0;
     int stop = 0;
     char buf[4096];
 
@@ -1074,6 +1076,7 @@ static int scan_proc_self_maps_locked(int (*cb)(uint64_t start, uint64_t end, ui
                 } else if (c == ' ') {
                     perm_idx = 0;
                     perm_bits = 0;
+                    is_shared = 0;
                     state = 2;
                 } else {
                     state = (c == '\n') ? 0 : 3;
@@ -1083,9 +1086,10 @@ static int scan_proc_self_maps_locked(int (*cb)(uint64_t start, uint64_t end, ui
                 if (perm_idx == 0 && c == 'r') perm_bits |= PROT_READ;
                 else if (perm_idx == 1 && c == 'w') perm_bits |= PROT_WRITE;
                 else if (perm_idx == 2 && c == 'x') perm_bits |= PROT_EXEC;
+                else if (perm_idx == 3 && c == 's') is_shared = 1;
                 perm_idx++;
-                if (perm_idx >= 3 || c == ' ' || c == '\n') {
-                    if (cb(cur_start, cur_end, perm_bits, ctx) != 0) {
+                if (perm_idx >= 4 || c == ' ' || c == '\n') {
+                    if (cb(cur_start, cur_end, perm_bits, is_shared, ctx) != 0) {
                         stop = 1;
                         break;
                     }
@@ -1109,7 +1113,9 @@ struct MlockRangeCtx {
     int ok;
 };
 
-static int mlock_range_check_cb(uint64_t start, uint64_t end, uint32_t prot, void *arg) {
+static int mlock_range_check_cb(uint64_t start, uint64_t end, uint32_t prot, int is_shared,
+                                void *arg) {
+    (void)is_shared;
     struct MlockRangeCtx *ctx = (struct MlockRangeCtx *)arg;
     if (end <= ctx->cur) return 0;
     if (start > ctx->cur) {
@@ -1159,8 +1165,10 @@ static void record_maps_gap_candidate(uint64_t gap_lo, uint64_t gap_hi, struct M
     }
 }
 
-static int maps_gap_scan_cb(uint64_t start, uint64_t end, uint32_t prot, void *arg) {
+static int maps_gap_scan_cb(uint64_t start, uint64_t end, uint32_t prot, int is_shared,
+                            void *arg) {
     (void)prot;
+    (void)is_shared;
     struct MapsGapCtx *ctx = (struct MapsGapCtx *)arg;
     if (start >= NATIVE_MMAP_TOP) return 1;
     if (end > NATIVE_MMAP_FLOOR) {
@@ -1187,7 +1195,7 @@ static long map_guest_region_via_proc_maps_locked(uint64_t aligned_len, uint64_t
         .best_aligned = 0,
         .best_unaligned = 0,
     };
-    if (scan_proc_self_maps_locked(maps_gap_scan_cb, &ctx) != 0) return -ENOMEM;
+    if (scan_proc_self_maps(maps_gap_scan_cb, &ctx) != 0) return -ENOMEM;
 
     if (ctx.cursor < NATIVE_MMAP_TOP) {
         record_maps_gap_candidate(ctx.cursor, NATIVE_MMAP_TOP, &ctx);
@@ -2733,7 +2741,7 @@ static long handle_act_mlock_op(uint32_t sys_nr, uint64_t addr, uint64_t len, ui
         mctx.require_accessible = !(sys_nr == SYS_mlock2 && (flags & MLOCK_ONFAULT) != 0);
         mctx.ok = 1;
         lock_acquire(&g_mem_lock);
-        int scan_rc = scan_proc_self_maps_locked(mlock_range_check_cb, &mctx);
+        int scan_rc = scan_proc_self_maps(mlock_range_check_cb, &mctx);
         lock_release(&g_mem_lock);
         if (scan_rc == 0 && mctx.ok && mctx.cur == end) {
             return 0;
@@ -3241,7 +3249,9 @@ struct MapsProtCtx {
     uint32_t prot;
 };
 
-static int maps_prot_scan_cb(uint64_t start, uint64_t end, uint32_t prot, void *arg) {
+static int maps_prot_scan_cb(uint64_t start, uint64_t end, uint32_t prot, int is_shared,
+                             void *arg) {
+    (void)is_shared;
     struct MapsProtCtx *ctx = (struct MapsProtCtx *)arg;
     if (start > ctx->addr) return 1;
     if (ctx->addr >= start && ctx->addr < end) {
@@ -3255,8 +3265,34 @@ static int maps_prot_scan_cb(uint64_t start, uint64_t end, uint32_t prot, void *
  * by scanning /proc/self/maps. Falls back to PROT_READ|PROT_EXEC if /proc/self/maps is unreadable. */
 static uint32_t query_proc_maps_prot_locked(uint64_t addr) {
     struct MapsProtCtx ctx = { .addr = addr, .prot = PROT_READ | PROT_EXEC };
-    scan_proc_self_maps_locked(maps_prot_scan_cb, &ctx);
+    scan_proc_self_maps(maps_prot_scan_cb, &ctx);
     return ctx.prot;
+}
+
+struct SingleVmaCtx {
+    uint64_t lo;
+    uint64_t hi;
+    int covered;
+};
+
+static int single_vma_scan_cb(uint64_t start, uint64_t end, uint32_t prot, int is_shared,
+                              void *arg) {
+    (void)prot;
+    (void)is_shared;
+    struct SingleVmaCtx *ctx = (struct SingleVmaCtx *)arg;
+    if (start > ctx->lo) return 1;
+    if (start <= ctx->lo && end >= ctx->hi) {
+        ctx->covered = 1;
+        return 1;
+    }
+    return end > ctx->lo ? 1 : 0;
+}
+
+/* Returns non-zero if `[lo, hi)` lies completely within a single host VMA in /proc/self/maps. */
+static int range_in_single_vma_locked(uint64_t lo, uint64_t hi) {
+    struct SingleVmaCtx ctx = { .lo = lo, .hi = hi, .covered = 0 };
+    if (scan_proc_self_maps(single_vma_scan_cb, &ctx) != 0) return 1;
+    return ctx.covered;
 }
 
 /* Emulates Linux 5.13+ file-backed MREMAP_DONTUNMAP on VA_FLAG_FILE_ANON mappings (boot ELF
@@ -3427,6 +3463,16 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
             if (old_tracked) {
                 unmap_list_set_mremap_locked(unmaps, old_addr, old_len, new_len, flags, (uint64_t)r);
             }
+        } else if (r == -EFAULT && old_len > new_len && (flags & MREMAP_DONTUNMAP) == 0 &&
+                   (new_addr + new_len <= old_addr || old_addr + old_len <= new_addr)) {
+            /* Appine advertises Linux 6.12 (<= 6.16), where a failing MREMAP_FIXED shrink across
+             * multiple VMAs unmaps both the shrunk source tail and the destination range before
+             * returning -EFAULT (changed in Linux 6.17 commit a85dc37186a5). Mirror the 6.12
+             * unmaps so guests checking uname <= 6.16 see consistent semantics on 6.17+/7.x hosts. */
+            sc2(SYS_munmap, (long)(old_addr + new_len), (long)(old_len - new_len));
+            release_guest_range_locked(old_addr + new_len, old_len - new_len, 1, unmaps);
+            sc2(SYS_munmap, (long)new_addr, (long)new_len);
+            release_guest_range_locked(new_addr, new_len, 1, unmaps);
         }
         lock_release(&g_mem_lock);
         return r;
@@ -3471,6 +3517,14 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
     if (old_pinned) {
         lock_release(&g_mem_lock);
         return -EINVAL;
+    }
+    /* Non-MREMAP_FIXED MREMAP_DONTUNMAP must fail with -EFAULT when [old_addr, old_addr+old_len)
+     * spans a gap or multiple VMAs. Linux 6.17+/7.x permits multi-VMA moves when MREMAP_FIXED is
+     * present, so validate single-VMA coverage before synthesizing MREMAP_FIXED into `dst`. */
+    if ((flags & MREMAP_DONTUNMAP) != 0 && old_len > 0 &&
+        !range_in_single_vma_locked(old_addr, old_addr + old_len)) {
+        lock_release(&g_mem_lock);
+        return -EFAULT;
     }
 
     /* Reserve a destination VA strictly below 256 GiB, then MREMAP_FIXED into it */
@@ -3576,7 +3630,7 @@ static long handle_madvise(uint64_t addr, uint64_t len, uint64_t advice) {
     if (v != 0) {
         return (v > 0) ? 0 : v;
     }
-    if (advice == 4ULL /* MADV_DONTNEED */) {
+    if (advice == MADV_DONTNEED) {
         lock_acquire(&g_mem_lock);
         int anon_vdso = tracked_va_has_flag_locked(addr, alen, VA_FLAG_VDSO) &&
                         tracked_va_has_flag_locked(addr, alen, VA_FLAG_FILE_ANON);
@@ -4247,12 +4301,39 @@ static void sigsys_handler(int sig, void *si_ptr, void *uc_ptr) {
     }
 }
 
+static int release_guest_mem_cb(uint64_t start, uint64_t end, uint32_t prot, int is_shared,
+                                void *arg) {
+    (void)arg;
+    if (start >= NATIVE_GUEST_VA_LIMIT) return 1;
+    if (end > NATIVE_GUEST_VA_LIMIT) end = NATIVE_GUEST_VA_LIMIT;
+    if (is_shared || (prot & PROT_EXEC) != 0 || prot == 0 || end <= start) return 0;
+    sc3(SYS_madvise, (long)start, (long)(end - start), MADV_DONTNEED);
+    return 0;
+}
+
+/* Async-signal-safe self-reap of private non-executable guest memory for process_mrelease(2),
+ * avoiding host process_madvise(MADV_DONTNEED) which requires CAP_SYS_NICE. */
+static void release_guest_memory_self(void) {
+    scan_proc_self_maps(release_guest_mem_cb, (void *)0);
+}
+
 /* ---- SIGUSR2 kick handler (asynchronous signals / kill from core/kernel) ---- */
 static void sigusr2_handler(int sig, void *si_ptr, void *uc_ptr) {
     (void)sig;
     (void)si_ptr;
     struct k_ucontext *uc = (struct k_ucontext *)uc_ptr;
     struct ThreadCtx *tctx = current_tctx();
+    if (g_shm != (struct NativeShm *)0) {
+        uint32_t rseq = __atomic_load_n(&g_shm->hdr.release_mem_seq, __ATOMIC_ACQUIRE);
+        if ((rseq & 1u) != 0u) {
+            release_guest_memory_self();
+            if (__atomic_compare_exchange_n(&g_shm->hdr.release_mem_seq, &rseq, rseq + 1u,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                sc6(SYS_futex, (long)&g_shm->hdr.release_mem_seq, FUTEX_WAKE, 0x7fffffffL, 0, 0, 0);
+            }
+            return;
+        }
+    }
     /* If helper code or an active Fast-SVC island trampoline was running, record pending_kick
      * and return so any blocking host futex/sleep wakes up with EINTR and guest signals are
      * never delivered with trampoline scratch sp/x16/x17/x30. If the thread is inside the

@@ -410,7 +410,7 @@ struct NativeShmHeader {
     memfd_exec_blocked: AtomicU32,
     hdr_flags: AtomicU32,
     unmap_tx_seq: AtomicU32,
-    _pad_hdr2: u32,
+    release_mem_seq: AtomicU32,
 }
 
 #[repr(C)]
@@ -1759,26 +1759,130 @@ pub(crate) fn helper_thread_cpu_ns(host_pid: i32, host_tid: i32) -> (u64, u64) {
     (total_ns, sys_ns)
 }
 
+fn parse_maps_range_raw(range: &str) -> Option<(u64, u64)> {
+    let (s_str, e_str) = range.split_once('-')?;
+    let start = u64::from_str_radix(s_str, 16).ok()?;
+    let end = u64::from_str_radix(e_str, 16).ok()?;
+    (end > start).then_some((start, end))
+}
+
+/// Checks whether `fault_addr` is unmapped in `maps_raw` and the next VMA above it is a writable
+/// `VM_GROWSDOWN` (`gd`) mapping in `smaps_raw`. Used only on the cold `process_vm_writev`
+/// `EFAULT` path so `vm_write` can trigger Linux `expand_downwards()` without ever bypassing
+/// write permissions on existing `PROT_READ`/`PROT_NONE` mappings.
+fn next_vma_is_writable_growsdown(maps_raw: &str, smaps_raw: &str, fault_addr: u64) -> bool {
+    let mut next_start: Option<u64> = None;
+    for line in maps_raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some((start, end)) = parse_maps_range_raw(range) else {
+            continue;
+        };
+        if start >= GUEST_VA_LIMIT {
+            break;
+        }
+        if start <= fault_addr && fault_addr < end {
+            return false;
+        }
+        if start > fault_addr {
+            if perms.as_bytes().get(1).is_none_or(|&b| b != b'w') {
+                return false;
+            }
+            next_start = Some(start);
+            break;
+        }
+    }
+    let Some(target_start) = next_start else {
+        return false;
+    };
+    let mut in_target = false;
+    for line in smaps_raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if let Some((start, _)) = parse_maps_range_raw(first)
+            && parts.next().is_some()
+        {
+            if in_target {
+                return false;
+            }
+            if start == target_start {
+                in_target = true;
+            } else if start > target_start {
+                return false;
+            }
+            continue;
+        }
+        if in_target && let Some(rest) = line.strip_prefix("VmFlags:") {
+            return rest.split_whitespace().any(|flag| flag == "gd");
+        }
+    }
+    false
+}
+
+/// Expands a writable `MAP_GROWSDOWN` VMA downward to cover `fault_addr` via a 1-byte
+/// `/proc/<host_pid>/mem` read (`expand_downwards()` enforces host `stack_guard_gap` and
+/// `RLIMIT_STACK`) so a subsequent `process_vm_writev` retry succeeds with full write checks.
+fn try_expand_growsdown_for_write(host_pid: i32, fault_addr: u64) -> bool {
+    let Ok(maps_raw) = std::fs::read_to_string(format!("/proc/{host_pid}/maps")) else {
+        return false;
+    };
+    let Ok(smaps_raw) = std::fs::read_to_string(format!("/proc/{host_pid}/smaps")) else {
+        return false;
+    };
+    if !next_vma_is_writable_growsdown(&maps_raw, &smaps_raw, fault_addr) {
+        return false;
+    }
+    let Ok(path) = CString::new(format!("/proc/{host_pid}/mem")) else {
+        return false;
+    };
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return false;
+    }
+    let mut byte = 0u8;
+    let n = unsafe {
+        libc::pread(
+            fd,
+            (&mut byte as *mut u8).cast(),
+            1,
+            fault_addr as libc::off_t,
+        )
+    };
+    unsafe { libc::close(fd) };
+    n == 1
+}
+
 pub(crate) fn vm_write(host_pid: i32, addr: u64, data: &[u8]) -> Result<(), Errno> {
     check_guest_va_range(addr, data.len())?;
     if data.is_empty() {
         return Ok(());
     }
     let mut done = 0usize;
+    let mut expanded = false;
     while done < data.len() {
         let local = libc::iovec {
             iov_base: data[done..].as_ptr().cast_mut().cast(),
             iov_len: data.len() - done,
         };
+        let remote_addr = addr.checked_add(done as u64).ok_or(Errno::EFAULT)?;
         let remote = libc::iovec {
-            iov_base: addr.checked_add(done as u64).ok_or(Errno::EFAULT)? as *mut libc::c_void,
+            iov_base: remote_addr as *mut libc::c_void,
             iov_len: data.len() - done,
         };
         let n = unsafe { libc::process_vm_writev(host_pid, &local, 1, &remote, 1, 0) };
         if n <= 0 {
+            if !expanded && try_expand_growsdown_for_write(host_pid, remote_addr) {
+                expanded = true;
+                continue;
+            }
             return Err(Errno::EFAULT);
         }
         done += n as usize;
+        expanded = false;
     }
     Ok(())
 }
@@ -2790,6 +2894,91 @@ impl NativeProc {
         let mut st = lock_unpoison(&self.id_state);
         st.disabled = true;
         self.shm.hdr().id_valid.store(0, Ordering::Release);
+    }
+
+    /// Reaps private non-executable guest memory inside the helper process itself via
+    /// `SIGUSR2` + `madvise(MADV_DONTNEED)`, avoiding host `process_madvise` which requires
+    /// `CAP_SYS_NICE`.
+    pub(crate) fn release_memory(&self) {
+        let host_pid = self.host_pid;
+        if host_pid <= 0 {
+            return;
+        }
+        let hdr = self.shm.hdr();
+        let req = loop {
+            let cur = hdr.release_mem_seq.load(Ordering::Acquire);
+            if cur & 1 != 0 {
+                break cur;
+            }
+            let next = cur.wrapping_add(1);
+            if hdr
+                .release_mem_seq
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break next;
+            }
+        };
+        let signal_helper = || -> bool {
+            let tid = self.live_host_tid.load(Ordering::Acquire);
+            if tid > 0
+                && unsafe { libc::syscall(libc::SYS_tgkill, host_pid, tid, libc::SIGUSR2) } == 0
+            {
+                return true;
+            }
+            unsafe { libc::kill(host_pid, libc::SIGUSR2) == 0 }
+        };
+        if !signal_helper() {
+            let _ = hdr.release_mem_seq.compare_exchange(
+                req,
+                req.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let mut resent = false;
+        while hdr.release_mem_seq.load(Ordering::Acquire) == req {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = (deadline - now).min(std::time::Duration::from_millis(5));
+            let ts = libc::timespec {
+                tv_sec: rem.as_secs() as libc::time_t,
+                tv_nsec: rem.subsec_nanos() as libc::c_long,
+            };
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    &hdr.release_mem_seq as *const AtomicU32,
+                    libc::FUTEX_WAIT,
+                    req,
+                    &ts as *const libc::timespec,
+                    std::ptr::null::<u32>(),
+                    0u32,
+                )
+            };
+            if hdr.release_mem_seq.load(Ordering::Acquire) != req {
+                return;
+            }
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT) {
+                if unsafe { libc::kill(host_pid, 0) } != 0 {
+                    break;
+                }
+                if !resent {
+                    resent = true;
+                    let _ = signal_helper();
+                }
+            }
+        }
+        let _ = hdr.release_mem_seq.compare_exchange(
+            req,
+            req.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 
     /// Returns true if the helper thread `host_tid` is outside an RPC (`SLOT_IDLE`) and blocked
@@ -6437,6 +6626,51 @@ fn write_native_vma_header(
     }
 }
 
+struct CoalescedNativeLabel<'a> {
+    end: u64,
+    offset: u64,
+    ino: u64,
+    name: Option<&'a [u8]>,
+    flags: u8,
+}
+
+/// Returns the coalesced native label span for `cur` within a single host VMA `[seg_start,
+/// seg_end)`, coalescing adjacent compatible `mm.native_maps` entries (same `name`, `ino`,
+/// `flags`, and contiguous file offset) so `/proc/<pid>/{maps,smaps}` matches host-merged VMAs
+/// (for example after `mremap` moves a split file page back into place).
+fn coalesced_native_label(
+    mm: &crate::mm::Mm,
+    cur: u64,
+    seg_end: u64,
+) -> Option<CoalescedNativeLabel<'_>> {
+    let (entry_start, entry) = mm.native_label_for(cur, seg_end)?;
+    let offset = entry.offset.saturating_add(cur - entry_start);
+    let mut end = seg_end.min(entry.end);
+    while end < seg_end {
+        let Some((next_start, next_entry)) = mm.native_label_for(end, seg_end) else {
+            break;
+        };
+        let next_off = next_entry.offset.saturating_add(end - next_start);
+        let expected_off = offset.saturating_add(end - cur);
+        if next_entry.name == entry.name
+            && next_entry.ino == entry.ino
+            && next_entry.flags == entry.flags
+            && next_off == expected_off
+        {
+            end = seg_end.min(next_entry.end);
+        } else {
+            break;
+        }
+    }
+    Some(CoalescedNativeLabel {
+        end,
+        offset,
+        ino: entry.ino,
+        name: entry.name.as_deref(),
+        flags: entry.flags,
+    })
+}
+
 /// Parses the helper's `/proc/<host_pid>/smaps`, filtering to strictly `< GUEST_VA_LIMIT`,
 /// excising `SIGRET_STUB_VA`, and overlaying Appine guest labels, inodes, and `noexec`/`nowrite`
 /// flags from `mm`.
@@ -6585,13 +6819,13 @@ pub(crate) fn parse_proc_smaps(host_pid: i32, mm: &crate::mm::Mm) -> Vec<NativeS
                 let mut pos = seg_start;
                 while pos < seg_end {
                     let (sub_end, offset, ino, name, eflags) =
-                        if let Some((entry_start, entry)) = mm.native_label_for(pos, seg_end) {
+                        if let Some(lbl) = coalesced_native_label(mm, pos, seg_end) {
                             (
-                                seg_end.min(entry.end),
-                                entry.offset.saturating_add(pos - entry_start),
-                                entry.ino,
-                                entry.name.clone(),
-                                entry.flags,
+                                lbl.end,
+                                lbl.offset,
+                                lbl.ino,
+                                lbl.name.map(Vec::from),
+                                lbl.flags,
                             )
                         } else {
                             let next = mm
@@ -6660,6 +6894,7 @@ pub(crate) fn parse_proc_smaps(host_pid: i32, mm: &crate::mm::Mm) -> Vec<NativeS
 struct HostStatusKb {
     vm_lck_kb: u64,
     vm_rss_kb: u64,
+    vm_stk_kb: u64,
     vm_swap_kb: u64,
     rss_anon_kb: u64,
     rss_file_kb: u64,
@@ -6674,6 +6909,8 @@ fn parse_host_status_kb(raw: &str) -> HostStatusKb {
             st.vm_lck_kb = parse_kb_field(rest);
         } else if let Some(rest) = line.strip_prefix("VmRSS:") {
             st.vm_rss_kb = parse_kb_field(rest);
+        } else if let Some(rest) = line.strip_prefix("VmStk:") {
+            st.vm_stk_kb = parse_kb_field(rest);
         } else if let Some(rest) = line.strip_prefix("VmSwap:") {
             st.vm_swap_kb = parse_kb_field(rest);
         } else if let Some(rest) = line.strip_prefix("RssAnon:") {
@@ -6835,6 +7072,7 @@ fn parse_proc_maps_vm_layout(
     raw: &str,
     mm: &crate::mm::Mm,
     host_page: u64,
+    host_vm_stk_kb: u64,
 ) -> (u64, u64, u64, u64) {
     let stub_start = SIGRET_STUB_VA;
     let stub_end = SIGRET_STUB_VA.saturating_add(host_page);
@@ -6842,14 +7080,26 @@ fn parse_proc_maps_vm_layout(
     let mut data = 0u64;
     let mut stack = 0u64;
     let mut exec = 0u64;
+    let mut host_high_stack = 0u64;
     for line in raw.lines() {
         let mut parts = line.split_whitespace();
         let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
             continue;
         };
-        let Some((start, end)) = parse_guest_maps_range(range) else {
+        let Some((start, end)) = parse_maps_range_raw(range) else {
             continue;
         };
+        if start >= GUEST_VA_LIMIT {
+            // The helper's own initial host stack (>= 256 GiB) is the only host VM_GROWSDOWN VMA
+            // outside guest VA; subtract it from host `VmStk` to isolate guest `MAP_GROWSDOWN` VMAs.
+            if parts.nth(3) == Some("[stack]") {
+                host_high_stack = host_high_stack.saturating_add(end - start);
+            }
+            continue;
+        }
+        if end > GUEST_VA_LIMIT {
+            continue;
+        }
         let (prot, shared) = parse_perms(perms);
         excise_stub_page(start, end, stub_start, stub_end, |seg_start, seg_end| {
             let mut pos = seg_start;
@@ -6881,16 +7131,25 @@ fn parse_proc_maps_vm_layout(
             }
         });
     }
+    // Guest main `[stack]` is mapped without host `MAP_GROWSDOWN`, so `host_vm_stk_kb * 1024 -
+    // host_high_stack` equals the exact byte size of guest `MAP_GROWSDOWN` mappings in O(1).
+    let guest_growsdown = host_vm_stk_kb
+        .saturating_mul(1024)
+        .saturating_sub(host_high_stack);
+    stack = stack.saturating_add(guest_growsdown);
+    data = data.saturating_sub(guest_growsdown);
     (size, data, stack, exec)
 }
 
 /// Computes `(size, data, stack, exec)` in bytes in a single pass over `/proc/<host_pid>/maps`
-/// (zero kernel page-table walk), matching `pseudo::vm_layout` for `/proc/<pid>/{status,statm}`.
+/// plus O(1) `/proc/<host_pid>/status` `VmStk` (zero kernel page-table walk), matching
+/// `pseudo::vm_layout` for `/proc/<pid>/{status,statm}`.
 pub(crate) fn proc_maps_vm_layout(host_pid: i32, mm: &crate::mm::Mm) -> (u64, u64, u64, u64) {
     let Ok(raw) = std::fs::read_to_string(format!("/proc/{host_pid}/maps")) else {
         return (0, 0, 0, 0);
     };
-    parse_proc_maps_vm_layout(&raw, mm, host_page_size())
+    let host_vm_stk_kb = read_host_status_kb(host_pid).map_or(0, |st| st.vm_stk_kb);
+    parse_proc_maps_vm_layout(&raw, mm, host_page_size(), host_vm_stk_kb)
 }
 
 /// Computes total proportional resident memory (`Pss`, in 4 KiB pages) strictly across guest
@@ -7264,19 +7523,17 @@ fn filter_and_overlay_proc_maps_with(
         excise_stub_page(start, end, stub_start, stub_end, |seg_start, seg_end| {
             let mut cur = seg_start;
             while cur < seg_end {
-                if let Some((entry_start, entry)) = mm.native_label_for(cur, seg_end) {
-                    let sub_end = seg_end.min(entry.end);
-                    let off = entry.offset.saturating_add(cur - entry_start);
+                if let Some(lbl) = coalesced_native_label(mm, cur, seg_end) {
                     write_native_vma_header(
                         &mut out,
-                        (cur, sub_end),
+                        (cur, lbl.end),
                         perms,
-                        off,
-                        entry.ino,
-                        entry.name.as_deref(),
+                        lbl.offset,
+                        lbl.ino,
+                        lbl.name,
                         vfs,
                     );
-                    cur = sub_end;
+                    cur = lbl.end;
                 } else {
                     let sub_end = mm
                         .native_next_map_after(cur)
@@ -7694,11 +7951,13 @@ mod tests {
 Name:\tdemo\n\
 VmLck:\t      64 kB\n\
 VmRSS:\t     400 kB\n\
+VmStk:\t     148 kB\n\
 RssAnon:\t     240 kB\n\
 RssFile:\t     120 kB\n\
 RssShmem:\t      40 kB\n";
         let st = parse_host_status_kb(split_status);
         assert_eq!(st.vm_lck_kb, 64);
+        assert_eq!(st.vm_stk_kb, 148);
         assert_eq!(rss_split_pages_from_status(st), (60, 30, 10));
 
         let legacy_status = "VmRSS:\t     128 kB\n";
@@ -7722,20 +7981,94 @@ RssShmem:\t      40 kB\n";
 0600000000-0600010000 rw-s 00000000 00:00 0 \n\
 3ffe800000-3fff000000 rw-p 00000000 00:00 0 \n\
 3ff7ff0000-3ff8008000 r-xp 00000000 00:00 0 \n\
-55a0000000-55a0010000 r-xp 00000000 fd:00 555 /data/app/libappine_native_guest.so\n";
+55a0000000-55a0010000 r-xp 00000000 fd:00 555 /data/app/libappine_native_guest.so\n\
+7ffffde000-7ffffff000 rw-p 00000000 00:00 0                                  [stack]\n";
 
         // 16 KiB host page excises [3ff8000000, 3ff8004000) from the 96 KiB merged RX VMA -> 80 KiB.
+        // Host high [stack] is 0x21000 (132 KiB); host VmStk is 148 KiB -> 16 KiB guest MAP_GROWSDOWN.
         let expected_exec = 0x10000 + (0x18000 - 0x4000);
-        let expected_data = 0x20000;
-        let expected_stack = 0x800000;
+        let expected_growsdown = 16 * 1024;
+        let expected_data = 0x20000 - expected_growsdown;
+        let expected_stack = 0x800000 + expected_growsdown;
         let expected_shared = 0x10000;
-        let expected_size = expected_exec + expected_data + expected_stack + expected_shared;
+        let expected_size = expected_exec + 0x20000 + 0x800000 + expected_shared;
 
         assert_eq!(parse_proc_maps_size(fake_maps, 16384), expected_size);
         assert_eq!(
-            parse_proc_maps_vm_layout(fake_maps, &mm, 16384),
+            parse_proc_maps_vm_layout(fake_maps, &mm, 16384, 148),
             (expected_size, expected_data, expected_stack, expected_exec)
         );
+    }
+
+    #[test]
+    fn proc_maps_coalesces_adjacent_native_labels_and_detects_growsdown_write_target() {
+        let mut mm = crate::mm::Mm::new();
+        mm.set_native(12345);
+        // Simulate a 3-page private file mapping whose middle page was mremapped out and back
+        // (leaving 3 separate NativeMapEntry spans under one host-coalesced VMA).
+        mm.native_record_map_seq(0x100000, 0x1000, 0x0, Some(b"/tmp/f".to_vec()), 77, None, 1);
+        mm.native_record_map_seq(
+            0x101000,
+            0x1000,
+            0x1000,
+            Some(b"/tmp/f".to_vec()),
+            77,
+            None,
+            2,
+        );
+        mm.native_record_map_seq(
+            0x102000,
+            0x1000,
+            0x2000,
+            Some(b"/tmp/f".to_vec()),
+            77,
+            None,
+            1,
+        );
+
+        let merged_host = "00100000-00103000 rw-p 00000000 08:01 77 /tmp/f\n";
+        let rendered = filter_and_overlay_proc_maps(merged_host, &mm, 4096);
+        assert_eq!(rendered.lines().count(), 1);
+        assert!(rendered.starts_with("00100000-00103000 rw-p 00000000 08:01 77 "));
+        assert!(rendered.contains("/tmp/f"));
+
+        // Non-contiguous file offset must stay split.
+        mm.native_record_map_seq(
+            0x101000,
+            0x1000,
+            0x9000,
+            Some(b"/tmp/f".to_vec()),
+            77,
+            None,
+            3,
+        );
+        let split_rendered = filter_and_overlay_proc_maps(merged_host, &mm, 4096);
+        assert_eq!(split_rendered.lines().count(), 3);
+
+        // Growsdown write-expansion detector: true only for unmapped addresses directly below a
+        // writable VM_GROWSDOWN (`gd`) VMA, never for mapped RO/PROT_NONE or non-growsdown VMAs.
+        let maps = "\
+00200000-00201000 r--p 00000000 00:00 0 \n\
+00202000-00204000 rw-p 00000000 00:00 0 \n\
+00206000-00207000 r--p 00000000 00:00 0 \n\
+00209000-0020a000 rw-p 00000000 00:00 0 \n";
+        let smaps = "\
+00200000-00201000 r--p 00000000 00:00 0 \n\
+VmFlags: rd mr mw me\n\
+00202000-00204000 rw-p 00000000 00:00 0 \n\
+VmFlags: rd wr mr mw me gd ac\n\
+00206000-00207000 r--p 00000000 00:00 0 \n\
+VmFlags: rd mr mw me gd\n\
+00209000-0020a000 rw-p 00000000 00:00 0 \n\
+VmFlags: rd wr mr mw me ac\n";
+        // Mapped RO page must never trigger expansion.
+        assert!(!next_vma_is_writable_growsdown(maps, smaps, 0x200500));
+        // Unmapped page directly below writable `gd` VMA triggers expansion.
+        assert!(next_vma_is_writable_growsdown(maps, smaps, 0x201000));
+        // Unmapped page below RO `gd` VMA must not trigger expansion.
+        assert!(!next_vma_is_writable_growsdown(maps, smaps, 0x205000));
+        // Unmapped page below normal non-`gd` RW VMA must not trigger expansion.
+        assert!(!next_vma_is_writable_growsdown(maps, smaps, 0x208000));
     }
 
     #[test]

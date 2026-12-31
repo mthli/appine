@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/oom.md` for the paired decision history (decisions from before the split are D26, D29, D32, D35 and D44 in `.agents/decisions/kernel/mm.md`).
 >
 > Verified: 2026-12-31 (full refresh: 14 claims independently verified — 13 confirmed, 1 external_unverifiable)
+>
+> Maintained: 2026-12-31 (targeted verification only since the full mapping; latest change: Tier 3 Mm::release_with_native via NativeProc::release_memory and O(1) VmStk growsdown accounting)
 
 ## Responsibilities
 
@@ -84,7 +86,7 @@ Outside the module: VMAs, Direct Arena mirroring, `shmem_like` (`kernel/mm`); ho
 - When `self.native_pid()` is `Some(pid)`:
   - `resident_pages`, `peak_resident_pages` (ignoring `fresh`), and `plan(None)` call `native::proc_rss_pages(pid)` (O(1) `/proc/<host_pid>/status`, `RssAnon + RssFile + RssShmem`, or `VmRSS` without split fields); `resident_split` calls `native::proc_rss_split_pages(pid)`. Includes the ~1.3 MiB helper/SHM baseline.
   - `plan(Some(_))` (cgroup `Usage`) calls `native::proc_pss_pages(pid, self)`, summing `Pss` strictly across guest mappings `< GUEST_VA_LIMIT` from `/proc/<host_pid>/smaps` so shared/CoW pages across sibling helpers count proportionally and `>= 256 GiB` helper mappings are excluded.
-  - `stack_bytes` calls `native::proc_maps_vm_layout(pid, self).2` (single pass over `/proc/<host_pid>/maps`, excising `SIGRET_STUB_VA`, matching `[stack]` labels).
+  - `stack_bytes` calls `native::proc_maps_vm_layout(pid, self).2` (single pass over `/proc/<host_pid>/maps`, excising `SIGRET_STUB_VA`, matching `[stack]` labels plus O(1) guest `MAP_GROWSDOWN` size from `/proc/<host_pid>/status` `VmStk` minus high host `[stack]`).
   - `pagemap` calls `native::read_proc_pagemap(pid, addr, pages)` (`/proc/<host_pid>/pagemap` across host pages, zeroing `>= GUEST_VA_LIMIT` and `SIGRET_STUB_VA`, clearing PFN bits `0..=54`, preserving upper flags incl. swap bit 62).
   - `exact_swap_pages` returns `Some(native::proc_swap_pages(pid))` from `/proc/<host_pid>/status` `VmSwap` (works even when `/proc/self/pagemap` is SELinux-blocked); `swappable_nonresident_pages` returns `0`.
   - `smaps`/`smaps_rollup` delegate directly to `native::read_proc_smaps` in `kernel/procfs`, and `oom::log_killed` uses `resident_split()`, bypassing `resident_in`.
@@ -131,8 +133,8 @@ Outside the module: VMAs, Direct Arena mirroring, `shmem_like` (`kernel/mm`); ho
 
 - `process_mrelease(pidfd, flags)`: `EINVAL` if `flags != 0`; `EBADF` if not `FileKind::Pidfd` (incl. `/proc/<pid>` dir fds); `ESRCH` if non-leader thread pidfd, reaped, or no live thread; `EINVAL` unless target and all live `Mm` sharers satisfy `syscall::mem::will_free_mem`. Samples `sample_rss` on target and all live sharers inside `mm.try_borrow_mut()`, then calls `m.release()` (repeated calls succeed).
 - `oom::will_free_mem(k, g)` requires `g.core.is_none()`, `g.exiting.is_some()`, and `!g.single_exit || (g.leader_exit.is_none() && g.threads.len() == 1) || any(t.killed)`. `syscall::mem::will_free_mem` also accepts `has_fatal_pending(k, g)` (unkillable pid-ns init excluded; live untraced thread has unblocked pending non-coredumping fatal `DEFAULT` signal).
-- `Mm::release` leaves VMAs intact:
-  - Tier 3 native (`native_pid().is_some()`): calls `native::release_proc_memory(pid)` (parses `/proc/<host_pid>/maps`, skips shared `s`, exec `x`, and `PROT_NONE` `---` ranges, filters `< GUEST_VA_LIMIT`, issues `SYS_process_madvise(MADV_DONTNEED)` in 1024-iovec chunks via `pidfd_open`) and clears `native_ovl_holds`.
+- `Mm::release_with_native` (called by `process_mrelease` and `oom::reap` with the target/sharer `NativeProc`; `#[cfg(test)] Mm::release()` wraps `None`) leaves VMAs intact:
+  - Tier 3 native (`native_proc.is_some()` or `native_pid().is_some()`): sets `native_released = true`, runs `NativeProc::release_memory` (`SIGUSR2` + async-signal-safe helper self-`madvise(MADV_DONTNEED)` over `< GUEST_VA_LIMIT` private non-exec non-`PROT_NONE` VMAs, avoiding `CAP_SYS_NICE`; falls back to `native::release_proc_memory(pid)` `SYS_process_madvise` only without a `NativeProc`), and clears `native_ovl_holds`.
   - Non-native: clears `native_maps`, `native_unmap_tombstones`, and `native_ovl_holds`, and skips `prot::EXEC` and `reserved()` VMAs:
     1. Remaps `cow.borrowed` in anon VMAs via `cow_map_shared` in `leaf_chunks` (per-page retry on error; unremapped pages and `cow.lent` stay in `retained`), calls `arena_unmirror(g, n)` and `remove_borrowed`, then `give_back` (one `shootdown()` before returning loans).
     2. For written non-skipped VMAs: `Anonymous` calls `discard_unlent_in` (skips VMA if `has_io_write_pins()`, else invalidates page watches and `discard_region_host`); `PrivateFile` with `!v.cow` caps length to `page_up(contents_len()).unwrap_or(v.len).min(v.len)`, runs `discard_whole_host_pages` (non-`memfd` host file) or `discard_region_host` (anon/`is_memfd()` copy), and invalidates page watches over the discarded range.

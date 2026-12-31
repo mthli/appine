@@ -144,7 +144,7 @@ struct NativeShmHeader {
     uint32_t memfd_exec_blocked; /* offset 48..52: 1 if host SELinux denied memfd PROT_EXEC */
     uint32_t hdr_flags;      /* offset 52..56: HDR_FLAG_* bitmask */
     uint32_t unmap_tx_seq;   /* offset 56..60: incremented under g_mem_lock per tracked unmap RPC */
-    uint32_t _pad_hdr2;      /* offset 60..64 */
+    uint32_t release_mem_seq;/* offset 60..64: odd = host requested MADV_DONTNEED self-release */
 };
 
 /* Inline short-path & 4-slice inline I/O staging buffer constants in NativeSlot */

@@ -1945,6 +1945,9 @@ pub struct Mm {
     /// Fallback flag set by `mlockall(MCL_CURRENT)` on Tier 3 when an unprivileged host container
     /// declines `SYS_mlockall` due to host `RLIMIT_MEMLOCK` after guest limits already passed.
     pub(crate) native_all_locked: bool,
+    /// Set once `Mm::release_with_native` has discarded private helper pages (`MADV_DONTNEED`), so
+    /// `vmsplice` `VmSource` falls back to its saved pipe snapshot instead of reading zeroed pages.
+    native_released: bool,
 }
 
 type NativeImageSegs = (Vec<(u64, u64, u64)>, Vec<(u64, u64, u64)>);
@@ -2083,6 +2086,7 @@ impl Mm {
             native_next_hold_id: 0,
             native_image_segs: (Vec::new(), Vec::new()),
             native_all_locked: false,
+            native_released: false,
         }
     }
 
@@ -2116,6 +2120,12 @@ impl Mm {
     #[inline]
     pub(crate) fn is_native(&self) -> bool {
         self.native_tid.is_some()
+    }
+
+    /// Whether `Mm::release_with_native` has already discarded this native process's private pages.
+    #[inline]
+    pub(crate) fn native_released(&self) -> bool {
+        self.native_released
     }
 
     /// Allocates a unique monotonic `hold_id` (`>= 1`) and stores `hold` until the native helper
@@ -10058,8 +10068,23 @@ impl Mm {
     /// what the dying threads would see is never relied on. Executable and `PROT_NONE`-reserved
     /// mappings are left alone: the former's translations would have to be invalidated (the vDSO
     /// among them), the latter hold nothing.
+    #[cfg(test)]
     pub fn release(&mut self) {
+        self.release_with_native(None);
+    }
+
+    pub(crate) fn release_with_native(
+        &mut self,
+        native_proc: Option<&Arc<crate::native::NativeProc>>,
+    ) {
+        if let Some(proc) = native_proc {
+            self.native_released = true;
+            proc.release_memory();
+            self.native_ovl_holds.clear();
+            return;
+        }
         if let Some(pid) = self.native_pid() {
+            self.native_released = true;
             crate::native::release_proc_memory(pid);
             self.native_ovl_holds.clear();
             return;

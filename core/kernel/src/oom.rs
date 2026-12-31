@@ -944,25 +944,30 @@ fn reap(
     }
     // Sample peak resident memory before releasing private pages so wait's ru_maxrss keeps what
     // each exiting process used.
+    let mut native_proc;
     {
         let Ok(mm_ref) = mm.try_borrow() else {
             return false;
         };
         if let Ok(mut g) = group.try_borrow_mut() {
             g.sample_rss(&mm_ref);
+            native_proc = g.native_proc.clone();
         } else {
             return false;
         }
         for s in &sharers {
             if let Ok(mut sb) = s.try_borrow_mut() {
                 sb.sample_rss(&mm_ref);
+                if native_proc.is_none() {
+                    native_proc = sb.native_proc.clone();
+                }
             } else {
                 return false;
             }
         }
     }
     let released = if let Ok(mut m) = mm.try_borrow_mut() {
-        m.release();
+        m.release_with_native(native_proc.as_ref());
         true
     } else {
         false

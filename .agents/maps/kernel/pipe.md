@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 13 confirmed, 1 partial patched, 0 refuted; 3 confirmed technical debt items)
 >
-> Maintained: 2026-12-31 (targeted verification only since the full mapping; latest change: optional VmSource::mapping PageWatch for Tier 3 native vmsplice direct Mm::read)
+> Maintained: 2026-12-31 (targeted verification only since the full mapping; latest change: Tier 3 VmSource::read checks !mm.native_released() before live Mm::read so process_mrelease preserves pipe snapshots)
 
 ## Responsibilities
 
@@ -72,7 +72,7 @@ Pipe-to-file waits for data (`SPLICE_F_NONBLOCK` or input `O_NONBLOCK`) and `!sp
 
 File-to-pipe reads one request from `/dev/fuse` (`dev_read_with`) using device `O_NONBLOCK` (`EIO` if `message.len().div_ceil(PIPE_BUF) > free_slots`). Other inputs (`splice_into_pipe`) wait for room (`SPLICE_F_NONBLOCK` or output `O_NONBLOCK`), acquire `PosGuard` and recheck room/readers, align regular-file slot offsets to `pos % PIPE_BUF`, hold `PipeSlots` reservation across `splice_read` (`ENOTCONN` -> `EINVAL`), and push non-mergeable slots. `splice_read` uses input `O_NONBLOCK` except `AF_UNIX` `SOCK_STREAM` also honors `SPLICE_F_NONBLOCK` and output `O_NONBLOCK`.
 
-`tee` checks flags, `len == 0`, access modes, and distinct pipes before delegating to `pipe_to_pipe`. `vmsplice` validates flags, modes (`EBADF`), `iovecs` (`0` if total 0), and pipe (`EBADF`); writable fds (including `O_RDWR` FIFOs) push `VmSource` + snapshot at guest page boundaries (`base % PIPE_BUF`, leaving `VmSource::mapping` as `None` for Tier 3 native `Mm`s instead of calling `watch_readable_page`), while read-only fds call `pipe_read_user`, ignoring pipe `O_NONBLOCK` and skipping waits only on `SPLICE_F_NONBLOCK`. `copy_out`/`transfer` read live bytes while `VmSource::read` succeeds (live unborrowed `Mm` plus either `Some(watch)` with current `PageWatch`, readable PTE, and `mm.read` ok, or `None` with `mm.is_native()` and `mm.read` ok), falling back to the snapshot otherwise.
+`tee` checks flags, `len == 0`, access modes, and distinct pipes before delegating to `pipe_to_pipe`. `vmsplice` validates flags, modes (`EBADF`), `iovecs` (`0` if total 0), and pipe (`EBADF`); writable fds (including `O_RDWR` FIFOs) push `VmSource` + snapshot at guest page boundaries (`base % PIPE_BUF`, leaving `VmSource::mapping` as `None` for Tier 3 native `Mm`s instead of calling `watch_readable_page`), while read-only fds call `pipe_read_user`, ignoring pipe `O_NONBLOCK` and skipping waits only on `SPLICE_F_NONBLOCK`. `copy_out`/`transfer` read live bytes while `VmSource::read` succeeds (live unborrowed `Mm` plus either `Some(watch)` with current `PageWatch`, readable PTE, and `mm.read` ok, or `None` with `mm.is_native() && !mm.native_released()` and `mm.read` ok), falling back to the snapshot otherwise.
 
 ## Dependencies (inbound / outbound)
 

@@ -83,7 +83,11 @@ impl VmSource {
                     && mm.mmu().translate(addr, prot::READ).is_some()
                     && mm.read(UserSlice::new(addr, out.len()), out).is_ok()
             }
-            None => mm.is_native() && mm.read(UserSlice::new(addr, out.len()), out).is_ok(),
+            None => {
+                mm.is_native()
+                    && !mm.native_released()
+                    && mm.read(UserSlice::new(addr, out.len()), out).is_ok()
+            }
         }
     }
 }
