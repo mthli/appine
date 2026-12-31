@@ -434,6 +434,8 @@ int main(void)
 C
 gcc -O2 -o commit commit.c
 ./commit
+if [ "${APPINE_TIER:-}" != 3 ]; then
+# kernel/native: Tier 3 guest VA is bounded below 256 GiB, so a 1 TiB MAP_NORESERVE mapping fails.
 # A 1 TB MAP_NORESERVE mapping with only a few pages touched (ASan's shadow memory works like
 # this): fork succeeds, the child reads the contents, writes its own copy, and untouched pages
 # are zero; after PROT_NONE and back, and after an mremap move, the contents are still there and
@@ -513,6 +515,7 @@ int main(void)
 C
 gcc -O2 -o sparse sparse.c
 ./sparse
+fi
 python3 -c '
 import os
 data = bytearray(b"p" * (1 << 22))

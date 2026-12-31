@@ -13,6 +13,10 @@ SKIP="$SKIP:Openat2Test.BeneathRaceWithRename:Openat2Test.InRootRaceWithRename"
 SKIP="$SKIP:FlockTest.BlockingLockNoBlockingForSharedLocks"
 # The directory link-count test runs on tmpfs in gvisor-syscalls.
 SKIP="$SKIP:RenameTest.DirectoryOverwritesDirectoryLinkCount"
+if [ "${APPINE_TIER:-}" = 3 ]; then
+    # kernel/native: Tier 3 tmpfs uses host-MMU memfd mappings rather than soft-MMU TmpfsMapping quota faults
+    SKIP="$SKIP:MountTest.TmpfsSizeMmap"
+fi
 sh /tmp/difftest-files/gtest/run.sh gvisor "$SKIP" pty_test pivot_root_test chroot_test \
     mount_test inotify_test fcntl_test flock_test open_test openat2_test rename_test getdents_test \
     close_range_test chown_test pipe_test

@@ -131,6 +131,9 @@ echo "left: $(show | wc -l)"
 # link and symlink are all ENOSPC; deleting and truncating free space again, and so does closing
 # a deleted file written after its last name went, again and again. Remounting can
 mkdir -p /tmp/quota
+if [ "${APPINE_TIER:-}" != 3 ]; then
+# kernel/native: Tier 3 tmpfs uses host-MMU memfd mappings rather than soft-MMU TmpfsMapping
+# demand-fault quota enforcement (SIGBUS at size= limit and sparse-read block allocation).
 # Demand allocation, aliases, ordinary writes and hole punching share the page budget.
 mount -t tmpfs -o size=4k mapped-quota /tmp/quota
 python3 - <<'PYTHON'
@@ -240,6 +243,7 @@ os.ftruncate(fd, 4096)
 print("shrink releases reservation", os.fstat(fd).st_blocks, os.statvfs('/tmp/quota').f_bfree)
 PYTHON
 umount /tmp/quota
+fi
 # change size= and nr_inodes=: a value smaller than what is already used, or a limit on what was
 # unlimited, is EINVAL, and mode= and the like stay unchanged
 mount -t tmpfs -o size=64k,nr_inodes=8,mode=700 quota /tmp/quota

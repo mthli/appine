@@ -8,6 +8,16 @@ while read -r name program expected only skip tmpdir; do
     [ "$name" = "$group" ] || continue
     found=1
     [ "$skip" != - ] || skip=""
+    # Optional tier-specific skips: whitespace-separated `<program>=<count>:<gtest_filter>` entries.
+    for entry in ${GTEST_TIER_SKIP:-}; do
+        tprog=${entry%%=*}
+        [ "$tprog" = "$program" ] || continue
+        rest=${entry#*=}
+        tcount=${rest%%:*}
+        tfilter=${rest#*:}
+        skip=${skip:+$skip:}$tfilter
+        expected=$((expected - tcount))
+    done
     echo "@ $program"
     (
         if [ -n "$tmpdir" ]; then export TEST_TMPDIR="$tmpdir"; fi

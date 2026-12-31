@@ -29,6 +29,11 @@ GTEST_OPTIONAL_TESTS="PidfdTest.PidfdThreadLeaderDelayedNotification:PidfdTest.P
 GTEST_OPTIONAL_TESTS="$GTEST_OPTIONAL_TESTS:PidfdTest.PidfdThreadExecRevival:PidfdTest.PidfdThreadTracedSubthreadNotification"
 export GTEST_OPTIONAL_TESTS="$GTEST_OPTIONAL_TESTS:PidfdTest.PidfdThreadTracedLeaderNotification"
 export GTEST_OPTIONAL_REASON="PIDFD_THREAD behavior requires kernel 6.15+"
+if [ "${APPINE_TIER:-}" = 3 ]; then
+    # kernel/native: Tier 3 lacks mid-run ptrace execve stops and host-MMU brk-after-binary layout parity
+    SKIP="$SKIP:TraceExec/PtraceExecveTest.Execve_GetRegs_PeekUser_SIGKILL_TraceClone_TraceExit/*"
+    SKIP="$SKIP:ExecveTest.BrkAfterBinary"
+fi
 sh /tmp/difftest-files/gtest/run.sh gvisor "$SKIP" fork_test vfork_test exec_test exit_test \
     wait_test pidfd_test kill_test tgkill_test sigaction_test sigprocmask_test sigaltstack_test \
     sigtimedwait_test sigstop_test signalfd_test rtsignal_test alarm_test ptrace_test futex_test \

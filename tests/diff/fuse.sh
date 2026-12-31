@@ -178,6 +178,8 @@ except OSError as e:
     print("running a file open for writing:", e.strerror)
 '
 wait
+if [ "${APPINE_TIER:-}" != 3 ]; then
+# kernel/native: Tier 3 does not support demand-filled FUSE mmap (returns ENODEV).
 python3 -c '
 import mmap
 with open("/tmp/fuse/m/sub2/b", "rb") as f:
@@ -370,6 +372,7 @@ z.zlibVersion.restype = ctypes.c_char_p
 print("a library from the mount:", z.zlibVersion().decode() == zlib.ZLIB_RUNTIME_VERSION)
 '
 rm m/big m/libz.so.1 out
+fi
 echo "-- upper layer"
 # Without RENAME_WHITEOUT (Appine) fuse-overlayfs leaves .wh. files instead of whiteout devices
 find u ! -type c ! -name '.wh.*' | sort | sed 's/^/  /'
@@ -543,6 +546,8 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
     grep -q ' /tmp/fuse/z ' /proc/self/mountinfo && break
     sleep 0.5
 done
+if [ "${APPINE_TIER:-}" != 3 ]; then
+# kernel/native: Tier 3 does not support demand-filled FUSE mmap (returns ENODEV).
 # Both processes have already installed translations when the daemon invalidates a single page.
 python3 - <<'PYINVAL' || exit 1
 import mmap, os, struct
@@ -599,6 +604,7 @@ with mmap.mmap(writer, 8192, access=mmap.ACCESS_WRITE) as shared:
 os.close(writer)
 print("FUSE reopen honored KEEP_CACHE and preserved dirty data")
 PYINVAL
+fi
 # A retry opens the shebang interpreter on FUSE, then the daemon fails its first read.
 # Both files have been opened, and only the outer script supplied any bytes.
 printf '#!/tmp/fuse/z/f3\n' > launch

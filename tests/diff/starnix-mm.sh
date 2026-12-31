@@ -24,5 +24,9 @@ SKIP="$SKIP:ProcTestBase.ProcSelfPagemapFallbackBoundary"
 # Cannot be compared on CI: PER_LINUX32 needs AArch32 at EL0, which CI's CPU has and Appine and the
 # development Macs do not; the mremap test skips itself on kernels 6.17 and newer
 SKIP="$SKIP:PersonalityTest.UnameMachineName:Mremap.RemapMayMoveSpanningMappings"
+if [ "${APPINE_TIER:-}" = 3 ]; then
+    # kernel/native: unprivileged native helper is bounded by host vm.mmap_min_addr (no CAP_SYS_RAWIO)
+    SKIP="$SKIP:Mmap.FixedAddressTooLow"
+fi
 sh /tmp/difftest-files/gtest/run.sh starnix "$SKIP" mmap_test aspace_test anon_test mlock_test \
     memfd_test membarrier_test procfs_mem_test personality_test uio_test process_mrelease_test

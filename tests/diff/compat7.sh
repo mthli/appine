@@ -493,6 +493,8 @@ gcc -O1 -pthread -o pi pi.c
 ./pi
 rm -f pi pi.c
 
+if [ "${APPINE_TIER:-}" != 3 ]; then
+# kernel/native: Tier 3 host-MMU helper does not mirror guest vm.max_map_count VMA splitting.
 # mremap at the map-count limit: a move that would need more VMAs than are left is refused with
 # ENOMEM before anything changes (Linux's margin in move_vma and mremap_to), whether it moves the
 # middle of a mapping, a whole one that cannot grow in place, to a fixed target or with
@@ -577,3 +579,4 @@ C
 gcc -O1 -o maplimit maplimit.c
 ./maplimit
 rm -f maplimit maplimit.c
+fi

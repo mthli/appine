@@ -23,6 +23,9 @@
 # `# docker-run-options: …` line are added to its container (such as CAP_SYS_ADMIN for mount), and
 # those on the `# appine-options: …` line to appine-run (such as --always-map-low-ports for
 # lowports: the container can bind low ports, so without it the mapping is not exercised). A case
+# with `# skip-tiers: <tier>…` is reported as SKIP on the listed execution tiers, and every case
+# receives `APPINE_TIER=<tier>` on both sides so tier-specific architectural limits can be gated
+# identically in native Linux and Appine. A case
 # with a `# difftest-files: <dir>` line gets the files of tests/diff/<dir> on both sides, unpacked
 # into /tmp/difftest-files/<dir> before the script runs: they travel inside the script itself as a
 # gzipped tar in base64 (neither side has the work tree, and the store stays as it is), so they
@@ -306,6 +309,13 @@ run_group() {
         echo "FAIL $name: there is no tests/diff/$name.sh"
         return 1
     fi
+    skip_tiers=$(sed -n 's/^# skip-tiers: //p' "tests/diff/$name.sh")
+    for st in $skip_tiers; do
+        if [ "$st" = "$tier" ]; then
+            echo "SKIP $name: skipped on tier $tier"
+            return 0
+        fi
+    done
     # A case running a prebuilt suite (`run.sh <suite> "$SKIP" <program>…`) would print the same
     # "not installed" line on both sides without it, and a program missing from it lists no tests
     # on either side: both would pass without running anything
@@ -365,7 +375,7 @@ run_group() {
     # shellcheck disable=SC2086 # the options must be split on whitespace
     t0=$(date +%s)
     docker run --rm --platform linux/arm64 --security-opt seccomp=unconfined $options \
-        -e "$env_path" -e HOME=/root -w / "$image" \
+        -e "$env_path" -e HOME=/root -e "APPINE_TIER=$tier" -w / "$image" \
         /bin/sh -c "$script" >"$out/$name.native" 2>/dev/null
     native_exit=$?
     echo "exit $native_exit" >>"$out/$name.native"
@@ -373,10 +383,11 @@ run_group() {
     # shellcheck disable=SC2086 # the options must be split on whitespace
     if [ "$tier" = 3 ]; then
         appine --tier "$tier" --native-guest "$native_guest" --rootfs "$store" \
-            --env "$env_path" --env HOME=/root $appine_options -- \
+            --env "$env_path" --env HOME=/root --env "APPINE_TIER=$tier" $appine_options -- \
             /bin/sh -c "cd / && $script" >"$out/$name.appine" 2>"$out/$name.appine.err"
     else
-        appine --tier "$tier" --rootfs "$store" --env "$env_path" --env HOME=/root $appine_options -- \
+        appine --tier "$tier" --rootfs "$store" --env "$env_path" --env HOME=/root \
+            --env "APPINE_TIER=$tier" $appine_options -- \
             /bin/sh -c "cd / && $script" >"$out/$name.appine" 2>"$out/$name.appine.err"
     fi
     echo "exit $?" >>"$out/$name.appine"
@@ -503,7 +514,7 @@ if [ "$retry" = 1 ]; then
         fi
     done
 fi
-[ "$skipped" = 0 ] || echo "$skipped skipped (their test suites are not built)"
+[ "$skipped" = 0 ] || echo "$skipped skipped"
 [ "$flaky" = 0 ] || echo "$flaky flaky (failed, then passed when run again)"
 [ "$failed" = 0 ] || {
     echo "$failed failed"

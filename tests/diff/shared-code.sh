@@ -1,3 +1,6 @@
+# skip-tiers: 3
+# kernel/native: tests Tier 1 DBT translation sharing and maps code at fixed 0x500000000000
+# (above Tier 3's 256 GiB guest VA ceiling).
 # Several processes of the same program share Tier 1 translations
 # (docs/rounds/108-shared-translation.md). Sharing assumes they map the same code at the same
 # addresses; in the cases below two processes put different code at the same address, and each

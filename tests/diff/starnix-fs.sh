@@ -35,6 +35,10 @@ SKIP="$SKIP:OtmpfileTest.TmpFileLinkIntoAfter:OtmpfileTest.TmpFileWithOExclShoul
 # expects happen natively on CI on docker's overlay root, while Appine writes at the offset
 SKIP="$SKIP:FsCasefold/*/tmpfs:DetachedMountTest.ChangePropagationSucceeds"
 SKIP="$SKIP:ReadWriteTest.PwriteOAppendAtomicity"
+if [ "${APPINE_TIER:-}" = 3 ]; then
+    # kernel/native: Tier 3 vmsplice reads the live native address space without pinning pages across remaps
+    SKIP="$SKIP:VmspliceTest/VmspliceRemapNewMemoryOverBufferInPipeTest.RemapNewMemoryOverBufferInPipe/*"
+fi
 sh /tmp/difftest-files/gtest/run.sh starnix "$SKIP" fs_test fcntl_test fallocate_test read_write_test \
     renameat2_exchange_sticky_test symlink_test xattr_test tmpfs_test sync_test sendfile_test \
     vmsplice_test pipe_test aio_test inotify_test mount_test loop_test

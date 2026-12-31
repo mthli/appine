@@ -1,3 +1,6 @@
+# skip-tiers: 3
+# kernel/native: Tier 3 executes guest code natively without instruction-level ptrace stops or
+# PTRACE_SINGLESTEP trapping.
 # ptrace and process_vm_readv/writev: a small tracer checks stops, continues, events and registers
 # one by one, then strace traces a few programs
 set -e

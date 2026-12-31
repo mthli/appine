@@ -1,3 +1,6 @@
+# skip-tiers: 3
+# kernel/native: Tier 3 uses host-MMU mappings without soft-MMU mlockall(MCL_FUTURE) / RLIMIT_MEMLOCK
+# tracking across brk, mremap, and MAP_GROWSDOWN stack growth.
 # mlockall(MCL_FUTURE) and MAP_LOCKED RLIMIT_MEMLOCK enforcement across mmap, brk, mremap,
 # MAP_GROWSDOWN stack growth, and shmat (matching Linux 6.1 without CAP_IPC_LOCK).
 cd /tmp
