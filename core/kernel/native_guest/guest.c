@@ -340,6 +340,16 @@ struct k_timespec {
     int64_t tv_nsec;
 };
 
+struct k_timeval {
+    int64_t tv_sec;
+    int64_t tv_usec;
+};
+
+struct k_timezone {
+    int32_t tz_minuteswest;
+    int32_t tz_dsttime;
+};
+
 _Static_assert(offsetof(struct k_ucontext, uc_stack) == 16, "k_ucontext.uc_stack offset");
 _Static_assert(offsetof(struct k_ucontext, uc_sigmask) == 40, "k_ucontext.uc_sigmask offset");
 _Static_assert(offsetof(struct k_ucontext, mcontext) == 176, "k_ucontext.mcontext offset");
@@ -475,6 +485,10 @@ extern const uint8_t fast_svc_island_dispatch_start[] __attribute__((visibility(
 extern const uint8_t fast_svc_island_dispatch_end[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_svc_stub_template_start[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_svc_stub_template_end[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_store_ts[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_store_tv[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_store_tz[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_store_fault[] __attribute__((visibility("hidden")));
 extern void native_fast_svc_entry(void) __attribute__((visibility("hidden")));
 extern void enter_guest_initial(uint64_t entry, uint64_t guest_sp) __attribute__((noreturn, visibility("hidden")));
 extern long host_clone_thread(uint64_t flags, void *child_stack_top,
@@ -617,6 +631,8 @@ __attribute__((visibility("hidden"))) struct ThreadCtx *g_tid_hint[256];
 __attribute__((visibility("hidden"))) uint32_t g_ever_multithreaded;
 __attribute__((visibility("hidden"))) uint32_t g_has_sme;
 __attribute__((visibility("hidden"))) uint32_t g_has_dit;
+__attribute__((visibility("hidden"))) uint64_t g_vdso_clock_gettime;
+__attribute__((visibility("hidden"))) uint64_t g_vdso_gettimeofday;
 static uint64_t g_spin_active_ticks;
 static uint64_t g_spin_mt_ticks;
 static uint64_t g_spin_short_ticks;
@@ -4475,6 +4491,13 @@ static void fault_handler(int sig, void *si_ptr, void *uc_ptr) {
     struct k_ucontext *uc = (struct k_ucontext *)uc_ptr;
     if (uc->mcontext.pc >= NATIVE_GUEST_VA_LIMIT) {
         if (sig == SIGSEGV || sig == SIGBUS) {
+            uint64_t fpc = uc->mcontext.pc;
+            if (fpc == (uint64_t)(uintptr_t)fast_vdso_store_ts ||
+                fpc == (uint64_t)(uintptr_t)fast_vdso_store_tv ||
+                fpc == (uint64_t)(uintptr_t)fast_vdso_store_tz) {
+                uc->mcontext.pc = (uint64_t)(uintptr_t)fast_vdso_store_fault;
+                return;
+            }
             struct ThreadCtx *tctx = current_tctx();
             uint64_t rec = __atomic_load_n(&tctx->fault_recover_pc, __ATOMIC_RELAXED);
             if (rec != 0) {
@@ -4916,6 +4939,227 @@ static int str_eq(const char *a, const char *b) {
     return *a == *b;
 }
 
+static int bounded_str_eq(const char *s, size_t max_len, const char *lit) {
+    size_t i = 0;
+    while (i < max_len && lit[i] != '\0') {
+        if (s[i] != lit[i]) return 0;
+        i++;
+    }
+    return i < max_len && lit[i] == '\0' && s[i] == '\0';
+}
+
+#define ELF_PT_LOAD     1u
+#define ELF_PT_DYNAMIC  2u
+#define ELF_DT_HASH     4ULL
+#define ELF_DT_STRTAB   5ULL
+#define ELF_DT_SYMTAB   6ULL
+#define ELF_DT_STRSZ    10ULL
+#define ELF_DT_GNU_HASH 0x6ffffef5ULL
+#define ELF_STT_FUNC    2u
+#define ELF_STB_GLOBAL  1u
+#define ELF_STB_WEAK    2u
+
+struct Elf64_Phdr_Min {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+};
+
+struct Elf64_Dyn_Min {
+    uint64_t d_tag;
+    uint64_t d_val;
+};
+
+struct Elf64_Sym_Min {
+    uint32_t st_name;
+    uint8_t  st_info;
+    uint8_t  st_other;
+    uint16_t st_shndx;
+    uint64_t st_value;
+    uint64_t st_size;
+};
+
+_Static_assert(sizeof(struct Elf64_Phdr_Min) == 56, "Elf64_Phdr size");
+_Static_assert(sizeof(struct Elf64_Dyn_Min) == 16, "Elf64_Dyn size");
+_Static_assert(sizeof(struct Elf64_Sym_Min) == 24, "Elf64_Sym size");
+
+/* Computes dynsym count from an ELF64 DT_GNU_HASH table bounded by `load_memsz`. */
+static uint32_t vdso_gnu_hash_nsyms(const uint8_t *base, uint64_t gnu_hash_off,
+                                    uint64_t load_memsz) {
+    if (load_memsz < 16ULL || gnu_hash_off > load_memsz - 16ULL) return 0;
+    uint32_t gh[4];
+    memcpy(gh, base + gnu_hash_off, sizeof(gh));
+    uint64_t nbuckets = gh[0];
+    uint64_t symoffset = gh[1];
+    uint64_t bloom_size = gh[2];
+    if (nbuckets > 1024ULL || bloom_size > 1024ULL) return 0;
+    uint64_t buckets_off = gnu_hash_off + 16ULL + bloom_size * 8ULL;
+    if (buckets_off > load_memsz || nbuckets * 4ULL > load_memsz - buckets_off) return 0;
+    uint64_t chains_off = buckets_off + nbuckets * 4ULL;
+    uint32_t last = 0;
+    for (uint64_t i = 0; i < nbuckets; i++) {
+        uint32_t bval;
+        memcpy(&bval, base + buckets_off + i * 4ULL, sizeof(bval));
+        if (bval > last) last = bval;
+    }
+    if (last == 0) return (uint32_t)symoffset;
+    if ((uint64_t)last < symoffset) return 0;
+    uint64_t pos = chains_off + ((uint64_t)last - symoffset) * 4ULL;
+    for (uint32_t steps = 0; steps < 1024u && pos + 4ULL <= load_memsz; steps++, pos += 4ULL) {
+        uint32_t cval;
+        memcpy(&cval, base + pos, sizeof(cval));
+        if ((cval & 1u) != 0u) return last + steps + 1u;
+    }
+    return 0;
+}
+
+/* Smoke-tests resolved host vDSO entry points before publishing them for guest_asm.S. */
+static void vdso_smoke_test_and_publish(uint64_t cg_addr, uint64_t gtod_addr) {
+    if (cg_addr >= NATIVE_GUEST_VA_LIMIT) {
+        typedef long (*vdso_clock_gettime_fn)(int32_t, struct k_timespec *);
+        vdso_clock_gettime_fn fn = (vdso_clock_gettime_fn)(uintptr_t)cg_addr;
+        struct k_timespec ts_mono = { -1, -1 };
+        struct k_timespec ts_real = { -1, -1 };
+        if (fn(CLOCK_MONOTONIC, &ts_mono) == 0 &&
+            ts_mono.tv_sec >= 0 && ts_mono.tv_nsec >= 0 && ts_mono.tv_nsec < 1000000000LL &&
+            fn(CLOCK_REALTIME, &ts_real) == 0 &&
+            ts_real.tv_nsec >= 0 && ts_real.tv_nsec < 1000000000LL) {
+            g_vdso_clock_gettime = cg_addr;
+        }
+    }
+    if (gtod_addr >= NATIVE_GUEST_VA_LIMIT) {
+        typedef long (*vdso_gettimeofday_fn)(struct k_timeval *, struct k_timezone *);
+        vdso_gettimeofday_fn fn = (vdso_gettimeofday_fn)(uintptr_t)gtod_addr;
+        struct k_timeval tv = { -1, -1 };
+        struct k_timezone tz = { 0, 0 };
+        if (fn(&tv, &tz) == 0 && tv.tv_usec >= 0 && tv.tv_usec < 1000000LL) {
+            g_vdso_gettimeofday = gtod_addr;
+        }
+    }
+}
+
+/* Resolves host kernel vDSO __kernel_clock_gettime and __kernel_gettimeofday once at startup
+ * for the single-threaded assembly fast path in guest_asm.S. Skipped on SME-capable hosts so
+ * host svc #0 enforces the Linux streaming-mode (SVCR.SM) syscall ABI. */
+static void resolve_host_vdso(uint64_t host_vdso) {
+    g_vdso_clock_gettime = 0;
+    g_vdso_gettimeofday = 0;
+    if (host_vdso == 0 || host_vdso < NATIVE_GUEST_VA_LIMIT || g_has_sme != 0) {
+        return;
+    }
+
+    const uint8_t *base = (const uint8_t *)(uintptr_t)host_vdso;
+    struct Elf64_Ehdr_Min eh;
+    memcpy(&eh, base, sizeof(eh));
+    if (eh.e_ident[0] != 0x7f || eh.e_ident[1] != 'E' ||
+        eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
+        eh.e_ident[4] != 2 || eh.e_ident[5] != 1 ||
+        eh.e_type != 3 || eh.e_machine != 183 ||
+        eh.e_phentsize != sizeof(struct Elf64_Phdr_Min) ||
+        eh.e_phnum == 0 || eh.e_phnum > 32 ||
+        eh.e_phoff < sizeof(eh) || eh.e_phoff > 4096ULL) {
+        return;
+    }
+
+    int has_load = 0, has_dyn = 0;
+    uint64_t load_vaddr = 0, load_off = 0, load_memsz = 0;
+    uint64_t dyn_off = 0, dyn_filesz = 0;
+    uint64_t max_vdso = 16ULL * g_page_size;
+
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
+        struct Elf64_Phdr_Min ph;
+        memcpy(&ph, base + eh.e_phoff + (uint64_t)i * sizeof(ph), sizeof(ph));
+        if (ph.p_type == ELF_PT_LOAD && !has_load) {
+            has_load = 1;
+            load_vaddr = ph.p_vaddr;
+            load_off = ph.p_offset;
+            load_memsz = ph.p_memsz;
+        } else if (ph.p_type == ELF_PT_DYNAMIC && !has_dyn) {
+            has_dyn = 1;
+            dyn_off = ph.p_offset;
+            dyn_filesz = ph.p_filesz;
+        }
+    }
+
+    if (!has_load || !has_dyn || load_off != 0 ||
+        load_memsz < sizeof(eh) || load_memsz > max_vdso ||
+        dyn_off >= load_memsz || dyn_filesz < sizeof(struct Elf64_Dyn_Min) ||
+        dyn_filesz > load_memsz - dyn_off) {
+        return;
+    }
+
+    uint64_t off_bias = load_off - load_vaddr;
+    int has_strtab = 0, has_symtab = 0, has_hash = 0, has_gnu_hash = 0;
+    uint64_t strtab_off = 0, symtab_off = 0, hash_off = 0, gnu_hash_off = 0, strsz = 0;
+
+    for (uint64_t off = 0; off + sizeof(struct Elf64_Dyn_Min) <= dyn_filesz;
+         off += sizeof(struct Elf64_Dyn_Min)) {
+        struct Elf64_Dyn_Min d;
+        memcpy(&d, base + dyn_off + off, sizeof(d));
+        if (d.d_tag == 0ULL) break;
+        if (d.d_tag == ELF_DT_STRSZ) {
+            strsz = d.d_val;
+            continue;
+        }
+        uint64_t v = d.d_val + off_bias;
+        if (v >= load_memsz) continue;
+        if (d.d_tag == ELF_DT_HASH)          { has_hash = 1; hash_off = v; }
+        else if (d.d_tag == ELF_DT_GNU_HASH) { has_gnu_hash = 1; gnu_hash_off = v; }
+        else if (d.d_tag == ELF_DT_STRTAB)   { has_strtab = 1; strtab_off = v; }
+        else if (d.d_tag == ELF_DT_SYMTAB)   { has_symtab = 1; symtab_off = v; }
+    }
+
+    if (!has_strtab || !has_symtab) return;
+    uint64_t max_strsz = load_memsz - strtab_off;
+    if (strsz == 0 || strsz > max_strsz) strsz = max_strsz;
+
+    uint32_t nsyms = 0;
+    if (has_hash && hash_off <= load_memsz - 8ULL) {
+        uint32_t hdr[2];
+        memcpy(hdr, base + hash_off, sizeof(hdr));
+        nsyms = hdr[1];
+    } else if (has_gnu_hash) {
+        nsyms = vdso_gnu_hash_nsyms(base, gnu_hash_off, load_memsz);
+    }
+
+    if (nsyms == 0 || nsyms > 1024u ||
+        (uint64_t)nsyms * sizeof(struct Elf64_Sym_Min) > load_memsz - symtab_off) {
+        return;
+    }
+
+    uint64_t cg_addr = 0, gtod_addr = 0;
+    for (uint32_t i = 1; i < nsyms; i++) {
+        struct Elf64_Sym_Min sym;
+        memcpy(&sym, base + symtab_off + (uint64_t)i * sizeof(sym), sizeof(sym));
+        uint32_t st_type = sym.st_info & 0xfu;
+        uint32_t st_bind = (sym.st_info >> 4) & 0xfu;
+        if (sym.st_shndx == 0u || sym.st_shndx >= 0xff00u ||
+            st_type != ELF_STT_FUNC || (st_bind != ELF_STB_GLOBAL && st_bind != ELF_STB_WEAK) ||
+            (uint64_t)sym.st_name >= strsz) {
+            continue;
+        }
+        uint64_t fn_off = sym.st_value + off_bias;
+        if (fn_off >= load_memsz || (fn_off & 3ULL) != 0 ||
+            sym.st_size < 4ULL || sym.st_size > load_memsz - fn_off) {
+            continue;
+        }
+        const char *name = (const char *)(base + strtab_off + sym.st_name);
+        size_t rem = (size_t)(strsz - sym.st_name);
+        if (cg_addr == 0 && bounded_str_eq(name, rem, "__kernel_clock_gettime")) {
+            cg_addr = host_vdso + fn_off;
+        } else if (gtod_addr == 0 && bounded_str_eq(name, rem, "__kernel_gettimeofday")) {
+            gtod_addr = host_vdso + fn_off;
+        }
+    }
+
+    vdso_smoke_test_and_publish(cg_addr, gtod_addr);
+}
+
 static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, uint64_t hwcap2,
                                                               uint64_t host_vdso,
                                                               int32_t expected_ppid,
@@ -5243,6 +5487,9 @@ void guest_helper_main(uint64_t *init_sp) {
     /* Ensure the entire [64 KiB, 256 GiB) guest VA window starts unmapped. */
     sc2(SYS_munmap, (long)NATIVE_GUEST_VA_MIN,
         (long)(NATIVE_GUEST_VA_LIMIT - NATIVE_GUEST_VA_MIN));
+
+    /* Resolve host kernel vDSO clock entry points once (inherited by all --zygote children). */
+    resolve_host_vdso(host_vdso);
 
     for (uint64_t i = 1; i < argc; i++) {
         if (str_eq(argv[i], "--zygote")) {

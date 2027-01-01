@@ -265,6 +265,11 @@ struct NativeShm {
 };
 
 _Static_assert(sizeof(struct NativeShmHeader) == 64, "NativeShmHeader must be 64B");
+_Static_assert(offsetof(struct NativeShmHeader, id_valid) == 12, "id_valid offset");
+_Static_assert(offsetof(struct NativeShmHeader, ids) == 16, "ids offset");
+_Static_assert(offsetof(struct NativeShmHeader, hdr_flags) == 52, "hdr_flags offset");
+_Static_assert(HDR_FLAG_NO_LOCAL_SYSCALLS == 1u, "HDR_FLAG_NO_LOCAL_SYSCALLS bit 0");
+_Static_assert(HDR_FLAG_TIME_NS_OFFSETS == 2u, "HDR_FLAG_TIME_NS_OFFSETS bit 1");
 _Static_assert(sizeof(struct NativeInlineSlice) == 16, "NativeInlineSlice must be 16B");
 _Static_assert(offsetof(struct NativeSlot, inline_in_cnt) == 1024, "inline_in_cnt offset");
 _Static_assert(offsetof(struct NativeSlot, inline_flags) == 1028, "inline_flags offset");

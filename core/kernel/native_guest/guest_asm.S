@@ -488,17 +488,101 @@ fast_svc_stub_template_start:
     nop                              /* +28: patched -> b (S + 4) */
 fast_svc_stub_template_end:
 
+/* Zero-NZCV-clobber assembly helpers for T4-b fast clock/yield dispatch. */
+.macro LOAD_SHM_HDR_FLAGS_OR_SLOW
+    adrp x17, g_shm
+    ldr  x17, [x17, :lo12:g_shm]
+    cbz  x17, .Lfast_slow
+    add  x16, x17, #52               /* &g_shm->hdr.hdr_flags (offset 52) */
+    ldar w16, [x16]
+.endm
+
+/* Validates clockid_t in w0 against VDSO_HRES|VDSO_COARSE|VDSO_RAW (0x8f3: 0,1,4,5,6,7,11). */
+.macro CHECK_VDSO_CLOCK_ID_OR_SLOW
+    lsr  w16, w0, #4
+    cbnz w16, .Lfast_slow
+    mov  w16, #0x8f3
+    lsr  w16, w16, w0
+    tbz  w16, #0, .Lfast_slow
+.endm
+
+/* Validates [reg, reg + last_off] lies strictly inside [64 KiB, 256 GiB) without touching NZCV. */
+.macro CHECK_GUEST_VA reg, last_off, bad_lbl
+    add  x16, \reg, #\last_off
+    orr  x16, x16, \reg
+    lsr  x16, x16, #38
+    cbnz x16, \bad_lbl
+    lsr  x16, \reg, #16
+    cbz  x16, \bad_lbl
+.endm
+
+/* Requires single-threaded mode with valid g_altstacks[0] (returned in x17) and no pending kick.
+ * Branches to `fallback_lbl` on MT/missing altstack, or `.Lfast_slow` if a kick is pending. */
+.macro LOAD_ST_ALTSTACK_FOR_FAST fallback_lbl
+    adrp x16, g_ever_multithreaded
+    add  x16, x16, :lo12:g_ever_multithreaded
+    ldar w16, [x16]
+    cbnz w16, \fallback_lbl
+    adrp x17, g_altstacks
+    ldr  x17, [x17, :lo12:g_altstacks]
+    cbz  x17, \fallback_lbl
+    add  x16, x17, #16               /* &tctx->pending_kick (offset 16) */
+    ldar w16, [x16]
+    cbnz w16, .Lfast_slow
+.endm
+
+/* Switches SP onto host altstack (x17 + 256 KiB - 16 - 192) BEFORE writing any frame slot so an
+ * async SIGUSR2 (SA_ONSTACK) always pushes its signal frame strictly below SP.
+ * 192-byte altstack frame layout:
+ *   [sp +   0.. 15]: local_ts / local_tv
+ *   [sp +  16.. 23]: local_tz
+ *   [sp +  24.. 31]: saved guest stub SP
+ *   [sp +  32..159]: saved guest x1..x15, x18
+ *   [sp + 160..175]: saved x30 (stub_i + 16), NZCV
+ *   [sp + 176..183]: saved guest tv (gettimeofday only) */
+.macro VDSO_ENTER_ALTSTACK_FRAME
+    add  x17, x17, #0x40, lsl #12
+    sub  x17, x17, #(16 + 192)
+    mov  x16, sp
+    mov  sp,  x17
+    str  x16, [sp, #24]
+    stp  x1,  x2,  [sp, #32]
+    stp  x3,  x4,  [sp, #48]
+    stp  x5,  x6,  [sp, #64]
+    stp  x7,  x8,  [sp, #80]
+    stp  x9,  x10, [sp, #96]
+    stp  x11, x12, [sp, #112]
+    stp  x13, x14, [sp, #128]
+    stp  x15, x18, [sp, #144]
+    mrs  x16, nzcv
+    stp  x30, x16, [sp, #160]
+.endm
+
 /* native_fast_svc_entry:
  * Entered from island_dispatch with:
  *   x0..x15, x18..x29, nzcv, v0..v31, fpcr, fpsr, tpidr_el0 = original guest values
- *   sp = guest_sp - 32  ([sp+0]=gx16, [sp+8]=gx30, [sp+16]=gx17, [sp+24]=ret_pc)
- *   x30 = stub_i + 16   (return address into stub epilogue)
+ *   sp = guest_sp - 160  ([sp+0]=gx16, [sp+8]=gx30, [sp+16]=gx17, [sp+24]=ret_pc)
+ *   x30 = stub_i + 16    (return address into stub epilogue)
  *   x16, x17 = free scratch registers */
 .balign 16
 .global native_fast_svc_entry
 .hidden native_fast_svc_entry
 .type native_fast_svc_entry, %function
 native_fast_svc_entry:
+    /* Fast syscall range filter (ZERO NZCV modification on all hot paths):
+     *   [168..183]: gettimeofday(169) and immutable ID cache getpid(172)..gettid(178)
+     *   [112..127]: clock_gettime(113), clock_getres(114), sched_yield(124) */
+    sub  x16, x8, #168
+    lsr  x17, x16, #4
+    cbz  x17, .Lfast_168_183
+    sub  x16, x8, #112
+    lsr  x17, x16, #4
+    cbz  x17, .Lfast_112_127
+    b    .Lfast_slow
+
+.Lfast_168_183:
+    sub  x17, x16, #1
+    cbz  x17, .Lfast_gettimeofday    /* 169 = SYS_gettimeofday */
     /* Ultra-fast immutable ID cache check (getpid=172..gettid=178), ZERO NZCV modification! */
     sub  x16, x8, #172
     lsr  x17, x16, #3
@@ -529,6 +613,143 @@ native_fast_svc_entry:
     ldar w16, [x16]
     cbnz w16, .Lfast_slow
     ldr  w0, [x17, #16]
+    ret
+
+.Lfast_112_127:
+    sub  x17, x16, #1
+    cbz  x17, .Lfast_clock_gettime   /* 113 = SYS_clock_gettime */
+    sub  x17, x16, #12
+    cbz  x17, .Lfast_sched_yield     /* 124 = SYS_sched_yield */
+    sub  x17, x16, #2
+    cbz  x17, .Lfast_clock_getres    /* 114 = SYS_clock_getres */
+    b    .Lfast_slow
+
+.Lfast_sched_yield:
+    LOAD_SHM_HDR_FLAGS_OR_SLOW
+    tbnz w16, #0, .Lfast_slow        /* HDR_FLAG_NO_LOCAL_SYSCALLS */
+    LOAD_ST_ALTSTACK_FOR_FAST .Lfast_raw_svc
+    b    .Lfast_raw_svc
+
+.Lfast_clock_getres:
+    LOAD_SHM_HDR_FLAGS_OR_SLOW
+    and  w16, w16, #3                /* HDR_FLAG_NO_LOCAL_SYSCALLS | HDR_FLAG_TIME_NS_OFFSETS */
+    cbnz w16, .Lfast_slow
+    CHECK_VDSO_CLOCK_ID_OR_SLOW
+    cbz  x1, .Lfast_raw_svc          /* clock_getres permits res == NULL */
+    CHECK_GUEST_VA x1, 15, .Lfast_ret_efault
+.Lfast_raw_svc:
+    svc  #0
+    ret
+.Lfast_ret_zero:
+    mov  x0, #0
+    ret
+.Lfast_ret_efault:
+    mov  x0, #-14                    /* -EFAULT */
+    ret
+
+.Lfast_clock_gettime:
+    LOAD_SHM_HDR_FLAGS_OR_SLOW
+    and  w16, w16, #3                /* HDR_FLAG_NO_LOCAL_SYSCALLS | HDR_FLAG_TIME_NS_OFFSETS */
+    cbnz w16, .Lfast_slow
+    CHECK_VDSO_CLOCK_ID_OR_SLOW
+    CHECK_GUEST_VA x1, 15, .Lfast_ret_efault
+
+    /* Single-threaded host vDSO fast path on g_altstacks[0] (0 extra bytes of guest stack).
+     * Multi-threaded or SME/no-vDSO hosts fall back to zero-spill host svc #0 above. */
+    LOAD_ST_ALTSTACK_FOR_FAST .Lfast_raw_svc
+    adrp x16, g_vdso_clock_gettime
+    ldr  x16, [x16, :lo12:g_vdso_clock_gettime]
+    cbz  x16, .Lfast_raw_svc
+
+    VDSO_ENTER_ALTSTACK_FRAME
+
+    /* Call host vDSO __kernel_clock_gettime(w0, &local_ts) where local_ts lives at [sp, #0]. */
+    mov  w0,  w0
+    mov  x1,  sp
+    adrp x16, g_vdso_clock_gettime
+    ldr  x16, [x16, :lo12:g_vdso_clock_gettime]
+    blr  x16
+    sxtw x0,  w0
+    cbnz x0,  .Lfast_vdso_restore
+
+    /* Copy local_ts to guest tp ([sp, #32]) with exact-PC fault recovery in fault_handler. */
+    ldr  x1,  [sp, #32]
+    ldp  x2,  x3,  [sp, #0]
+.global fast_vdso_store_ts
+.hidden fast_vdso_store_ts
+fast_vdso_store_ts:
+    stp  x2,  x3,  [x1]
+    b    .Lfast_vdso_restore
+
+.Lfast_gettimeofday:
+    LOAD_SHM_HDR_FLAGS_OR_SLOW
+    tbnz w16, #0, .Lfast_slow        /* HDR_FLAG_NO_LOCAL_SYSCALLS (wall clock unaffected by timens) */
+
+    cbz  x0, .Lfast_gtod_check_tz
+    CHECK_GUEST_VA x0, 15, .Lfast_ret_efault
+.Lfast_gtod_check_tz:
+    cbz  x1, .Lfast_gtod_va_ok
+    CHECK_GUEST_VA x1, 7, .Lfast_ret_efault
+.Lfast_gtod_va_ok:
+    orr  x16, x0, x1
+    cbz  x16, .Lfast_ret_zero
+
+    LOAD_ST_ALTSTACK_FOR_FAST .Lfast_raw_svc
+    adrp x16, g_vdso_gettimeofday
+    ldr  x16, [x16, :lo12:g_vdso_gettimeofday]
+    cbz  x16, .Lfast_raw_svc
+
+    VDSO_ENTER_ALTSTACK_FRAME
+    str  x0,  [sp, #176]             /* saved guest tv */
+
+    mov  x2,  sp                     /* &local_tv ([sp, #0]) */
+    add  x3,  sp, #16                /* &local_tz ([sp, #16]) */
+    cmp  x0,  #0
+    csel x0,  x2, xzr, ne
+    cmp  x1,  #0
+    csel x1,  x3, xzr, ne
+    adrp x16, g_vdso_gettimeofday
+    ldr  x16, [x16, :lo12:g_vdso_gettimeofday]
+    blr  x16
+    sxtw x0,  w0
+    cbnz x0,  .Lfast_vdso_restore
+
+    ldr  x16, [sp, #176]
+    cbz  x16, .Lfast_gtod_store_tz
+    ldp  x2,  x3,  [sp, #0]
+.global fast_vdso_store_tv
+.hidden fast_vdso_store_tv
+fast_vdso_store_tv:
+    stp  x2,  x3,  [x16]
+.Lfast_gtod_store_tz:
+    ldr  x17, [sp, #32]
+    cbz  x17, .Lfast_vdso_restore
+    ldr  x4,  [sp, #16]
+.global fast_vdso_store_tz
+.hidden fast_vdso_store_tz
+fast_vdso_store_tz:
+    str  x4,  [x17]
+    b    .Lfast_vdso_restore
+
+.global fast_vdso_store_fault
+.hidden fast_vdso_store_fault
+fast_vdso_store_fault:
+    mov  x0, #-14                    /* -EFAULT */
+.Lfast_vdso_restore:
+    /* Restore all caller-saved registers while SP is still on altstack, then restore guest SP. */
+    ldr  x16, [sp, #168]
+    msr  nzcv, x16
+    ldp  x1,  x2,  [sp, #32]
+    ldp  x3,  x4,  [sp, #48]
+    ldp  x5,  x6,  [sp, #64]
+    ldp  x7,  x8,  [sp, #80]
+    ldp  x9,  x10, [sp, #96]
+    ldp  x11, x12, [sp, #112]
+    ldp  x13, x14, [sp, #128]
+    ldp  x15, x18, [sp, #144]
+    ldr  x30, [sp, #160]
+    ldr  x16, [sp, #24]
+    mov  sp,  x16
     ret
 
 /* Full Fast-SVC path: locate ThreadCtx, switch to host altstack, save full guest state,

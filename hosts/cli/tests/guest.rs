@@ -3066,10 +3066,12 @@ typedef unsigned char u8;
 #define SYS_fstat         80
 #define SYS_exit_group    94
 #define SYS_clock_gettime 113
+#define SYS_clock_getres  114
 #define SYS_sched_yield   124
 #define SYS_kill          129
 #define SYS_rt_sigaction  134
 #define SYS_rt_sigprocmask 135
+#define SYS_gettimeofday  169
 #define SYS_getpid        172
 #define SYS_munmap        215
 #define SYS_clone         220
@@ -3294,11 +3296,19 @@ void _start(void) {
     u64 ts[2] = {0, 0};
     u8 statbuf[128];
 
-    /* 1. Helper-local Fast-SVC syscalls (clock_gettime + sched_yield). */
+    /* 1. Helper-local Fast-SVC syscalls (clock_gettime, clock_getres, gettimeofday, sched_yield). */
     fill_canary(&want, 0x1111222233334444ULL);
     if (sc_with_fp_check(&want, &got, SYS_clock_gettime, 1, (long)ts, 0, 0) != 0 ||
         !fp_eq(&want, &got)) {
         die("FAIL_LOCAL_CLOCK\n", 1);
+    }
+    if (sc_with_fp_check(&want, &got, SYS_clock_getres, 1, (long)ts, 0, 0) != 0 ||
+        !fp_eq(&want, &got)) {
+        die("FAIL_LOCAL_CLOCK_RES\n", 1);
+    }
+    if (sc_with_fp_check(&want, &got, SYS_gettimeofday, (long)ts, 0, 0, 0) != 0 ||
+        !fp_eq(&want, &got)) {
+        die("FAIL_LOCAL_GTOD\n", 1);
     }
     if (sc_with_fp_check(&want, &got, SYS_sched_yield, 0, 0, 0, 0) != 0 ||
         !fp_eq(&want, &got)) {
@@ -3802,6 +3812,658 @@ __asm__(
         assert!(
             out.status.success() && out_s.contains("OK_PHASE2_12_EXECS"),
             "phase2 case '{label}' failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+            out.status
+        );
+    }
+}
+
+#[test]
+fn tier3_fast_clock_vdso_and_yield_assembly_fast_path() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_fast_clock_vdso_and_yield_assembly_fast_path: no C compiler found"
+        );
+        return;
+    };
+    let (_, helper_path) = output("libappine_native_guest_t4b.so");
+    let (_, guest_src_base) = output("tier3_t4b_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_t4b_bin");
+    let (_, store_dir) = output("tier3_t4b_store");
+    let (_, empty_dir) = output("tier3_t4b_empty");
+    let (_, tar_base) = output("tier3_t4b_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+typedef long i64;
+
+#define SYS_openat          56
+#define SYS_close           57
+#define SYS_write           64
+#define SYS_exit            93
+#define SYS_exit_group      94
+#define SYS_unshare         97
+#define SYS_setitimer       103
+#define SYS_clock_gettime   113
+#define SYS_clock_getres    114
+#define SYS_sched_yield     124
+#define SYS_rt_sigaction    134
+#define SYS_prctl           167
+#define SYS_gettimeofday    169
+#define SYS_munmap          215
+#define SYS_clone           220
+#define SYS_mmap            222
+#define SYS_mprotect        226
+#define SYS_wait4           260
+#define SYS_seccomp         277
+#define SYS_memfd_create    279
+
+#define AT_FDCWD            (-100)
+#define O_WRONLY            1
+#define PROT_READ           1
+#define PROT_WRITE          2
+#define MAP_PRIVATE         0x02
+#define MAP_ANONYMOUS       0x20
+#define SIGALRM             14
+#define SIGCHLD             17
+#define CLONE_NEWTIME       0x00000080UL
+#define CLONE_VM            0x00000100UL
+#define CLONE_FS            0x00000200UL
+#define CLONE_FILES         0x00000400UL
+#define CLONE_SIGHAND       0x00000800UL
+#define CLONE_THREAD        0x00010000UL
+#define ITIMER_REAL         0
+#define PR_SET_NO_NEW_PRIVS 38
+#define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_RET_ALLOW   0x7fff0000U
+#define SECCOMP_RET_ERRNO   0x00050000U
+#define EPERM               1
+#define EFAULT              14
+#define EINVAL              22
+
+struct timespec { i64 tv_sec; i64 tv_nsec; };
+struct timeval  { i64 tv_sec; i64 tv_usec; };
+struct timezone { int tz_minuteswest; int tz_dsttime; };
+struct itimerval { struct timeval it_interval; struct timeval it_value; };
+struct k_sigaction { void (*handler)(int); u64 flags; void (*restorer)(void); u64 mask; };
+struct sock_filter { u16 code; u8 jt; u8 jf; u32 k; };
+struct sock_fprog  { u16 len; u16 pad[3]; struct sock_filter *filter; };
+
+__attribute__((noinline))
+static long generic_sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                     : "memory");
+    return x0;
+}
+
+static void write_str(const char *s) {
+    long n = 0;
+    while (s[n]) n++;
+    generic_sc6(SYS_write, 1, (long)s, n, 0, 0, 0);
+}
+
+static void die(const char *msg, int code) {
+    write_str(msg);
+    generic_sc6(SYS_exit_group, code, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+/* Assembly helper using a Fast-SVC-rewritten generic `svc #0` site that fills x2..x15 and x18
+ * with deterministic canaries, loads `nzcv_in`, executes `svc #0` with (x8=nr, x0=a0, x1=a1),
+ * and verifies x1..x15, x18, and NZCV are preserved bit-for-bit. Returns syscall x0 and writes
+ * a non-zero bitmask into *bad_mask on any clobber. */
+extern long checked_fast_sc2(long nr, long a0, long a1, u64 nzcv_in, u64 *bad_mask);
+__asm__(
+    ".global checked_fast_sc2\n"
+    ".type checked_fast_sc2, %function\n"
+    "checked_fast_sc2:\n"
+    "  stp x19, x20, [sp, #-64]!\n"
+    "  stp x21, x22, [sp, #16]\n"
+    "  stp x23, x24, [sp, #32]\n"
+    "  stp x25, x30, [sp, #48]\n"
+    "  mov x19, x0\n"             /* nr */
+    "  mov x20, x1\n"             /* a0 */
+    "  mov x21, x2\n"             /* a1 */
+    "  mov x22, x3\n"             /* nzcv_in */
+    "  mov x23, x4\n"             /* bad_mask ptr */
+    "  mov x24, x18\n"            /* save original platform x18 */
+    "  mov x8,  x19\n"
+    "  mov x0,  x20\n"
+    "  mov x1,  x21\n"
+    "  mov x2,  #0x202\n"
+    "  movk x2, #0x1234, lsl #16\n"
+    "  mov x3,  #0x303\n"
+    "  mov x4,  #0x404\n"
+    "  mov x5,  #0x505\n"
+    "  mov x6,  #0x606\n"
+    "  mov x7,  #0x707\n"
+    "  mov x9,  #0x909\n"
+    "  mov x10, #0xa0a\n"
+    "  mov x11, #0xb0b\n"
+    "  mov x12, #0xc0c\n"
+    "  mov x13, #0xd0d\n"
+    "  mov x14, #0xe0e\n"
+    "  mov x15, #0xf0f\n"
+    "  mov x18, #0x818\n"
+    "  msr nzcv, x22\n"
+    "  svc #0\n"
+    "  mrs x25, nzcv\n"
+    "  mov x20, x0\n"             /* save syscall return value */
+    "  mov x0, #0\n"              /* bad_mask accumulator */
+    "  cmp x1, x21\n"
+    "  b.eq 1f\n"
+    "  orr x0, x0, #(1 << 1)\n"
+    "1:\n"
+    "  mov x16, #0x202\n"
+    "  movk x16, #0x1234, lsl #16\n"
+    "  cmp x2, x16\n"
+    "  b.eq 2f\n"
+    "  orr x0, x0, #(1 << 2)\n"
+    "2:\n"
+    "  cmp x3,  #0x303\n"
+    "  b.eq 3f\n"
+    "  orr x0, x0, #(1 << 3)\n"
+    "3:\n"
+    "  cmp x4,  #0x404\n"
+    "  b.eq 4f\n"
+    "  orr x0, x0, #(1 << 4)\n"
+    "4:\n"
+    "  cmp x5,  #0x505\n"
+    "  b.eq 5f\n"
+    "  orr x0, x0, #(1 << 5)\n"
+    "5:\n"
+    "  cmp x6,  #0x606\n"
+    "  b.eq 6f\n"
+    "  orr x0, x0, #(1 << 6)\n"
+    "6:\n"
+    "  cmp x7,  #0x707\n"
+    "  b.eq 7f\n"
+    "  orr x0, x0, #(1 << 7)\n"
+    "7:\n"
+    "  cmp x8,  x19\n"
+    "  b.eq 8f\n"
+    "  orr x0, x0, #(1 << 8)\n"
+    "8:\n"
+    "  cmp x9,  #0x909\n"
+    "  b.eq 9f\n"
+    "  orr x0, x0, #(1 << 9)\n"
+    "9:\n"
+    "  cmp x10, #0xa0a\n"
+    "  b.eq 10f\n"
+    "  orr x0, x0, #(1 << 10)\n"
+    "10:\n"
+    "  cmp x11, #0xb0b\n"
+    "  b.eq 11f\n"
+    "  orr x0, x0, #(1 << 11)\n"
+    "11:\n"
+    "  cmp x12, #0xc0c\n"
+    "  b.eq 12f\n"
+    "  orr x0, x0, #(1 << 12)\n"
+    "12:\n"
+    "  cmp x13, #0xd0d\n"
+    "  b.eq 13f\n"
+    "  orr x0, x0, #(1 << 13)\n"
+    "13:\n"
+    "  cmp x14, #0xe0e\n"
+    "  b.eq 14f\n"
+    "  orr x0, x0, #(1 << 14)\n"
+    "14:\n"
+    "  cmp x15, #0xf0f\n"
+    "  b.eq 15f\n"
+    "  orr x0, x0, #(1 << 15)\n"
+    "15:\n"
+    "  cmp x18, #0x818\n"
+    "  b.eq 16f\n"
+    "  orr x0, x0, #(1 << 18)\n"
+    "16:\n"
+    "  and x25, x25, #0xf0000000\n"
+    "  cmp x25, x22\n"
+    "  b.eq 17f\n"
+    "  orr x0, x0, #(1 << 31)\n"
+    "17:\n"
+    "  mov x18, x24\n"            /* restore original x18 */
+    "  str x0, [x23]\n"
+    "  mov x0, x20\n"
+    "  ldp x25, x30, [sp, #48]\n"
+    "  ldp x23, x24, [sp, #32]\n"
+    "  ldp x21, x22, [sp, #16]\n"
+    "  ldp x19, x20, [sp], #64\n"
+    "  ret\n"
+);
+
+static long call_checked(long nr, long a0, long a1, u64 nzcv_in, const char *err_msg, int code) {
+    u64 bad = 0;
+    long r = checked_fast_sc2(nr, a0, a1, nzcv_in, &bad);
+    if (bad != 0) die(err_msg, code);
+    return r;
+}
+
+static void check_all_fast_paths(u64 unmapped_va, u64 ro_va, u64 rw_to_ro_edge, u64 sigbus_va) {
+    /* 1. All 7 vDSO-supported clocks with two distinct NZCV patterns + upper-32-bit x0 noise. */
+    static const int clks[7] = { 0, 1, 4, 5, 6, 7, 11 };
+    for (int i = 0; i < 7; i++) {
+        struct timespec ts = { -1, -1 };
+        u64 nz = (i & 1) ? 0x50000000ULL : 0xb0000000ULL;
+        long r = call_checked(SYS_clock_gettime, clks[i], (long)&ts, nz, "FAIL_CLK_REGS\n", 10);
+        if (r != 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) die("FAIL_CLK_VAL\n", 11);
+
+        struct timespec res = { -1, -1 };
+        if (call_checked(SYS_clock_getres, clks[i], (long)&res, nz, "FAIL_RES_REGS\n", 12) != 0 ||
+            res.tv_sec < 0 || res.tv_nsec <= 0) {
+            die("FAIL_RES_VAL\n", 13);
+        }
+        if (call_checked(SYS_clock_getres, clks[i], 0, nz, "FAIL_RES_NULL\n", 14) != 0) {
+            die("FAIL_RES_NULL_RC\n", 15);
+        }
+    }
+
+    /* Upper 32 bits of clockid_t must be ignored per Linux int32_t ABI. */
+    struct timespec ts_hi = { -1, -1 };
+    if (call_checked(SYS_clock_gettime, (long)0x1234567800000001ULL, (long)&ts_hi,
+                     0xa0000000ULL, "FAIL_CLK_HI32_REGS\n", 16) != 0 ||
+        ts_hi.tv_sec < 0 || ts_hi.tv_nsec < 0 || ts_hi.tv_nsec >= 1000000000L) {
+        die("FAIL_CLK_HI32\n", 17);
+    }
+
+    /* 2. gettimeofday: all 4 (tv, tz) NULL/non-NULL combinations. */
+    struct timeval tv = { -1, -1 };
+    struct timezone tz = { 123, 456 };
+    if (call_checked(SYS_gettimeofday, (long)&tv, (long)&tz, 0xb0000000ULL, "FAIL_GTOD1_REGS\n", 20) != 0 ||
+        tv.tv_usec < 0 || tv.tv_usec >= 1000000L) {
+        die("FAIL_GTOD1\n", 21);
+    }
+    tv.tv_sec = -1; tv.tv_usec = -1;
+    if (call_checked(SYS_gettimeofday, (long)&tv, 0, 0x50000000ULL, "FAIL_GTOD2_REGS\n", 22) != 0 ||
+        tv.tv_usec < 0 || tv.tv_usec >= 1000000L) {
+        die("FAIL_GTOD2\n", 23);
+    }
+    if (call_checked(SYS_gettimeofday, 0, (long)&tz, 0xc0000000ULL, "FAIL_GTOD3_REGS\n", 24) != 0) {
+        die("FAIL_GTOD3\n", 25);
+    }
+    if (call_checked(SYS_gettimeofday, 0, 0, 0x90000000ULL, "FAIL_GTOD4_REGS\n", 26) != 0) {
+        die("FAIL_GTOD4\n", 27);
+    }
+
+    /* 3. sched_yield with NZCV & GPR preservation. */
+    if (call_checked(SYS_sched_yield, 0, 0, 0xd0000000ULL, "FAIL_YIELD_REGS\n", 28) != 0) {
+        die("FAIL_YIELD\n", 29);
+    }
+
+    /* 4. Hostile pointers: NULL, < 64KiB, >= 256GiB, straddling 256GiB, unmapped, RO,
+     *    RW->RO page boundary, and truncated-file SIGBUS must all return -EFAULT cleanly! */
+    u64 bad_ptrs[8] = {
+        0ULL,
+        0x1000ULL,
+        0x4000000000ULL,
+        0x3ffffffff8ULL,
+        unmapped_va,
+        ro_va,
+        rw_to_ro_edge,
+        sigbus_va,
+    };
+    for (int i = 0; i < 8; i++) {
+        u64 p = bad_ptrs[i];
+        u64 nz = (i & 1) ? 0x60000000ULL : 0xe0000000ULL;
+        if (call_checked(SYS_clock_gettime, 1, (long)p, nz, "FAIL_CLK_EF_REGS\n", 30) != -EFAULT) {
+            die("FAIL_CLK_EFAULT\n", 31);
+        }
+        if (p != 0ULL) {
+            if (call_checked(SYS_clock_getres, 1, (long)p, nz, "FAIL_RES_EF_REGS\n", 32) != -EFAULT) {
+                die("FAIL_RES_EFAULT\n", 33);
+            }
+            if (call_checked(SYS_gettimeofday, (long)p, 0, nz, "FAIL_GTOD_TV_EF_REGS\n", 34) != -EFAULT) {
+                die("FAIL_GTOD_TV_EFAULT\n", 35);
+            }
+            /* For 8-byte timezone, shift the 16-byte RW->RO edge (ro_va - 8) to (ro_va - 4)
+             * so the 8-byte write actually straddles into the read-only page. */
+            u64 tz_p = (p == rw_to_ro_edge) ? (ro_va - 4ULL) : p;
+            if (call_checked(SYS_gettimeofday, (long)&tv, (long)tz_p, nz, "FAIL_GTOD_TZ_EF_REGS\n", 36) != -EFAULT) {
+                die("FAIL_GTOD_TZ_EFAULT\n", 37);
+            }
+            if (call_checked(SYS_gettimeofday, 0, (long)tz_p, nz, "FAIL_GTOD_TZ0_EF_REGS\n", 38) != -EFAULT) {
+                die("FAIL_GTOD_TZ0_EFAULT\n", 39);
+            }
+        }
+    }
+    /* Edge case for 8-byte timezone straddling 256 GiB. */
+    if (call_checked(SYS_gettimeofday, 0, (long)0x3ffffffffcULL, 0x70000000ULL,
+                     "FAIL_GTOD_TZ_EDGE_REGS\n", 40) != -EFAULT) {
+        die("FAIL_GTOD_TZ_EDGE\n", 41);
+    }
+
+    /* 5. CPU-time clocks and invalid clock IDs must fall through to core/kernel. */
+    struct timespec cput = { -1, -1 };
+    if (call_checked(SYS_clock_gettime, 2, (long)&cput, 0xb0000000ULL, "FAIL_CPUT_PROC\n", 42) != 0 ||
+        cput.tv_nsec < 0 || cput.tv_nsec >= 1000000000L) {
+        die("FAIL_CPUT_PROC_VAL\n", 43);
+    }
+    if (call_checked(SYS_clock_gettime, 3, (long)&cput, 0x50000000ULL, "FAIL_CPUT_THR\n", 44) != 0 ||
+        cput.tv_nsec < 0 || cput.tv_nsec >= 1000000000L) {
+        die("FAIL_CPUT_THR_VAL\n", 45);
+    }
+    if (call_checked(SYS_clock_gettime, 999, (long)&cput, 0xb0000000ULL, "FAIL_CLK_INV1\n", 46) != -EINVAL) {
+        die("FAIL_CLK_EINVAL1\n", 47);
+    }
+    if (call_checked(SYS_clock_gettime, -1, (long)&cput, 0x50000000ULL, "FAIL_CLK_INV2\n", 48) != -EINVAL) {
+        die("FAIL_CLK_EINVAL2\n", 49);
+    }
+    /* Invalid clock ID with NULL pointer must return -EINVAL (clock checked before pointer). */
+    if (call_checked(SYS_clock_gettime, 999, 0, 0xb0000000ULL, "FAIL_CLK_INV3\n", 50) != -EINVAL) {
+        die("FAIL_CLK_EINVAL3\n", 51);
+    }
+}
+
+static volatile int g_alrm_fired;
+static void alrm_handler(int sig) {
+    (void)sig;
+    g_alrm_fired = 1;
+}
+
+static volatile int g_worker_done;
+static u64 g_mt_unmapped, g_mt_ro, g_mt_edge, g_mt_sigbus;
+
+__attribute__((noinline))
+static void worker_entry(void) {
+    check_all_fast_paths(g_mt_unmapped, g_mt_ro, g_mt_edge, g_mt_sigbus);
+    __atomic_store_n(&g_worker_done, 1, __ATOMIC_RELEASE);
+    generic_sc6(SYS_exit, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+/* Raw clone(CLONE_VM|CLONE_THREAD|...) trampoline so child never reads parent stack. */
+extern long spawn_thread(u64 flags, void *stack_top, void (*fn)(void));
+__asm__(
+    ".global spawn_thread\n"
+    ".type spawn_thread, %function\n"
+    "spawn_thread:\n"
+    "  and x1, x1, #~15\n"
+    "  sub x1, x1, #16\n"
+    "  str x2, [x1]\n"
+    "  mov x2, #0\n"
+    "  mov x3, #0\n"
+    "  mov x4, #0\n"
+    "  mov x8, #220\n"
+    "  svc #0\n"
+    "  cbnz x0, 1f\n"
+    "  ldr x9, [sp]\n"
+    "  br x9\n"
+    "1:\n"
+    "  ret\n"
+);
+
+void _start(void) {
+    /* Prepare hostile memory fixtures: unmapped page, RO page adjacent to RW page, SIGBUS page. */
+    long two_pages = generic_sc6(SYS_mmap, 0, 131072, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two_pages < 0) die("FAIL_MMAP_FIX\n", 1);
+    u64 rw_va = (u64)two_pages;
+    u64 ro_va = rw_va + 65536ULL; /* 64 KiB covers both 4 KiB and 16 KiB host pages */
+    if (generic_sc6(SYS_mprotect, (long)ro_va, 65536, PROT_READ, 0, 0, 0) != 0) {
+        die("FAIL_MPROT_RO\n", 2);
+    }
+    u64 rw_to_ro_edge = ro_va - 8ULL;
+
+    long unmap_base = generic_sc6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (unmap_base < 0) die("FAIL_MMAP_UNMAP\n", 3);
+    if (generic_sc6(SYS_munmap, unmap_base, 65536, 0, 0, 0, 0) != 0) die("FAIL_MUNMAP\n", 4);
+    u64 unmapped_va = (u64)unmap_base;
+
+    /* Empty 0-byte memfd mapped RW produces SIGBUS on write. */
+    long mfd = generic_sc6(SYS_memfd_create, (long)"sigbus_ts", 0, 0, 0, 0, 0);
+    if (mfd < 0) die("FAIL_MEMFD\n", 5);
+    long sigbus_map = generic_sc6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE, mfd, 0);
+    generic_sc6(SYS_close, mfd, 0, 0, 0, 0, 0);
+    if (sigbus_map < 0) die("FAIL_MMAP_SIGBUS\n", 6);
+    u64 sigbus_va = (u64)sigbus_map;
+
+    /* Phase A: Single-threaded vDSO + assembly fast paths. */
+    check_all_fast_paths(unmapped_va, ro_va, rw_to_ro_edge, sigbus_va);
+    write_str("OK_ST_FAST\n");
+
+    /* Phase B: Async SIGALRM delivered promptly during tight clock_gettime and sched_yield loops. */
+    struct k_sigaction sa;
+    sa.handler = alrm_handler;
+    sa.flags = 0;
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (generic_sc6(SYS_rt_sigaction, SIGALRM, (long)&sa, 0, 8, 0, 0) != 0) {
+        die("FAIL_SIGACT_ALRM\n", 55);
+    }
+    struct itimerval itv;
+    itv.it_interval.tv_sec = 0; itv.it_interval.tv_usec = 0;
+    itv.it_value.tv_sec = 0;    itv.it_value.tv_usec = 10000; /* 10 ms */
+    g_alrm_fired = 0;
+    if (generic_sc6(SYS_setitimer, ITIMER_REAL, (long)&itv, 0, 0, 0, 0) != 0) {
+        die("FAIL_SETITIMER1\n", 56);
+    }
+    struct timespec spin_ts;
+    for (int i = 0; i < 50000000 && !__atomic_load_n(&g_alrm_fired, __ATOMIC_ACQUIRE); i++) {
+        generic_sc6(SYS_clock_gettime, 1, (long)&spin_ts, 0, 0, 0, 0);
+    }
+    if (!g_alrm_fired) die("FAIL_ALRM_CLOCK\n", 57);
+
+    g_alrm_fired = 0;
+    if (generic_sc6(SYS_setitimer, ITIMER_REAL, (long)&itv, 0, 0, 0, 0) != 0) {
+        die("FAIL_SETITIMER2\n", 58);
+    }
+    for (int i = 0; i < 50000000 && !__atomic_load_n(&g_alrm_fired, __ATOMIC_ACQUIRE); i++) {
+        generic_sc6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+    }
+    if (!g_alrm_fired) die("FAIL_ALRM_YIELD\n", 59);
+    write_str("OK_ASYNC_KICK\n");
+
+    /* Phase C: HDR_FLAG_TIME_NS_OFFSETS bypasses host vDSO / svc fast path for monotonic clock. */
+    long tpid = generic_sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (tpid < 0) die("FAIL_FORK_TIMENS\n", 60);
+    if (tpid == 0) {
+        struct timespec before;
+        if (generic_sc6(SYS_clock_gettime, 1, (long)&before, 0, 0, 0, 0) != 0) {
+            die("FAIL_TIMENS_BEFORE\n", 61);
+        }
+        if (generic_sc6(SYS_unshare, CLONE_NEWTIME, 0, 0, 0, 0, 0) != 0) {
+            die("FAIL_UNSHARE_TIMENS\n", 62);
+        }
+        long tfd = generic_sc6(SYS_openat, AT_FDCWD, (long)"/proc/self/timens_offsets",
+                               O_WRONLY, 0, 0, 0);
+        if (tfd < 0) die("FAIL_OPEN_TIMENS\n", 63);
+        const char off_str[] = "monotonic 3600 0\n";
+        if (generic_sc6(SYS_write, tfd, (long)off_str, sizeof(off_str) - 1, 0, 0, 0) !=
+            (long)(sizeof(off_str) - 1)) {
+            die("FAIL_WRITE_TIMENS\n", 64);
+        }
+        generic_sc6(SYS_close, tfd, 0, 0, 0, 0, 0);
+
+        long gc = generic_sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+        if (gc < 0) die("FAIL_FORK_TIMENS_GC\n", 65);
+        if (gc == 0) {
+            struct timespec shifted = { 0, 0 };
+            if (call_checked(SYS_clock_gettime, 1, (long)&shifted, 0xb0000000ULL,
+                             "FAIL_TIMENS_GC_REGS\n", 66) != 0) {
+                die("FAIL_TIMENS_GC_RC\n", 67);
+            }
+            if (shifted.tv_sec < before.tv_sec + 3500) {
+                die("FAIL_TIMENS_NOT_SHIFTED\n", 68);
+            }
+            generic_sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+        }
+        int st = -1;
+        if (generic_sc6(SYS_wait4, gc, (long)&st, 0, 0, 0, 0) != gc || st != 0) {
+            die("FAIL_WAIT_TIMENS_GC\n", 69);
+        }
+        generic_sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+    int tst = -1;
+    if (generic_sc6(SYS_wait4, tpid, (long)&tst, 0, 0, 0, 0) != tpid || tst != 0) {
+        die("FAIL_WAIT_TIMENS\n", 70);
+    }
+    write_str("OK_TIMENS_OFFSETS\n");
+
+    /* Phase D: HDR_FLAG_NO_LOCAL_SYSCALLS (guest seccomp) bypasses assembly fast paths. */
+    long spid = generic_sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (spid < 0) die("FAIL_FORK_SECCOMP\n", 71);
+    if (spid == 0) {
+        if (generic_sc6(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0) != 0) {
+            die("FAIL_NNP\n", 72);
+        }
+        /* Reject SYS_clock_gettime (113) and SYS_sched_yield (124) with EPERM. */
+        struct sock_filter filt[5] = {
+            { 0x20, 0, 0, 0 },                                /* ld [0] (nr) */
+            { 0x15, 2, 0, SYS_clock_gettime },                /* jeq 113 -> deny */
+            { 0x15, 1, 0, SYS_sched_yield },                  /* jeq 124 -> deny */
+            { 0x06, 0, 0, SECCOMP_RET_ALLOW },                /* ret ALLOW */
+            { 0x06, 0, 0, SECCOMP_RET_ERRNO | EPERM },        /* ret ERRNO(EPERM) */
+        };
+        struct sock_fprog prog = { 5, {0, 0, 0}, filt };
+        if (generic_sc6(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&prog, 0, 0, 0) != 0) {
+            die("FAIL_SECCOMP_INSTALL\n", 73);
+        }
+        struct timespec ts;
+        if (call_checked(SYS_clock_gettime, 1, (long)&ts, 0xb0000000ULL,
+                         "FAIL_SECCOMP_CLK_REGS\n", 74) != -EPERM) {
+            die("FAIL_SECCOMP_CLK_BYPASSED\n", 75);
+        }
+        if (call_checked(SYS_sched_yield, 0, 0, 0x50000000ULL,
+                         "FAIL_SECCOMP_YIELD_REGS\n", 76) != -EPERM) {
+            die("FAIL_SECCOMP_YIELD_BYPASSED\n", 77);
+        }
+        generic_sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+    int sst = -1;
+    if (generic_sc6(SYS_wait4, spid, (long)&sst, 0, 0, 0, 0) != spid || sst != 0) {
+        die("FAIL_WAIT_SECCOMP\n", 78);
+    }
+    write_str("OK_NO_LOCAL_SECCOMP\n");
+
+    /* Phase E: Multi-threaded mode (g_ever_multithreaded != 0 -> zero-spill svc #0 path). */
+    g_mt_unmapped = unmapped_va;
+    g_mt_ro = ro_va;
+    g_mt_edge = rw_to_ro_edge;
+    g_mt_sigbus = sigbus_va;
+    long tstack = generic_sc6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tstack < 0) die("FAIL_MMAP_TSTACK\n", 80);
+    long ctid = spawn_thread(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD,
+                             (void *)(tstack + 65536), worker_entry);
+    if (ctid < 0) die("FAIL_CLONE_THREAD\n", 81);
+    check_all_fast_paths(unmapped_va, ro_va, rw_to_ro_edge, sigbus_va);
+    while (!__atomic_load_n(&g_worker_done, __ATOMIC_ACQUIRE)) {
+        generic_sc6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+    }
+    write_str("OK_MT_FAST\n");
+
+    generic_sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+}
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).expect("write t4b guest source");
+    compile_freestanding_pie(
+        &cc,
+        &["-fno-stack-protector"],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier3 t4b guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    std::fs::create_dir_all(&empty_dir).expect("create empty tar dir");
+    std::fs::copy(&guest_bin_path, empty_dir.join("t4b_guest")).expect("copy guest into rootfs");
+    let tar_st = Command::new("tar")
+        .args([
+            "-czf",
+            tar_path.to_str().unwrap(),
+            "-C",
+            empty_dir.to_str().unwrap(),
+            "t4b_guest",
+        ])
+        .status()
+        .expect("tar t4b rootfs");
+    assert!(tar_st.success(), "tar failed");
+    let import_st = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args([
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--import",
+            tar_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("import t4b store");
+    assert!(import_st.success(), "store import failed");
+
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "zygote_fast_svc",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_FAST_SVC", "1"),
+            ],
+        ),
+        (
+            "direct_fast_svc",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "0"),
+                ("APPINE_NATIVE_FAST_SVC", "1"),
+            ],
+        ),
+        (
+            "zygote_nofastsvc",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_FAST_SVC", "0"),
+            ],
+        ),
+    ];
+
+    for (label, extra_env) in cases {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_appine-run"));
+        cmd.args([
+            "--tier",
+            "3",
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--native-guest",
+            helper_path.to_str().unwrap(),
+        ]);
+        for (k, v) in *extra_env {
+            cmd.args(["--env", &format!("{k}={v}")]);
+        }
+        cmd.args(["--", "/t4b_guest"])
+            .env("APPINE_NATIVE_EXEC", "1");
+        let out = cmd.output().expect("run t4b case");
+        let out_s = stdout(&out);
+        let err_s = stderr(&out);
+        assert!(
+            out.status.success()
+                && out_s.contains("OK_ST_FAST")
+                && out_s.contains("OK_ASYNC_KICK")
+                && out_s.contains("OK_TIMENS_OFFSETS")
+                && out_s.contains("OK_NO_LOCAL_SECCOMP")
+                && out_s.contains("OK_MT_FAST"),
+            "t4b case '{label}' failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
             out.status
         );
     }
