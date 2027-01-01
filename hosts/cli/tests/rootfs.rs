@@ -1,6 +1,6 @@
 //! End-to-end tests: import the Alpine minirootfs into an inode store and run busybox through
-//! `ld-musl` (the exit criteria of M1b, M3a and M3b). Each test case runs under Tier 0 and under
-//! Tier 1 separately.
+//! `ld-musl` (the exit criteria of M1b, M3a and M3b). Each test case runs under Tier 0, Tier 1,
+//! and (on 4 KiB-page hosts) Tier 2 separately.
 //!
 //! Interactive test cases run `sh -i` on an in-process PTY with `appine-run --pty`, send keys
 //! through a pipe (^C and ^Z are just the bytes 0x03 and 0x1a), and wait until the expected text
@@ -21,7 +21,25 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const TIERS: [&str; 2] = ["0", "1"];
+fn tiers() -> &'static [&'static str] {
+    if appine_kernel::direct_arena_supported() {
+        &["0", "1", "2"]
+    } else {
+        &["0", "1"]
+    }
+}
+
+fn machine_tiers() -> &'static [appine_kernel::Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[
+            appine_kernel::Tier::Interpreter,
+            appine_kernel::Tier::Dbt,
+            appine_kernel::Tier::DirectArena,
+        ]
+    } else {
+        &[appine_kernel::Tier::Interpreter, appine_kernel::Tier::Dbt]
+    }
+}
 const PATH: &str = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[test]
@@ -89,8 +107,10 @@ fn checksums_agree_between_tiers() {
             stdout(out)
         );
     }
-    if let [(_, t0), (_, t1)] = &results[..] {
-        assert_eq!(stdout(t0), stdout(t1));
+    if let Some((_, first)) = results.first() {
+        for (tier, out) in &results[1..] {
+            assert_eq!(stdout(first), stdout(out), "tier {tier}");
+        }
     }
 }
 
@@ -112,7 +132,7 @@ fn files_and_directories_can_be_created() {
     let Some(store) = store() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let dir = format!("/tmp/mkdir-{tier}");
         let out = command(store, tier, &["/bin/mkdir", "-p", &format!("{dir}/a/b")])
             .output()
@@ -140,7 +160,7 @@ fn stdin_reaches_the_guest() {
     let Some(store) = store() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut child = command(store, tier, &["/bin/sh", "-c", "read v; echo got $v"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -187,7 +207,7 @@ fn idle_readers_of_host_stdin_sleep_through_other_traffic() {
         wait $r
         echo \"reader got $(cat /tmp/hoststdin.out)\"
         rm /tmp/hoststdin.out";
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut child = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -272,7 +292,7 @@ fn every_kind_of_wait_releases_the_bkl_without_borrows() {
     let (Some(store), Some(program)) = (store(), build_static("waits")) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = "cat > /tmp/waits && chmod +x /tmp/waits && /tmp/waits";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
@@ -293,7 +313,7 @@ fn tiocsti_obeys_the_legacy_sysctl() {
     let (Some(store), Some(program)) = (store(), build_static("tiocsti")) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = "cat > /tmp/tiocsti && chmod +x /tmp/tiocsti && /tmp/tiocsti";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
@@ -316,7 +336,7 @@ fn answers_of_linux_6_12_that_newer_kernels_changed() {
     let (Some(store), Some(program)) = (store(), build_static("linux612")) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = "cat > /tmp/linux612 && chmod +x /tmp/linux612 && /tmp/linux612";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
@@ -423,7 +443,7 @@ fn io_priority_reaches_the_host_thread() {
     let Some(store) = store() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         for (class, want) in [("-c3", 0x6000u16), ("-c1 -n2", 0x4002)] {
             let script = format!("ionice {class} sh -c 'echo ready; read x'");
             let mut child = command(store, tier, &["/bin/sh", "-c", &script])
@@ -458,7 +478,7 @@ fn interface_counters_count_guest_traffic() {
     let (Some(store), Some(program)) = (store(), build_static("traffic")) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = "cat > /tmp/traffic && chmod +x /tmp/traffic && /tmp/traffic";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
@@ -481,7 +501,7 @@ fn core_files_have_the_linux_layout() {
     let (Some(store), Some(program)) = (store(), build_static("coredump")) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = "cat > /tmp/coredump && chmod +x /tmp/coredump && /tmp/coredump";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
@@ -505,7 +525,7 @@ fn clones_share_data_until_written() {
     let (Some(store), Some(program)) = (store(), build_static("reflink")) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = "cat > /tmp/reflink && chmod +x /tmp/reflink && /tmp/reflink";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
@@ -529,7 +549,7 @@ fn unhandled_exceptions_are_reported_in_the_kernel_log() {
     let (Some(store), Some(program)) = (store(), build_static("crashlog")) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = "cat > /tmp/crashlog && chmod +x /tmp/crashlog && /tmp/crashlog";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .stdin(std::fs::File::open(&program).unwrap())
@@ -554,7 +574,9 @@ fn machines_can_start_with_exception_reports_on() {
     };
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Interpreter,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
+        dbt_cache_dir: None,
         memory_limit: None,
         low_port_offset: None,
         always_map_low_ports: false,
@@ -584,7 +606,9 @@ fn console_tells_password_input() {
     };
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Interpreter,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
+        dbt_cache_dir: None,
         memory_limit: None,
         low_port_offset: None,
         always_map_low_ports: false,
@@ -640,7 +664,9 @@ fn console_tells_background_output() {
     };
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Interpreter,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
+        dbt_cache_dir: None,
         memory_limit: None,
         low_port_offset: None,
         always_map_low_ports: false,
@@ -721,7 +747,7 @@ fn each_step_of_finishing_a_process_survives_kernel_bugs() {
     let (Some(store), Some(program)) = (store(), build_static("finish")) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = "cat > /tmp/finish && chmod +x /tmp/finish && /tmp/finish";
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .env("APPINE_TEST_HOOKS", "1")
@@ -931,7 +957,7 @@ fn files_can_be_renamed_linked_and_removed() {
     let Some(store) = store() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let script = format!(
             "cd /tmp && mkdir ns{tier} && cd ns{tier} && echo data > a && mv a b && \
              ln -s b sym && ln b hard && cat sym && stat -c '%h %a' b && chmod 600 b && \
@@ -980,7 +1006,7 @@ fn unimplemented_paths_are_logged_once() {
                   /sys/devices/system/cpu/no_such_file /dev/no_such_device /proc/999999/status \
                   /proc/self/fd/99 /sys/devices/system/cpu/cpu99999/online 2>/dev/null; done; \
                   mknod /tmp/tun c 10 200 && cat /tmp/tun 2>/dev/null; rm -f /tmp/tun; true";
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = command(store, tier, &["/bin/sh", "-c", script])
             .env("APPINE_LOG", "1")
             .output()
@@ -1365,7 +1391,7 @@ fn end_of_piped_input_is_an_eof_on_the_terminal() {
     let Some(store) = store() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         for (args, input, want, times) in [
             (&["/bin/sh", "-i"][..], "echo $((6*7))\n", "42", 1),
             (&["/bin/cat"][..], "one\ntwo\n", "two", 2),
@@ -1422,7 +1448,7 @@ fn end_of_piped_input_survives_leaving_canonical_mode() {
     let Some(program) = build_static("eofmode") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier, "--pty", "--"])
             .arg(&program)
@@ -1477,7 +1503,7 @@ fn interactive_shell_runs_on_a_terminal() {
     let Some(store) = store() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut s = Interactive::start(store, tier);
         s.send(b"echo $((6*7)) | cat; tty; stty size\n");
         s.expect("42\r\n");
@@ -1493,7 +1519,7 @@ fn ctrl_c_and_ctrl_z_control_the_foreground_job() {
     let Some(store) = store() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut s = Interactive::start(store, tier);
         // The child is already the foreground process group when it prints job-42; the printed
         // text must not appear on the command line, or the echo would match first. The job then
@@ -1530,7 +1556,7 @@ fn vi_edits_a_file() {
     let Some(store) = store() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut s = Interactive::start(store, tier);
         let file = format!("/tmp/vi-{tier}");
         s.send(format!("rm -f {file}; vi {file}\n").as_bytes());
@@ -1651,37 +1677,87 @@ fn rlimit_stack_at_execve_sets_the_stack_and_layout() {
     // of the stack size limit (at least 128 KB); with an unlimited stack size the mmap area leaves
     // MAX_GAP free (ld-musl falls back below 0x1555_5555_5000), while with the default stack size
     // [vdso] sits near mmap_top (> 0x7f00_0000_0000) and ld-musl lands in its canonical Build-ID
-    // slot ([0x6000_0000_0000, 0x7e00_0000_0000)).
+    // slot ([0x6000_0000_0000, 0x7e00_0000_0000)). Under Tier 2 Direct Arena, [vvar] + [vdso]
+    // sit at VDSO_TOP_DIRECT = (1 << 47) - 16 MiB when host vDSO is active, or in
+    // [0xe000_0000, stack_top) on built svc vDSO fallback.
     let script = "grep stack /proc/self/maps; \
                   (ulimit -s 1024; /bin/busybox true $(seq 20000) 2>/dev/null || echo E2BIG; \
                    /bin/busybox true $(seq 10000) && echo small ok); \
                   /bin/busybox true $(seq 20000) && echo default ok; \
                   (ulimit -s unlimited; grep -m1 ld-musl /proc/self/maps); \
                   grep -m1 ld-musl /proc/self/maps; \
-                  grep -m1 '\\[vdso\\]' /proc/self/maps";
-    let start_of = |line: &str| u64::from_str_radix(line.split('-').next().unwrap(), 16).unwrap();
+                  grep -m1 '\\[vdso\\]' /proc/self/maps; \
+                  (grep -m1 '\\[vvar\\]' /proc/self/maps || echo no-vvar)";
+    let range_of = |line: &str| {
+        let (lo, hi) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+        (
+            u64::from_str_radix(lo, 16).unwrap(),
+            u64::from_str_radix(hi, 16).unwrap(),
+        )
+    };
+    let start_of = |line: &str| range_of(line).0;
     for (tier, out) in run(&["/bin/sh", "-c", script]) {
         let text = shell(tier, &out);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 7, "tier {tier}: {text}");
-        let (lo, hi) = lines[0].split_once(' ').unwrap().0.split_once('-').unwrap();
-        let (lo, hi) = (
-            u64::from_str_radix(lo, 16).unwrap(),
-            u64::from_str_radix(hi, 16).unwrap(),
-        );
+        assert_eq!(lines.len(), 8, "tier {tier}: {text}");
+        let (lo, hi) = range_of(lines[0]);
         assert!(lines[0].ends_with("[stack]"), "tier {tier}: {text}");
-        assert!(hi == 1 << 47 && hi - lo <= 256 << 10, "tier {tier}: {text}");
         assert_eq!(
             &lines[1..4],
             ["E2BIG", "small ok", "default ok"],
             "tier {tier}"
         );
-        assert!(start_of(lines[4]) < 0x1555_5555_5000, "tier {tier}: {text}");
-        assert!(
-            (0x6000_0000_0000..0x7e00_0000_0000).contains(&start_of(lines[5])),
-            "tier {tier}: {text}"
-        );
-        assert!(start_of(lines[6]) > 0x7f00_0000_0000, "tier {tier}: {text}");
+        let (vdso_lo, vdso_hi) = range_of(lines[6]);
+        if tier == "2" {
+            // Compact 4 GiB Direct Arena layout: stack top at 4 GiB - 64 KiB, canonical .so window
+            // [1 GiB, 3.5 GiB) stays below mmap_top even under RLIMIT_STACK == unlimited, and
+            // [vvar] + [vdso] sit at VDSO_TOP_DIRECT = (1 << 47) - 16 MiB when host vDSO is active
+            // or in (3.5 GiB, 4 GiB - 64 KiB) on built svc vDSO fallback.
+            let stack_top = (4u64 << 30) - (64 << 10);
+            let vdso_top_direct = (1u64 << 47) - (16 << 20);
+            assert!(
+                hi == stack_top && hi - lo <= 256 << 10,
+                "tier {tier}: {text}"
+            );
+            assert!(
+                (1u64 << 30..0xe000_0000).contains(&start_of(lines[4])),
+                "tier {tier}: {text}"
+            );
+            assert!(
+                (1u64 << 30..0xe000_0000).contains(&start_of(lines[5])),
+                "tier {tier}: {text}"
+            );
+            if lines[7] != "no-vvar" {
+                let (vvar_lo, vvar_hi) = range_of(lines[7]);
+                assert!(
+                    vdso_hi == vdso_top_direct
+                        && vdso_lo > 0x7f00_0000_0000
+                        && vvar_hi == vdso_lo
+                        && vvar_lo >= vdso_top_direct - (16 << 20),
+                    "tier {tier}: {text}"
+                );
+            } else {
+                assert!(
+                    (0xe000_0000..stack_top).contains(&vdso_lo) && vdso_hi <= stack_top,
+                    "tier {tier}: {text}"
+                );
+            }
+        } else {
+            assert!(hi == 1 << 47 && hi - lo <= 256 << 10, "tier {tier}: {text}");
+            assert!(start_of(lines[4]) < 0x1555_5555_5000, "tier {tier}: {text}");
+            assert!(
+                (0x6000_0000_0000..0x7e00_0000_0000).contains(&start_of(lines[5])),
+                "tier {tier}: {text}"
+            );
+            assert!(vdso_lo > 0x7f00_0000_0000, "tier {tier}: {text}");
+            if lines[7] != "no-vvar" {
+                let (vvar_lo, vvar_hi) = range_of(lines[7]);
+                assert!(
+                    vvar_hi == vdso_lo && vvar_lo > 0x7f00_0000_0000,
+                    "tier {tier}: {text}"
+                );
+            }
+        }
     }
 }
 
@@ -1796,7 +1872,9 @@ fn oom_kills_are_reported_to_the_app() {
     let limit = 96 << 20;
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Dbt,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
+        dbt_cache_dir: None,
         memory_limit: Some(limit),
         low_port_offset: None,
         always_map_low_ports: false,
@@ -2016,12 +2094,17 @@ fn low_ports_bind_the_real_port_or_elsewhere() {
     let Some(store) = store() else {
         return;
     };
-    for (tier, port, always_map) in [
+    let mut cases = vec![
         (Tier::Interpreter, 79u16, true),
         (Tier::Dbt, 78, true),
         (Tier::Interpreter, 77, false),
         (Tier::Dbt, 76, false),
-    ] {
+    ];
+    if appine_kernel::direct_arena_supported() {
+        cases.push((Tier::DirectArena, 75, true));
+        cases.push((Tier::DirectArena, 74, false));
+    }
+    for (tier, port, always_map) in cases {
         // busybox's nc binds the IPv6 wildcard address, so take the same kind here
         let busy = always_map.then(|| std::net::TcpListener::bind(("::", 10000 + port)));
         if let Some(Err(_)) = busy {
@@ -2041,7 +2124,9 @@ fn low_ports_bind_the_real_port_or_elsewhere() {
         };
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.to_path_buf()),
+            dbt_cache_dir: None,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: always_map,
@@ -2092,14 +2177,16 @@ fn low_ports_bind_the_real_port_or_elsewhere() {
 
 #[test]
 fn one_machine_runs_several_terminal_sessions() {
-    use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
+    use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio};
     let Some(store) = store() else {
         return;
     };
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in machine_tiers() {
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.to_path_buf()),
+            dbt_cache_dir: None,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: false,
@@ -2183,7 +2270,7 @@ fn sysctls_written_at_alpine_boot() {
 /// /etc/inittab in the store.
 #[test]
 fn init_runs_the_inittab() {
-    use appine_kernel::{ExitStatus, Machine, MachineOptions, Power, Stdio, Tier};
+    use appine_kernel::{ExitStatus, Machine, MachineOptions, Power, Stdio};
     let Some(store) = store() else {
         return;
     };
@@ -2204,7 +2291,7 @@ tty1::respawn:/sbin/getty 38400 tty1
             .unwrap();
         stdout(&out).to_owned()
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = command(store, tier, &["/bin/sh", "-c", &setup])
             .output()
             .unwrap();
@@ -2251,10 +2338,12 @@ tty1::respawn:/sbin/getty 38400 tty1
     }
     // The Machine interface: the app takes requests with take_power and decides by processes
     // whether to stay in the background
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in machine_tiers() {
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.to_path_buf()),
+            dbt_cache_dir: None,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: false,
@@ -2328,7 +2417,9 @@ fn files_app_changes_reach_inotify_watchers() {
     };
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Dbt,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
+        dbt_cache_dir: None,
         memory_limit: None,
         low_port_offset: None,
         always_map_low_ports: false,
@@ -2337,49 +2428,68 @@ fn files_app_changes_reach_inotify_watchers() {
     .unwrap();
     let env = [PATH.as_bytes().to_vec()];
     let id = machine.open_console(24, 200).unwrap();
-    let script = "rm -rf /root/fw; mkdir /root/fw; timeout 4 inotifyd - /root/fw & \
-                  sleep 1; echo ready; wait";
+    // Wait until inotifyd installs its watch (visible in /proc/$p/fdinfo/*) instead of sleeping on
+    // a fixed timer, then wait for each step's console output before the next host edit so back-to-
+    // back IN_MODIFY events from open_write(truncate) and written() cannot coalesce in the queue.
+    let script = "stty -echo; rm -rf /root/fw; mkdir /root/fw; inotifyd - /root/fw & p=$!; \
+                  while kill -0 $p 2>/dev/null && \
+                        ! grep -qs '^inotify ' /proc/$p/fdinfo/* 2>/dev/null; do \
+                      sleep 0.02; \
+                  done; \
+                  echo ready; read -t 10 _; kill $p 2>/dev/null; wait $p 2>/dev/null; true";
     let argv = [b"sh".to_vec(), b"-c".to_vec(), script.as_bytes().to_vec()];
     let pid = machine
         .spawn(b"/bin/sh", &argv, &env, Stdio::Console(id))
         .unwrap();
-    let host = {
-        let store = store.to_path_buf();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let top = b"/root".as_slice();
-            let s = store.as_path();
-            let ok = |r: Result<(), appine_kernel::errno::Errno>| r.unwrap();
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::create(s, top, b"/root/fw", b"a.txt", false, (0, 0), c).map(drop)
-            }));
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::open_write(s, top, b"/root/fw/a.txt", true, false, c)?
-                    .write_all(b"edited\n")
-                    .map_err(|_| appine_kernel::errno::Errno::EIO)
-            }));
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::written(s, top, b"/root/fw/a.txt", c)
-            }));
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::rename(s, top, b"/root/fw/a.txt", b"b.txt", c)
-            }));
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::remove(s, top, b"/root/fw/b.txt", c)
-            }));
-        })
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut expected = String::new();
+    let mut expect_output = |more: &str| {
+        expected.push_str(more);
+        loop {
+            let text = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
+            if text.len() >= expected.len() {
+                assert_eq!(text, expected);
+                return;
+            }
+            let n = machine.read_console(id, &mut buf).unwrap();
+            assert!(n > 0, "console closed waiting for {more:?}:\n{text}");
+            raw.extend_from_slice(&buf[..n]);
+        }
     };
-    let out = read_console(&machine, id);
-    host.join().unwrap();
+
+    expect_output("ready\n");
+    let top = b"/root".as_slice();
+    appine_kernel::browse_changing(store, |s, c| {
+        browse::create(s, top, b"/root/fw", b"a.txt", false, (0, 0), c).map(drop)
+    })
+    .unwrap();
+    expect_output("n\t/root/fw\ta.txt\n");
+    appine_kernel::browse_changing(store, |s, c| {
+        browse::open_write(s, top, b"/root/fw/a.txt", true, false, c)?
+            .write_all(b"edited\n")
+            .map_err(|_| appine_kernel::errno::Errno::EIO)
+    })
+    .unwrap();
+    expect_output("r\t/root/fw\ta.txt\nc\t/root/fw\ta.txt\n");
+    appine_kernel::browse_changing(store, |s, c| browse::written(s, top, b"/root/fw/a.txt", c))
+        .unwrap();
+    expect_output("c\t/root/fw\ta.txt\nw\t/root/fw\ta.txt\n");
+    appine_kernel::browse_changing(store, |s, c| {
+        browse::rename(s, top, b"/root/fw/a.txt", b"b.txt", c)
+    })
+    .unwrap();
+    expect_output("m\t/root/fw\ta.txt\ny\t/root/fw\tb.txt\n");
+    appine_kernel::browse_changing(store, |s, c| browse::remove(s, top, b"/root/fw/b.txt", c))
+        .unwrap();
+    expect_output("d\t/root/fw\tb.txt\n");
+
+    machine.write_console(id, b"\n").unwrap();
+    let tail = read_console(&machine, id);
     assert_eq!(machine.wait(pid), ExitStatus::Exited(0));
-    let events = out.split_once("ready\n").map(|(_, e)| e).unwrap_or(&out);
-    assert_eq!(
-        events,
-        "n\t/root/fw\ta.txt\nr\t/root/fw\ta.txt\nc\t/root/fw\ta.txt\n\
-         c\t/root/fw\ta.txt\nw\t/root/fw\ta.txt\nm\t/root/fw\ta.txt\ny\t/root/fw\tb.txt\n\
-         d\t/root/fw\tb.txt\n",
-        "{out}"
-    );
+    let mut out = String::from_utf8(raw).unwrap().replace("\r\n", "\n");
+    out.push_str(&tail);
+    assert_eq!(out, expected);
     // Conversely, directories whose entries the guest changed are handed to the app (the Files app
     // refreshes them): recording starts only at the first take
     assert!(machine.take_changed_dirs().is_empty());
@@ -2415,7 +2525,9 @@ fn files_app_writes_stay_out_of_clones() {
     assert_ok("1", &out);
     let machine = Machine::start(&MachineOptions {
         tier: Tier::Dbt,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
+        dbt_cache_dir: None,
         memory_limit: None,
         low_port_offset: None,
         always_map_low_ports: false,
@@ -2508,7 +2620,7 @@ fn run(args: &[&str]) -> Vec<(&'static str, Output)> {
     let Some(store) = store() else {
         return Vec::new();
     };
-    TIERS
+    tiers()
         .iter()
         .map(|&tier| (tier, command(store, tier, args).output().unwrap()))
         .collect()

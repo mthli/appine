@@ -82,8 +82,11 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
      */
     private var requestedTab = -1
 
-    /** The last toast ([showToast]), cancelled by the next. */
-    private var toast: Toast? = null
+    /** Active toasts ([showToast]); replaced by interactive toasts and cancelled on privacy pause. */
+    private val activeToasts = mutableListOf<Toast>()
+
+    /** The service notice dialog currently on screen ([onNotice]), if any. */
+    private var noticeDialog: AlertDialog? = null
 
     /**
      * Key codes of active intercepted shortcuts, Escape dismissals, or volume-key switches
@@ -228,7 +231,7 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
         shortcutKeys.clear()
         closeTabList()
         if (Settings.privacyMode(this)) {
-            toast?.cancel()
+            cancelToasts()
             dismissClipboardQuestion()
         }
         super.onPause()
@@ -247,6 +250,9 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     }
 
     override fun onDestroy() {
+        noticeDialog?.setOnDismissListener(null)
+        noticeDialog?.dismiss()
+        noticeDialog = null
         importDialog?.setOnDismissListener(null)
         importDialog?.dismiss()
         // Sessions outlive the Activity: do not leave them pointing at this view
@@ -417,18 +423,29 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     }
 
     /**
-     * A service notice: a backup result (toast), or a distro-switch or setup failure (dialog).
+     * Service notices: backup results (toasts), or distro-switch and setup failures (dialogs),
+     * drained in FIFO order one dialog at a time.
      */
     override fun onNotice() {
-        if (Privacy.locked(this)) return
-        val notice = service?.takeNotice() ?: return
-        if (notice.toast) {
-            showToast(notice.text, long = true)
-        } else {
-            MaterialAlertDialogBuilder(this)
-                .setMessage(notice.text)
-                .setPositiveButton(android.R.string.ok, null)
-                .showPrivate()
+        if (Privacy.locked(this) || noticeDialog?.isShowing == true) return
+        while (true) {
+            val notice = service?.takeNotice() ?: return
+            if (notice.toast) {
+                showToast(notice.text, long = true, replace = false)
+            } else {
+                val dialog = MaterialAlertDialogBuilder(this)
+                    .setMessage(notice.text)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .showPrivate()
+                noticeDialog = dialog
+                dialog.setOnDismissListener {
+                    if (noticeDialog === dialog) {
+                        noticeDialog = null
+                        onNotice()
+                    }
+                }
+                return
+            }
         }
     }
 
@@ -495,13 +512,25 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
     }
 
     /**
-     * A notice from the extra keys, links or file import, replacing the previous toast;
-     * [long] for text that takes a while to read.
+     * A notice from the extra keys, links, file import or service; [replace] cancels prior toasts
+     * for interactive feedback, while queued service toasts preserve earlier ones.
      */
-    private fun showToast(text: String, long: Boolean = false) {
+    private fun showToast(text: String, long: Boolean = false, replace: Boolean = true) {
         if (Privacy.locked(this)) return
-        toast?.cancel()
-        toast = Toast.makeText(this, text, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).apply { show() }
+        if (replace) cancelToasts()
+        val shown = Toast.makeText(this, text, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT)
+        activeToasts += shown
+        shown.addCallback(object : Toast.Callback() {
+            override fun onToastHidden() {
+                activeToasts.remove(shown)
+            }
+        })
+        shown.show()
+    }
+
+    private fun cancelToasts() {
+        for (t in activeToasts) t.cancel()
+        activeToasts.clear()
     }
 
     // ---- Importing files ----
