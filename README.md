@@ -81,8 +81,8 @@ Appine offers three execution modes in **Settings**, letting you trade off
 in-process translation against native CPU execution while keeping the same
 user-space Linux kernel:
 
-- **Tier 1 (default)** translates ARM64 code in-process with a software TLB and
-  works on both 4 KiB and 16 KiB Android devices.
+- **Tier 1 (Default, 4 KiB and 16 KiB devices)** translates ARM64 code
+  in-process with a software TLB.
 - **Tier 2 (Direct Arena, 4 KiB-page devices)** mirrors guest memory into a
   reserved host address window, cutting build and compute times by ~15–33%
   without spawning extra host processes.
@@ -96,7 +96,7 @@ Values below are relative to native ARM64 Linux (`1.0×`, lower is faster) in a
 warm session on an 8-core ARM64 Linux VM (`scripts/bench-proot --tier2 --tier3`,
 release build):
 
-| Workload | Appine (Tier 1) | Appine (Tier 2) | Appine (Tier 3) | PRoot (`seccomp`, `-l`) |
+| Workload | Tier 1 | Tier 2 | Tier 3 | PRoot (`seccomp`, `-l`) |
 |---|---:|---:|---:|---:|
 | `gcc -O2` (`-j4`, 15 C files) | 2.8× | 2.1× | 1.0× | 1.0× |
 | `go build` (cold build) | 2.6× | 2.0× | 2.1× | fails\* |
