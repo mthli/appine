@@ -98,23 +98,23 @@ release build):
 
 | Workload | Tier 1 | Tier 2 | Tier 3 | PRoot (`seccomp`, `-l`) |
 |---|---:|---:|---:|---:|
-| `gcc -O2` (`-j4`, 15 C files) | 2.8× | 2.1× | 1.0× | 1.0× |
-| `go build` (cold build) | 2.6× | 2.0× | 2.1× | fails\* |
-| `node` compute (V8 JIT) | 1.9× | 1.7× | 1.1× | 1.1× |
-| `python3` sieve + JSON | 3.0× | 2.5× | 1.2× | 1.6× |
+| `gcc -O2` (`-j4`, 15 C files) | 2.9× | 2.1× | 1.0× | 1.0× |
+| `go build` (cold build) | 2.7× | 2.0× | 2.0× | fails\* |
+| `node` compute (V8 JIT) | 2.1× | 1.9× | 1.2× | 1.3× |
+| `python3` sieve + JSON | 2.7× | 2.3× | 1.1× | 1.5× |
 | `gzip` (16 MiB) | 1.7× | 1.4× | 1.7×† | 1.0× |
-| `tar` + `cp -r` + `rm -rf` (1,023 files) | 2.5× | 2.4× | 2.5× | 25.8× |
-| `git status` (1,023-file repo) | 1.8× | 1.9× | 3.7× | 22.4× |
-| `find /usr -type f` | 1.1× | 1.2× | 1.2× | 37.9× |
-| Shell spawning (`100× /bin/true`) | 1.5× | 1.4× | 1.5× | 3.9× |
+| `tar` + `cp -r` + `rm -rf` (1,023 files) | 2.3× | 2.3× | 2.2× | 23.7× |
+| `git status` (1,023-file repo) | 1.5× | 1.8× | 2.3× | 21.6× |
+| `find /usr -type f` | 1.2× | 1.2× | 1.2× | 40.2× |
+| Shell spawning (`100× /bin/true`) | 1.4× | 1.3× | 1.4× | 4.3× |
 
 On Tier 3, `gcc`, `lua`, `python3`, `node`, `sqlite`, and `java` run at
-1.0–1.4× native speed, while shell pipelines, `find`, and `tar`/`cp`/`rm` stay
+1.0–1.5× native speed, while shell pipelines, `find`, and `tar`/`cp`/`rm` stay
 at Tier 1 speed because Tier 3's default `auto` policy keeps short-lived shells
 and BusyBox utilities in-process (on Alpine, `gzip` is BusyBox, so it runs on
-Tier 1 by default; forcing native execution gives `1.2×`, †). Short-lived
-native commands such as `git status` pay a few milliseconds of helper-process
-startup (`9.3 ms` vs `4.5 ms` on Tier 1), still ~6× faster than PRoot (`56.3 ms`).
+Tier 1 by default; forcing native execution gives `1.1×`, †). Short-lived
+native commands such as `git status` pay ~2 ms of helper-process startup
+(`5.9 ms` vs `3.9 ms` on Tier 1), still ~9× faster than PRoot (`54.6 ms`).
 
 PRoot is run with `seccomp` acceleration enabled and `-l` (`--link2symlink`),
 matching Android usage where hard links are restricted. Because Appine runs as
