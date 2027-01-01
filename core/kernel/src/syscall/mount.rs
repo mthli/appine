@@ -276,6 +276,9 @@ fn create_mount(
             (layers, (cred.fsuid, cred.fsgid), pins),
             options,
         );
+        cx.shared
+            .ovl_stat()
+            .sync_pinned_tmpfs(vfs.overlay().pinned());
         new_superblock(&vfs, id, sb, &sb_owner);
         propagate(cx, &vfs, id, &targets);
         return Ok(id);
@@ -807,7 +810,7 @@ fn reconfigure_super(
         return Err(Errno::EROFS);
     }
     if m.fs == Fs::Tmpfs {
-        super::fs::evict_unlinked_tmpfs(cx.k(), vfs, false);
+        super::fs::evict_unlinked_tmpfs_refresh(cx.k(), vfs);
         remount_tmpfs(vfs, m.dev, data, &cx.cred())?;
     }
     vfs.set_sb_flags(m.dev, sb);
@@ -1551,8 +1554,15 @@ pub(crate) fn collect_unused(k: &mut crate::kernel::Kernel, vfs: &Vfs) {
 /// unattached anonymous mount namespace whose last open_tree fd closed, goes
 /// ([`crate::vfs::released`]; a lazily unmounted FUSE mount then aborts its connection, so its
 /// daemon exits).
-pub(super) fn collect_released(k: &mut crate::kernel::Kernel, vfs: &Vfs, check_ephemeral: bool) {
-    super::fs::evict_unlinked_tmpfs(k, vfs, check_ephemeral);
+pub(super) fn collect_released(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+    released_inos: crate::syscall::tl_sweep::ReleasedInos,
+) {
+    if check_ephemeral || !released_inos.is_empty() || vfs.has_inode_sweep() {
+        super::fs::evict_unlinked_tmpfs_for_released(k, vfs, check_ephemeral, released_inos);
+    }
     if vfs.released_detached() || vfs.has_dead_ns() {
         collect_now(k, vfs);
     }
@@ -1620,7 +1630,10 @@ fn waits_on_files_only(nr: u64) -> bool {
 
 fn collect_now(k: &crate::kernel::Kernel, vfs: &Vfs) {
     match try_in_use(k, true) {
-        Some(used) => vfs.collect(&used),
+        Some(used) => {
+            vfs.collect(&used);
+            k.ovl_stat().sync_pinned_tmpfs(vfs.overlay().pinned());
+        }
         // Something is borrowed (not expected between syscalls): retry on the next pass on any
         // thread
         None => vfs.defer_collect(),

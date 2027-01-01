@@ -97,6 +97,9 @@ internal class ServiceLifecycle(private val updateWakeLock: () -> Unit) {
     var booting = false
     var exiting = false
 
+    val isIdle: Boolean
+        get() = !starting && !transitioning && !exiting
+
     fun wantsWakeLock(
         policy: RunPolicy,
         machine: Long,
@@ -380,6 +383,30 @@ internal class PeriodicSaveGate(
 }
 
 /**
+ * Bounded FIFO queue of pending user notices ([TerminalService.Notice]) so a newer notice arriving
+ * while no UI is attached does not overwrite an earlier unconsumed one (for example, a backup
+ * toast followed by a startup setup error).
+ */
+internal class NoticeQueue(private val maxSize: Int = MAX_SIZE) {
+    private val pending = ArrayDeque<TerminalService.Notice>()
+
+    val isEmpty: Boolean get() = pending.isEmpty()
+
+    fun add(notice: TerminalService.Notice) {
+        while (pending.size >= maxSize) pending.removeFirst()
+        pending.addLast(notice)
+    }
+
+    fun take(): TerminalService.Notice? = pending.removeFirstOrNull()
+
+    fun clear() = pending.clear()
+
+    companion object {
+        const val MAX_SIZE = 16
+    }
+}
+
+/**
  * The foreground service that holds the guest kernel and all terminal sessions (the android/service
  * map). The sessions' lifecycle hangs on the service, not on an Activity: shells keep running after
  * the Activity is closed. The notification shows the number of sessions and offers "Exit all".
@@ -433,9 +460,9 @@ class TerminalService : Service() {
         fun onNotice() {}
 
         /**
-         * About to restart: the guest's `reboot`, or the execution tier, Vulkan GPU, or graphical
-         * display setting changed in Settings. All sessions have ended; the kernel shuts down and
-         * starts again (followed by [onMachineReady]).
+         * About to restart: the guest's `reboot`, or the execution tier, Vulkan GPU, GPU dma-buf,
+         * or graphical display setting changed in Settings. All sessions have ended; the kernel
+         * shuts down and starts again (followed by [onMachineReady]).
          */
         fun onRestarting() {}
 
@@ -750,8 +777,8 @@ class TerminalService : Service() {
      */
     private var downloader: Switch? = null
 
-    /** Something to tell the user that has not been told yet ([Listener.onNotice]). */
-    private var notice: Notice? = null
+    /** Pending user notices not yet delivered to a UI ([Listener.onNotice]). */
+    private val notices = NoticeQueue()
 
     /**
      * The next tab's [VtSession.id], counting up from the clock, so a notification still shown
@@ -980,7 +1007,9 @@ class TerminalService : Service() {
             val cancel = Notifications.serviceAction(this, 2, ACTION_CANCEL_SWITCH)
             if (!privacyEnabled) {
                 builder.setSubText(getString(R.string.downloading, sw.distro.label, sw.done shr 20, sw.total shr 20))
-                if (sw.total > 0) builder.setProgress(sw.total.toInt(), sw.done.toInt(), false)
+                downloadProgress(sw.done, sw.total)?.let { (max, cur) ->
+                    builder.setProgress(max, cur, false)
+                }
             }
             builder.addAction(Notification.Action.Builder(null, getString(R.string.cancel_download), cancel).build())
         }
@@ -1036,8 +1065,14 @@ class TerminalService : Service() {
         start(if (Rootfs.isReady(this)) null else Rootfs.importing(this))
     }
 
-    /** Owns the new handle and bridge endpoints until they can be handed to the main thread. */
-    private fun startKernel(tier: Int, gpu: Boolean, gui: Boolean, importing: Boolean): StartedKernel {
+    /** Owns the new handle and browser and storage bridge endpoints until both can be handed to the main thread. */
+    private fun startKernel(
+        tier: Int,
+        gpu: Boolean,
+        gui: Boolean,
+        gpuDmabuf: Boolean,
+        importing: Boolean,
+    ): StartedKernel {
         val store = Rootfs.store(this).path
         val distro = Rootfs.installed(this) ?: Rootfs.Distro.ALPINE
         var openRcDone = false
@@ -1094,7 +1129,16 @@ class TerminalService : Service() {
         var handle = 0L
         try {
             // Exclude DocumentsProvider opens while the kernel opens the store.
-            handle = Rootfs.access.write { Native.start(store, tier, gpu, gui) }
+            handle = Rootfs.access.write {
+                Native.start(
+                    store = store,
+                    tier = tier,
+                    gpu = gpu,
+                    gui = gui,
+                    dmabuf = gpuDmabuf,
+                    dbtCacheDir = Rootfs.dbtCacheDir(this).path,
+                )
+            }
             val gpuAvailable = gpu && Native.hasGpu(handle)
             val guiAvailable = gui && Native.hasGui(handle)
             var setupError: String? = null
@@ -1125,6 +1169,7 @@ class TerminalService : Service() {
         if (distro != null) preparing(getString(R.string.preparing, distro.label))
         val tier = tier
         val gpu = gpu
+        val gpuDmabuf = gpu && gpuDmabuf
         val gui = gui
         thread(name = "appine-start") {
             val result = runCatching {
@@ -1134,7 +1179,7 @@ class TerminalService : Service() {
                         main.post { if (!lifecycle.destroyed) preparing(text) }
                     })
                 }
-                startKernel(tier, gpu, gui, importing = distro != null)
+                startKernel(tier, gpu = gpu, gui = gui, gpuDmabuf = gpuDmabuf, importing = distro != null)
             }
             main.post {
                 lifecycle.completeStart(
@@ -1425,16 +1470,16 @@ class TerminalService : Service() {
     }
 
     /**
-     * Records something to tell the user; a visible UI takes it at once ([takeNotice]), otherwise
-     * it waits for the UI to come back.
+     * Enqueues something to tell the user; a visible UI takes queued notices at once
+     * ([takeNotice]), otherwise they wait in FIFO order for the UI to come back.
      */
     private fun tell(text: String, toast: Boolean = false) {
-        notice = Notice(text, toast)
+        notices.add(Notice(text, toast))
         each { it.onNotice() }
     }
 
-    /** Takes what there is to tell the user (given to one UI only). */
-    fun takeNotice(): Notice? = notice.also { notice = null }
+    /** Takes the next pending user notice (given to one UI only). */
+    fun takeNotice(): Notice? = notices.take()
 
     /** Reads the current kernel's bindings on the worker and delivers the snapshot on main. */
     internal fun portMappings(result: (mappings: List<PortMapping>?, lanIp: String?) -> Unit) {
@@ -1881,8 +1926,13 @@ class TerminalService : Service() {
 
     /** The execution tier was changed in Settings: record it and restart the kernel. */
     fun setTier(value: Int) {
-        if (value == tier) return
-        Settings.setTier(this, value)
+        val normalized = tierChangeTarget(
+            tier,
+            value,
+            Settings.isTier2Supported(),
+            Settings.isTier3Supported(),
+        ) ?: return
+        Settings.setTier(this, normalized)
         restart()
     }
 
@@ -1893,6 +1943,18 @@ class TerminalService : Service() {
         if (on == gpu) return
         Settings.setGpu(this, on)
         restart()
+    }
+
+    val gpuDmabuf: Boolean get() = Settings.gpuDmabuf(this)
+
+    /**
+     * The experimental GPU dma-buf toggle was changed in Settings: record it, and restart the
+     * kernel when Vulkan GPU is enabled.
+     */
+    fun setGpuDmabuf(on: Boolean) {
+        if (on == gpuDmabuf) return
+        Settings.setGpuDmabuf(this, on)
+        if (gpu) restart() else settingsChanged()
     }
 
     val gui: Boolean get() = Settings.gui(this)
@@ -1930,14 +1992,18 @@ class TerminalService : Service() {
     val canSwitch: Boolean
         get() = switching == null && downloader == null && backup == null && (machine != 0L || startError != null)
 
+    /** Whether no kernel is running and no start, restart, replacement, or exit is in progress. */
+    internal val isIdle: Boolean
+        get() = machine == 0L && lifecycle.isIdle
+
     /** Exporting a backup is possible whenever a store exists and no transition or job is active. */
     val canExport: Boolean
         get() = Rootfs.isReady(this) && switching == null && downloader == null && backup == null &&
-            !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+            lifecycle.isIdle
 
     /** Importing a backup is possible under the same conditions as switching/resetting. */
     val canImport: Boolean
-        get() = canSwitch && !lifecycle.starting && !lifecycle.transitioning && !lifecycle.exiting
+        get() = canSwitch && lifecycle.isIdle
 
     /**
      * Shuts down the guest cleanly, streams a PAX `.tar.gz` backup to [uri], and restarts the
@@ -2398,6 +2464,37 @@ class TerminalService : Service() {
 
     companion object {
         private const val TAG = "TerminalService"
+
+        /**
+         * Returns the normalized tier to persist and apply, or null when [requested] resolves to
+         * [current] (e.g. requesting Tier 2 on a non-4 KiB device or Tier 3 on an unsupported host
+         * while already running Tier 1).
+         */
+        internal fun tierChangeTarget(
+            current: Int,
+            requested: Int,
+            tier2Supported: Boolean,
+            tier3Supported: Boolean,
+        ): Int? {
+            val normalized = Settings.normalizeTier(requested, tier2Supported, tier3Supported)
+            return if (normalized == current) null else normalized
+        }
+
+        /**
+         * Scales download byte progress into [Notification.Builder.setProgress]'s signed 32-bit
+         * range without overflowing when [total] exceeds [Int.MAX_VALUE]; returns null when
+         * [total] is unknown (`<= 0`).
+         */
+        internal fun downloadProgress(done: Long, total: Long): Pair<Int, Int>? {
+            if (total <= 0L) return null
+            var max = total
+            var cur = done.coerceIn(0L, total)
+            while (max > Int.MAX_VALUE) {
+                max = max ushr 1
+                cur = cur ushr 1
+            }
+            return max.toInt() to cur.toInt()
+        }
 
         /**
          * Finds the tab that owned [console] when kill reports were taken at [epoch]; disjoint

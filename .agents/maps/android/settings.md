@@ -4,12 +4,14 @@
 > See `.agents/decisions/android/settings.md` for the paired decision history (decisions from before the split are D10–D12, D21–D23, D25, D26, D28, D31–D33, D35, D36, D38, D41, and the Settings halves of D1, D3, D9, D14 and D15 in `.agents/decisions/android/setup.md`).
 >
 > Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
+>
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: drained queued service notices sequentially in SettingsFragment and dismissed noticeDialog in onDestroyView)
 
 ## Responsibilities
 
 `android/settings` is the app's settings screen:
 
-- displaying service-owned preferences and forwarding changes to `TerminalService` (distribution switch and reset, login account, backup export/import, screen-off running policy, external file access, terminal theme, CJK wide-cell fill, cursor shape and blinking, right-to-left (bidi) text mode, tab-list button visibility, volume-key tab switching, default English keyboard, execution mode, Wayland graphical display, and Vulkan GPU);
+- displaying service-owned preferences and forwarding changes to `TerminalService` (distribution switch and reset, login account, backup export/import, screen-off running policy, external file access, terminal theme, CJK wide-cell fill, cursor shape and blinking, tab-list button visibility, volume-key tab switching, default English keyboard, execution mode, Wayland graphical display, Vulkan GPU, and GPU dma-buf);
 - reading and updating the package source preset on the running guest, confirming before overwriting custom configurations;
 - a storage-access row in the Android group (opens the system all-files-access screen; with the grant, Android shared storage is live at `/sdcard` in the terminal, owned by `android/documents`, and `appine-setup-storage` in the guest does the same flow);
 - exposing Android and debugging controls (conditional notification, battery-usage, and local-network rows, authenticated privacy mode, and authorized diagnostic log export via Save to file or Share);
@@ -51,7 +53,7 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 
 - `SettingsFragment.onStart` starts and binds `TerminalService`; `onStop` increments `exportGeneration`, `accountLoad`, and `sourceRequest`, removes the listener, unbinds, clears `service`/`sourceLabel`/`sourceBusy`, and re-renders.
 - On `onServiceConnected`, if `dispatchPendingBackup()` starts a pending backup (`s.startExport(uri)` or `s.startImport(uri)` returning `true`), `SettingsActivity` immediately finishes back to `MainActivity`; otherwise it renders, processes `onNotice()`, loads regular accounts on `appine-accounts` (`Rootfs.regularAccounts` with generation discard), and refreshes package sources.
-- `onMachineReady` re-renders, reloads accounts, and refreshes package sources. `onSettingsChanged` re-renders. `onProgress`, `onRestarting`, and `onExitAll` finish the activity so switches, resets, backups, and restarts display progress in the terminal. `onNotice` (also called from `SettingsActivity.onPrivacyUnlocked`) skips when `Privacy.locked`, takes `service.takeNotice()`, and shows `Toast.LENGTH_LONG` when `notice.toast` is true or a `showPrivate()` OK dialog otherwise.
+- `onMachineReady` re-renders, reloads accounts, and refreshes package sources. `onSettingsChanged` re-renders. `onProgress`, `onRestarting`, and `onExitAll` finish the activity so switches, resets, backups, and restarts display progress in the terminal. `onNotice` (also called from `SettingsActivity.onPrivacyUnlocked`) skips when detached, `Privacy.locked`, or `noticeDialog` is showing, drains `service.takeNotice()` in FIFO order, shows `Toast.LENGTH_LONG` when `notice.toast` is true, and chains one `showPrivate()` OK `noticeDialog` at a time on dismissal (clearing the dismiss listener and dismissing `noticeDialog` in `onDestroyView`).
 - System group rows:
   - Distribution (`settings_distro`): enabled when `switching != null || s.canSwitch`; during a switch offers to cancel download (`cancelSwitch()`), otherwise lets the user pick another `Rootfs.Distro` and confirms destructive switch (showing download size when applicable) via `showPrivate()`.
   - Package source (`settings_package_source`): enabled when `running && sw == null && !sourceBusy`. A serial single-thread executor (`appine-package-source`) reads `Rootfs.packageSources(machine, installed)` on bind, machine ready, and tap; callbacks verify `request == sourceRequest`, `service === s`, and `s.machine == machine`, plus `isResumed && packageSource.isEnabled && !Privacy.locked` before opening the picker. Replacing a custom configuration (`current.mirror == null`) confirms with `distro.sourcesPath` first; stale writes prompt `mirror_changed`.
@@ -66,10 +68,11 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 - Terminal group rows (enabled whenever bound):
   - Terminal theme (`settings_theme`, `ChoiceDialog`: `THEME_SYSTEM`, `THEME_DARK`, `THEME_LIGHT`), CJK wide-cell fill (`settings_fill_wide`), Cursor shape (`settings_cursor_style`, `ChoiceDialog`: `CURSOR_BLOCK`, `CURSOR_BAR`, `CURSOR_UNDERLINE`), Blinking cursor (`settings_cursor_blink`), Right-to-left text direction (`settings_bidi_mode`, `ChoiceDialog`: automatic per line, force left-to-right base, force right-to-left base, off — calling `s.setBidiMode`), Show tab list button (`settings_show_tab_list`), Volume keys switch tabs (`settings_volume_keys`), and Default English keyboard (`settings_english_keyboard`).
 - Debugging group rows (enabled when `running && sw == null` except export):
-  - Execution mode (`settings_tier`): single-choice Tier 1 / Tier 0 dialog followed by restart confirmation calling `s.setTier`.
+  - Execution mode (`settings_tier`): single-choice Tier 3 / Tier 2 / Tier 1 / Tier 0 dialog built from `tierOptions(tier2Supported, tier3Supported)` (`TierOption(tier, enabled, labelRes)`), `tierLabelRes(tier, supported)`, and `tierSummaryRes`; unsupported Tier 3 (`!Settings.isTier3Supported()`) and Tier 2 (`!Settings.isTier2Supported()`, non-4 KiB host pages) stay visible as disabled radio items via a wrapped `ListView` adapter with reason labels (`tier_3_unavailable`, `tier_2_unavailable`), followed by `restart_message` confirmation calling `s.setTier`.
   - Graphical display (`settings_gui`): placed above Vulkan GPU; toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGui`.
   - Vulkan GPU (`settings_gpu`): toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpu`; summary switches to `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`.
-- When unbound (`service == null`), the 20 service-owned preferences and `privacy` (21 rows total) are disabled; permission rows, diagnostic export, and About rows remain active.
+  - GPU dma-buf (`settings_gpu_dmabuf`): placed below Vulkan GPU; enabled only when `idle && s.gpu && s.gpuAvailable` via shared `gpuDmabufEnabled`/`gpuDmabufSummary` helpers (showing `gpu_dmabuf_requires_gpu` while `Vulkan GPU` is off and `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`, preserving the saved toggle state); the change listener enforces the same guard, and toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpuDmabuf`.
+- When unbound (`service == null`), the 21 service-owned preferences and `privacy` (22 rows total) are disabled; permission rows, diagnostic export, and About rows remain active.
 
 ### About and presentation
 

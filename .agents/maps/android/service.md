@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/service.md` for the paired decision history (still holds pre-split decisions on notifications, fault reports, and diagnostics moved to `android/reports`).
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 2 external-verification residuals)
+>
+> Maintained: 2026-12-29 (targeted verification only since the full mapping; latest change: TerminalService.startKernel passes Rootfs.dbtCacheDir(this).path to Native.start)
 
 ## Responsibilities
 
@@ -15,9 +17,9 @@ Root: `TerminalService.kt`, `BrowserBridge.kt`, `LanAddresses.kt`, `Settings.kt`
 
 | Type | Role |
 | --- | --- |
-| `TerminalService`, `LocalBinder`, `Listener`, `Notice` | Non-exported `specialUse` service, same-process binder, 15 main-thread UI callbacks (`onProgress`, `onMachineReady`, `onSessionsChanged`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onDisplayWindowsChanged`, `onDisplayFrameRequested`, `onDisplayImeState`, `onDisplayGuestClipboard`, `onExitAll`), and single-slot `Notice(text, toast)` (`takeNotice()`). |
-| `ServiceLifecycle` | Main-thread flags (`destroyed`, `starting`, `transitioning`, `booting`, `exiting`), wake-lock policy check, and post-destroy guards (`completeStart`, `completeTransition`, `finishExit`, `completeExit`). |
-| `StartedKernel`, `prepareStartBridge` | Startup handoff (`handle`, nullable `browser` and `storage` bridges, `booted`, `gpuAvailable`, `setupError`, `guiAvailable`; `machine == 0L` means unpublished) and helper pairing a bridge endpoint (`BrowserBridge`/`StorageBridge`, nested so one `Rootfs.prepareStart` writes both configurations) with per-start guest configuration. |
+| `TerminalService`, `LocalBinder`, `Listener`, `Notice`, `NoticeQueue` | Non-exported `specialUse` service, same-process binder, 15 main-thread UI callbacks (`onProgress`, `onMachineReady`, `onSessionsChanged`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onDisplayWindowsChanged`, `onDisplayFrameRequested`, `onDisplayImeState`, `onDisplayGuestClipboard`, `onExitAll`), and bounded FIFO `NoticeQueue` (`MAX_SIZE = 16`) of `Notice(text, toast)` (`takeNotice()`). |
+| `ServiceLifecycle` | Main-thread flags (`destroyed`, `starting`, `transitioning`, `booting`, `exiting`, `isIdle`), wake-lock policy check, and post-destroy guards (`completeStart`, `completeTransition`, `finishExit`, `completeExit`). |
+| `StartedKernel`, `prepareStartBridge` | Startup handoff (`handle`, nullable `browser` and `storage` bridges, `booted`, `gpuAvailable`, `setupError`, `guiAvailable`; `machine == 0L` means unpublished) and helper pairing `BrowserBridge` with `Rootfs.prepareStart`. |
 | `Switch` | Download state (`distro`, `done`, `total`, `cancelled`); `switching` (visible download), `downloader` (unfinished thread), `pendingReplace` (completed choice awaiting start). |
 | `BackupJob`, `BackupKind` | Active `EXPORT`/`IMPORT` job holding `cancelFlag` and volatile progress (`done`, `total`, `bytes`, `percent` capped at `0..99`, `finalizing`, `cancelled`, `canCancel`), mutually exclusive with switch/start/transition/exit. |
 | `ConsoleTracker` | Monitor-guarded monotonic epoch pairing console lifetimes (`open`, `close` draining `Native.takeKills`), batched `Native.poll` (`withEpoch`), and epoch-checked `queryIfOwned`. |
@@ -41,7 +43,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 | Preference | Default and service behavior |
 | --- | --- |
-| `tier`, `gpu`, `gui` | Tier 1, GPU off, GUI off. `setTier`/`setGpu`/`setGui` persist changes and `restart()` a live kernel; `gpuAvailable`/`guiAvailable` reflect startup probes and clear on detach/destroy. |
+| `tier`, `gpu`, `gpu_dmabuf`, `gui` | Tier 1 (`0` = Tier 0, `1` = Tier 1 default, `2` = experimental Tier 2 Direct Arena on 4 KiB-page hosts, `3` = experimental Tier 3 ARM64 native execution with Tier 1 DBT fallback gated by `Settings.isTier3Supported()` lazily querying `Native.isNativeSupported()` and catching `LinkageError`; unsupported `2`/`3` normalize to `1` via `Settings.normalizeTier`), GPU off, GPU dma-buf off, GUI off. `setTier`/`setGpu`/`setGpuDmabuf`/`setGui` persist changes and `restart()` a live kernel (`setGpuDmabuf` notifies without restart when `gpu` is off); `gpuAvailable`/`guiAvailable` reflect startup probes and clear on detach/destroy. |
 | `login` | `auto` (or `root`/named). `setLogin` updates new tabs, refreshes Files roots, notifies listeners; `clearLogin` clears on replace/import. |
 | `run_policy`, `idle_policy`, `keep_awake` | `sleep`/`busy`/`always` (absent falls back to legacy `keep_awake`: `true -> ALWAYS`, else `SLEEP`). Policy writes clear `keep_awake`; non-`ALWAYS` updates `idle_policy`. |
 | `privacy_mode`, `file_access` | Both off (legacy `system_documents` ignored). Enabling privacy clears `file_access`; `setFileAccess(true)` no-ops while privacy is on. Toggling `file_access` (or `privacyChanged`) revokes grants, clears `Native.setTrackChangedDirs(m, false)` on disable, refreshes roots, and notifies listeners. |
@@ -57,9 +59,9 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 ### Private startup, publication, and recovery
 
-- `start` sets `starting`, updates wake lock, and runs on `appine-start`. If `distro != null`, `Rootfs.prepare` imports with `Rootfs::probeMirrors`. `startKernel` calls `prepareStartBridge` with `StorageBridge` nested inside `BrowserBridge`, so one `Rootfs.prepareStart(gpu, gui, browserConfig, storageConfig, importing)` writes both endpoint configurations (`/etc/appine/browser`, `/etc/appine/storage`; `StartPreparation.browserReady`/`storageReady`) and either bridge can fail to open or be configured without closing the other (a bridge whose configuration was not written is closed and handed over as null), enters `Rootfs.access.write` for `Native.start(store, tier, gpu, gui)`, computes `gpuAvailable`/`guiAvailable`, and runs `Rootfs.ensureOpenRc` on Alpine unless `prep.openRcDone` is true. Existing-store config/OpenRC `IOException` degrades to `Diagnostics.record` / `setupError`; fresh-import errors abort and close the bridges / stop handle.
+- `start` sets `starting`, updates wake lock, and runs on `appine-start`. If `distro != null`, `Rootfs.prepare` imports with `Rootfs::probeMirrors`. `startKernel` calls `prepareStartBridge` (`BrowserBridge` + `Rootfs.prepareStart(gpu, gui, browserConfig, importing)`), enters `Rootfs.access.write` for `Native.start(store, tier, gpu, gui, gpuDmabuf, dbtCacheDir = Rootfs.dbtCacheDir(this).path)`, computes `gpuAvailable`/`guiAvailable`, and runs `Rootfs.ensureOpenRc` on Alpine unless `prep.openRcDone` is true. Existing-store config/OpenRC `IOException` degrades to `Diagnostics.record` / `setupError`; fresh-import errors abort and close the bridge / stop handle.
 - On main, `completeStart` handles `destroyed` (updates lock, closes both bridges, `appine-stop` shutdown), `exiting` (closes both bridges, `finishExit`), else dispatches `started` or `startFailed`.
-- `started` installs `browserBridge`, `storageBridge`, `consoleTracker`, `loginRules`, `autoRoots`, `machine`, `gpuAvailable`, `guiAvailable`, resets display fields, sets `Native.displaySetListener` if `guiAvailable`, sets `booting`, resets `guestActivity`, clears `progress`, calls `Documents.rootsChanged`. A `pendingReplace` triggers `replace` immediately **before** notices/restore/boot; otherwise main updates lock, calls `tell(setupError)`, `Tabs.markRunning`, `restoreTabs`, arms `periodicSave`, spawns `appine-boot` (`Rootfs.boot` unless `kernel.booted`, then `failedServices` -> clears `booting`, resets activity, posts boot failures), registers default-network callback, starts the storage daemon supervisor when `kernel.storage != null`, posts `poll`, refreshes id 1, and fires `onMachineReady(null)`.
+- `started` installs `browserBridge`, `storageBridge`, `consoleTracker`, `loginRules`, `autoRoots`, `machine`, `gpuAvailable`, `guiAvailable`, resets display fields, sets `Native.displaySetListener` if `guiAvailable`, sets `booting`, resets `guestActivity`, clears `progress`, calls `Documents.rootsChanged`. A `pendingReplace` triggers `replace` immediately **before** notices/restore/boot; otherwise main updates lock, calls `tell(setupError)`, `Tabs.markRunning`, `restoreTabs`, arms `periodicSave`, spawns `appine-boot` (`Rootfs.boot` unless `kernel.booted`, then `failedServices` -> clears `booting`, resets activity, posts boot failures), registers default-network callback, posts `poll`, refreshes id 1, and fires `onMachineReady(null)`.
 - `startFailed` falls back to Alpine (deleting failed distro tarball/`.part` via `Rootfs.deleteTarball`) when `distro != null && distro != ALPINE && !Rootfs.isReady`; else consumes `pendingReplace`, or records `startError`, fires `onMachineReady(error)`, and checks `stopIfFailed` (`machine == 0L && startError != null && switching == null && backup == null && listeners.isEmpty() && !starting && !transitioning && !exiting`).
 
 ### Polling, console ownership and routes
@@ -71,7 +73,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 ### Running policy and notification
 
 - `updateWakeLock` manages non-ref-counted `PARTIAL_WAKE_LOCK` (`appine:keep-awake`): `destroyed -> false`; `backup != null -> true`; `SLEEP -> false`; `ALWAYS -> machine != 0L || transition`; `BUSY -> transition || switching || (machine != 0L && guestActivity.isBusy)`. `GuestActivity` ignores `now < activeAt`, resets grace on `>= 2 s` late delivery, renews on negative or changed CPU samples, and times out after 30 s idle.
-- Notification id 1 title precedence: `exiting` ("Stopping services…"), `machine == 0 && progress != null` (`progress`), `startError != null` ("Cannot start"), `runningSessions == 0 && machine != 0` ("Running in the background"), else running-session count (`Privacy` mode overrides title to "Privacy mode" and bodies to policy label). Actions: cancellable `backup` places Cancel Backup (req 4) before Exit all (req 1); non-cancellable/absent backup keeps Exit all, appends Cancel Download (req 2) on `switching`, and appends policy toggle (req 3) if `!exiting`. Locale changes in `onConfigurationChanged` repost id 1 only when `Notifications.createChannels` returns true.
+- Notification id 1 title precedence: `exiting` ("Stopping services…"), `machine == 0 && progress != null` (`progress`), `startError != null` ("Cannot start"), `runningSessions == 0 && machine != 0` ("Running in the background"), else running-session count (`Privacy` mode overrides title to "Privacy mode" and bodies to policy label). Switch download progress scales `(done, total)` via `downloadProgress` into signed 32-bit `setProgress` bounds without overflow. Actions: cancellable `backup` places Cancel Backup (req 4) before Exit all (req 1); non-cancellable/absent backup keeps Exit all, appends Cancel Download (req 2) on `switching`, and appends policy toggle (req 3) if `!exiting`. Locale changes in `onConfigurationChanged` repost id 1 only when `Notifications.createChannels` returns true.
 
 ### Sessions, guest requests and display forwarding
 
@@ -125,8 +127,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 ## Confirmed bugs / technical debt
 
-- `TerminalService.notification()` casts `sw.total.toInt()` and `sw.done.toInt()` for `Notification.Builder.setProgress`, which overflows if a future distro archive exceeds `Int.MAX_VALUE`.
-- Single-slot `notice` overwrites any unconsumed prior notice (including `toast = true` backup notices) when multiple notices arrive while no UI is attached.
+None.
 
 ## Open questions
 
