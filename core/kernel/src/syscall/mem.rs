@@ -727,7 +727,7 @@ pub(super) fn mremap(
 }
 
 pub(super) fn brk(cx: &mut Cx<'_>, new: u64) -> SysResult {
-    let exec = read_implies_exec(cx);
+    let exec = read_implies_exec(cx) && !cx.mm().mdwe_refuse_exec_gain();
     let memlock = cx.memlock_limit();
     let (old, cur, populate) = {
         let mut mm = cx.mm_mut();
@@ -1476,6 +1476,16 @@ mod tests {
                 .find(|r| (r.start..r.end).contains(&a))
                 .unwrap();
             assert_eq!(r.prot, RW);
+            let base = 0x100_0000;
+            cx.mm_mut().set_brk(base);
+            assert_eq!(brk(cx, base + PAGE_SIZE), Ok(base + PAGE_SIZE));
+            let heap = cx
+                .mm()
+                .regions()
+                .into_iter()
+                .find(|r| (r.start..r.end).contains(&base))
+                .unwrap();
+            assert_eq!(heap.prot, RW);
         });
     }
 
