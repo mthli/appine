@@ -1246,13 +1246,14 @@ pub(crate) fn deliver(cx: &mut Cx<'_>, cpu: &mut Cpu, syscall: bool) -> Flow {
                 // fatal signal), no core is written
                 let first = group.borrow().exiting.is_none();
                 group_exit(cx.k(), &group, status);
-                if first
-                    && crate::coredump::dumps_core(sig)
-                    && crate::coredump::dump(cx, cpu.state(), sig, &info)
-                    && let ExitStatus::Signaled { core_dumped, .. } = &mut status
-                {
-                    *core_dumped = true;
-                    group.borrow_mut().exiting = Some(status);
+                if first && crate::coredump::dumps_core(sig) {
+                    crate::native::sync_lazy_fp(cx, cpu);
+                    if crate::coredump::dump(cx, cpu.state(), sig, &info)
+                        && let ExitStatus::Signaled { core_dumped, .. } = &mut status
+                    {
+                        *core_dumped = true;
+                        group.borrow_mut().exiting = Some(status);
+                    }
                 }
                 crate::ptrace::exit(cx, cpu, status);
                 return Flow::Exit;
@@ -1724,6 +1725,9 @@ fn setup_frame(
     // handling does
     cx.grow_stack(frame);
     cx.mm().write(UserSlice::new(frame, b.len()), &b)?;
+    if is_native && let Some(nt) = cx.task.native.borrow_mut().as_mut() {
+        nt.note_lazy_fp_sigframe(frame + RESERVED as u64);
+    }
 
     if alt.flags & ss::AUTODISARM != 0 {
         cx.t.altstack = AltStack::default();

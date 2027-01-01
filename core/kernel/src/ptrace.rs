@@ -667,6 +667,10 @@ pub(crate) fn stop(
     info: Option<[u8; 128]>,
     message: u64,
 ) -> Option<i32> {
+    if cx.task.trace.borrow().tracer.is_none() {
+        return Some(0);
+    }
+    crate::native::sync_lazy_fp(cx, cpu);
     {
         let mut t = cx.task.trace.borrow_mut();
         if t.tracer.is_none() {

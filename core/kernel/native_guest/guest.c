@@ -49,11 +49,15 @@
 #define SYS_clock_getres    114
 #define SYS_clock_nanosleep 115
 #define SYS_sched_yield     124
+#define SYS_kill            129
+#define SYS_tkill           130
+#define SYS_tgkill          131
 #define SYS_sigaltstack     132
 #define SYS_rt_sigsuspend   133
 #define SYS_rt_sigaction    134
 #define SYS_rt_sigprocmask  135
 #define SYS_rt_sigtimedwait 137
+#define SYS_rt_sigqueueinfo 138
 #define SYS_rt_sigreturn    139
 #define SYS_prctl           167
 #define SYS_gettimeofday    169
@@ -86,21 +90,22 @@
 #define SYS_munlockall      231
 #define SYS_mincore         232
 #define SYS_madvise         233
-#define SYS_remap_file_pages 234
-#define SYS_mlock2          284
-#define SYS_mseal           462
-#define SYS_accept4         242
-#define SYS_wait4           260
-#define SYS_prlimit64       261
-#define SYS_seccomp         277
-#define SYS_statx           291
-#define SYS_io_pgetevents   292
-#define SYS_rseq            293
-#define SYS_io_uring_enter  426
-#define SYS_clone3          435
-#define SYS_close_range     436
-#define SYS_faccessat2      439
-#define SYS_epoll_pwait2    441
+#define SYS_remap_file_pages  234
+#define SYS_rt_tgsigqueueinfo 240
+#define SYS_accept4           242
+#define SYS_wait4             260
+#define SYS_prlimit64         261
+#define SYS_seccomp           277
+#define SYS_mlock2            284
+#define SYS_statx             291
+#define SYS_io_pgetevents     292
+#define SYS_rseq              293
+#define SYS_io_uring_enter    426
+#define SYS_clone3            435
+#define SYS_close_range       436
+#define SYS_faccessat2        439
+#define SYS_epoll_pwait2      441
+#define SYS_mseal             462
 
 #define WNOHANG                         1ULL
 #define F_SETLKW                        7ULL
@@ -439,6 +444,7 @@ extern void _start(void) __attribute__((visibility("hidden")));
 extern void host_rt_sigreturn(void) __attribute__((visibility("hidden")));
 extern void host_sigreturn_frame(const void *rt_sigframe, uint64_t tpidr)
     __attribute__((noreturn, visibility("hidden")));
+extern void save_live_fp_state(struct GuestStartRegs *regs) __attribute__((visibility("hidden")));
 extern long safe_copy_from_guest(struct ThreadCtx *tctx, void *dst, const void *src, size_t len)
     __attribute__((visibility("hidden")));
 extern long safe_copy_to_guest(struct ThreadCtx *tctx, void *dst, const void *src, size_t len)
@@ -483,7 +489,8 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                                 uint32_t op, uint64_t nr,
                                 uint64_t a0, uint64_t a1, uint64_t a2,
                                 uint64_t a3, uint64_t a4, uint64_t a5,
-                                uint64_t kick_restart, uint64_t unmap_seq_tag);
+                                uint64_t kick_restart, uint64_t unmap_seq_tag,
+                                int fp_lazy);
 
 /* ---- Raw syscalls ---- */
 static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
@@ -1768,23 +1775,36 @@ static uint64_t ucontext_read_esr(const struct k_ucontext *uc) {
     return e ? e->esr : 0;
 }
 
-static void save_regs_to_slot(struct NativeSlot *slot, const struct GuestStartRegs *r) {
+static void save_gprs_to_slot(struct NativeSlot *slot, const struct GuestStartRegs *r) {
     for (int i = 0; i < 31; i++) slot->x[i] = r->x[i];
     slot->sp = r->sp;
     slot->pc = r->pc;
     slot->pstate = r->pstate;
+    slot->regs_valid = REGS_VALID_GPRS;
+}
+
+static void save_fp_to_slot(struct NativeSlot *slot, const struct GuestStartRegs *r) {
     slot->tpidr = r->tpidr;
     slot->fpcr = r->fpcr;
     slot->fpsr = r->fpsr;
     memcpy(slot->v, r->v, 64 * sizeof(uint64_t));
-    slot->regs_valid = 1;
+    slot->regs_valid = REGS_VALID_FULL;
 }
 
-static void restore_regs_from_slot(struct GuestStartRegs *r, const struct NativeSlot *slot) {
+static void save_regs_to_slot(struct NativeSlot *slot, const struct GuestStartRegs *r) {
+    save_gprs_to_slot(slot, r);
+    save_fp_to_slot(slot, r);
+}
+
+static void restore_gprs_from_slot(struct GuestStartRegs *r, const struct NativeSlot *slot) {
     for (int i = 0; i < 31; i++) r->x[i] = slot->x[i];
     r->sp = slot->sp;
     r->pc = slot->pc;
     r->pstate = slot->pstate;
+}
+
+static void restore_regs_from_slot(struct GuestStartRegs *r, const struct NativeSlot *slot) {
+    restore_gprs_from_slot(r, slot);
     r->tpidr = slot->tpidr;
     r->fpcr = slot->fpcr;
     r->fpsr = slot->fpsr;
@@ -1917,7 +1937,7 @@ static void clone_child_entry(void *arg) {
     sc6(SYS_futex, (long)&ctx->ready_flag, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0);
 
     if (__atomic_exchange_n(&ctx->pending_kick, 0u, __ATOMIC_ACQ_REL) != 0) {
-        handle_rpc_loop_regs(ctx, &ctx->fast_frame.regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL);
+        handle_rpc_loop_regs(ctx, &ctx->fast_frame.regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, 0);
     }
 
     jump_guest_regs(&ctx->fast_frame.regs);
@@ -2750,13 +2770,47 @@ static long handle_act_mlock_op(uint32_t sys_nr, uint64_t addr, uint64_t len, ui
     return rc;
 }
 
+/* Returns 1 if a Fast-SVC RPC must capture live FP/NEON and TPIDR_EL0 eagerly before entering
+ * rpc_exchange (ptrace/seccomp active, non-syscall RPCs, clone/sigreturn, or self-signal calls). */
+static inline int should_capture_fp_eagerly(uint32_t op, uint64_t nr) {
+    if (op != RPC_SYSCALL) return 1;
+    uint32_t hdr_flags = __atomic_load_n(&g_shm->hdr.hdr_flags, __ATOMIC_ACQUIRE);
+    if ((hdr_flags & HDR_FLAG_NO_LOCAL_SYSCALLS) != 0) return 1;
+    return nr == SYS_clone || nr == SYS_clone3 || nr == SYS_rt_sigreturn ||
+           nr == SYS_kill || nr == SYS_tkill || nr == SYS_tgkill ||
+           nr == SYS_rt_sigqueueinfo || nr == SYS_rt_tgsigqueueinfo;
+}
+
+/* Populates guest k_fpsimd_ctx frames written by signal::setup_frame while FP was lazy. */
+static void patch_lazy_fp_sigframes(struct ThreadCtx *tctx, const struct NativeSlot *slot,
+                                    const struct GuestStartRegs *regs, uint32_t aux_u32,
+                                    uint64_t aux0, uint64_t aux1, uint64_t aux2, uint64_t aux3) {
+    uint32_t nframes = (aux_u32 >> 8) & 0xffu;
+    if (nframes > 64u) nframes = 64u;
+    uint64_t aux_frames[4] = { aux0, aux1, aux2, aux3 };
+    uint32_t fp_hdr[2] = { regs->fpsr, regs->fpcr };
+    for (uint32_t i = 0; i < nframes; i++) {
+        uint64_t fp_va = (nframes <= 4u) ? aux_frames[i] : slot->v[i];
+        if (in_guest_va(fp_va, sizeof(struct k_fpsimd_ctx))) {
+            safe_copy_to_guest(tctx,
+                               (uint8_t *)(uintptr_t)(fp_va + offsetof(struct k_fpsimd_ctx, fpsr)),
+                               fp_hdr, sizeof(fp_hdr));
+            safe_copy_to_guest(tctx,
+                               (uint8_t *)(uintptr_t)(fp_va + offsetof(struct k_fpsimd_ctx, vregs)),
+                               regs->v, sizeof(regs->v));
+        }
+    }
+}
+
 static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *regs,
                                 uint32_t op, uint64_t nr,
                                 uint64_t a0, uint64_t a1, uint64_t a2,
                                 uint64_t a3, uint64_t a4, uint64_t a5,
-                                uint64_t kick_restart, uint64_t unmap_seq_tag) {
+                                uint64_t kick_restart, uint64_t unmap_seq_tag,
+                                int fp_lazy) {
     struct NativeSlot *slot = &g_shm->slots[tctx->slot_idx];
     int force_jump = 0;
+    int keep_fp_lazy = 0;
 
     slot->op = op;
     slot->nr = nr;
@@ -2773,10 +2827,22 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
         maybe_fill_inline_path(tctx, slot, nr, a1);
         stage_inline_io_for_syscall(tctx, slot, nr, a0, a1, a2, a3, a4);
     }
-    save_regs_to_slot(slot, regs);
+    if (fp_lazy) {
+        if (should_capture_fp_eagerly(op, nr)) {
+            save_live_fp_state(regs);
+            save_regs_to_slot(slot, regs);
+        } else {
+            keep_fp_lazy = 1;
+            save_gprs_to_slot(slot, regs);
+        }
+    } else {
+        save_regs_to_slot(slot, regs);
+    }
 
+    uint32_t spin_op = op;
     for (;;) {
-        rpc_exchange(slot, spin_ticks_for_rpc(tctx, op, nr, a1, a2, a3, a4));
+        rpc_exchange(slot, spin_ticks_for_rpc(tctx, spin_op, nr, a1, a2, a3, a4));
+        spin_op = op;
         uint32_t action = slot->action;
         uint64_t ret = slot->ret;
         uint32_t aux_u32 = slot->aux_u32;
@@ -2784,6 +2850,18 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
         uint64_t aux1 = slot->aux1;
         uint64_t aux2 = slot->aux2;
         uint64_t aux3 = slot->aux3;
+
+        if (action == ACT_FETCH_FP) {
+            if (keep_fp_lazy) {
+                save_live_fp_state(regs);
+                keep_fp_lazy = 0;
+            }
+            save_fp_to_slot(slot, regs);
+            slot->op = RPC_FP_SYNCED;
+            clear_slot_inline_io(slot);
+            spin_op = RPC_FP_SYNCED;
+            continue;
+        }
 
         if (action == ACT_RESUME) {
             if (op == RPC_FORK_DONE && ret == 0) {
@@ -2810,11 +2888,25 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 op == RPC_MAP_DONE) {
                 regs->x[0] = ret;
             }
+            if (force_jump && keep_fp_lazy) {
+                save_live_fp_state(regs);
+            }
             return force_jump;
         }
 
         if (action == ACT_DELIVER_SIG || action == ACT_SIGRETURN) {
-            restore_regs_from_slot(regs, slot);
+            if (action == ACT_DELIVER_SIG && (aux_u32 & DELIVER_SIG_KEEP_LIVE_FP) != 0) {
+                save_live_fp_state(regs);
+                patch_lazy_fp_sigframes(tctx, slot, regs, aux_u32, aux0, aux1, aux2, aux3);
+                restore_gprs_from_slot(regs, slot);
+            } else {
+                restore_regs_from_slot(regs, slot);
+                if (action == ACT_SIGRETURN && keep_fp_lazy) {
+                    uint64_t tp = 0;
+                    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+                    regs->tpidr = tp;
+                }
+            }
             __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
             return 1;
         }
@@ -2877,7 +2969,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 uint64_t unmap_va = (map_res >= 0) ? (uint64_t)map_res : aux0;
                 int j = handle_rpc_loop_regs(tctx, regs, RPC_UNMAP_NOTIFY, 0,
                                              unmap_va, mlen, commit_seq, 0, 0, 0, 0,
-                                             unmap_seq_tag);
+                                             unmap_seq_tag, keep_fp_lazy);
                 if (!j) regs->x[0] = (uint64_t)map_res;
                 return j || force_jump;
             }
@@ -2886,7 +2978,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                  * BKL staging check: trigger an immediate deferred drain (no-op unmap(0, 0)) so
                  * the overwritten Arc<dyn Mapping> drops immediately while keeping the new label. */
                 int j = handle_rpc_loop_regs(tctx, regs, RPC_UNMAP_NOTIFY, 0,
-                                             0, 0, 0, 0, 0, 0, 0, 0ULL);
+                                             0, 0, 0, 0, 0, 0, 0, 0ULL, keep_fp_lazy);
                 if (!j) regs->x[0] = (uint64_t)map_res;
                 return j || force_jump;
             }
@@ -2948,7 +3040,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 uint64_t saved = (uint64_t)map_res;
                 int j = handle_rpc_loop_regs(tctx, regs, RPC_UNMAP_NOTIFY, 0,
                                              saved, mlen, unmap_commit_seq, 0, 0, 0, 0,
-                                             unmap_seq_tag);
+                                             unmap_seq_tag, keep_fp_lazy);
                 if (!j) regs->x[0] = saved;
                 return j || force_jump;
             }
@@ -2958,6 +3050,10 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
         }
 
         if (action == ACT_CLONE_THREAD) {
+            if (keep_fp_lazy) {
+                save_live_fp_state(regs);
+                keep_fp_lazy = 0;
+            }
             /* aux_u32 = child_slot_idx, aux0 = child_sp (0=inherit), aux1 = child_tls,
              * aux2 = guest_clone_flags, aux3 = sync mode (1=vfork, 2=traced sync), ret = child_vtid */
             long clone_rc = handle_act_clone_thread(regs, aux_u32, aux0, aux1, aux2,
@@ -3210,7 +3306,8 @@ static long handle_brk(uint64_t req) {
     if (new_end > old_end) {
         uint32_t hdr_flags = __atomic_load_n(&g_shm->hdr.hdr_flags, __ATOMIC_ACQUIRE);
         uint32_t bprot = PROT_READ | PROT_WRITE;
-        if ((hdr_flags & HDR_FLAG_READ_IMPLIES_EXEC) != 0) {
+        if ((hdr_flags & HDR_FLAG_READ_IMPLIES_EXEC) != 0 &&
+            (hdr_flags & HDR_FLAG_MDWE) == 0) {
             bprot |= PROT_EXEC;
         }
         long r = sc6(SYS_mmap, (long)old_end, (long)(new_end - old_end),
@@ -4067,13 +4164,14 @@ static void drain_released_holds(struct ThreadCtx *tctx) {
  * the guest `svc #0` / Fast-SVC branch so caught signals resume at the syscall, fatal signals
  * exit immediately, and spurious kicks restore PC so the caller retries the blocking syscall.
  * Returns 1 if control was redirected (signal delivery), 0 to retry the syscall. */
-static int drain_pre_syscall_kick(struct ThreadCtx *tctx, struct GuestStartRegs *regs) {
+static int drain_pre_syscall_kick(struct ThreadCtx *tctx, struct GuestStartRegs *regs,
+                                  int fp_lazy) {
     __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL);
     uint64_t saved_pc = regs->pc;
     if (saved_pc >= 4ULL) {
         regs->pc = saved_pc - 4ULL;
     }
-    if (handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL)) {
+    if (handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, fp_lazy)) {
         return 1;
     }
     regs->pc = saved_pc;
@@ -4087,7 +4185,8 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
                                    uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                                    uint64_t a3, uint64_t a4, uint64_t a5,
                                    enum LocalSyscallResult local, uint64_t local_ret,
-                                   uint64_t kick_restart, const struct KernelUnmapList *unmaps) {
+                                   uint64_t kick_restart, const struct KernelUnmapList *unmaps,
+                                   int fp_lazy) {
     int jumped = 0;
     if (local == LOCAL_SC_DONE) {
         regs->x[0] = local_ret;
@@ -4096,7 +4195,7 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
                                           unmaps->mremap_old_addr, unmaps->mremap_old_len,
                                           unmaps->mremap_new_len, unmaps->mremap_flags,
                                           unmaps->mremap_new_addr, unmaps->mremap_seq,
-                                          0, unmaps->mremap_seq_tag);
+                                          0, unmaps->mremap_seq_tag, fp_lazy);
             if (!jumped) {
                 regs->x[0] = local_ret;
             }
@@ -4105,7 +4204,7 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
             jumped = handle_rpc_loop_regs(tctx, regs, RPC_UNMAP_NOTIFY, 0,
                                           unmaps->addr[i], unmaps->len[i],
                                           unmaps->commit_seq[i], 0, 0, 0, 0,
-                                          unmaps->seq_tag[i]);
+                                          unmaps->seq_tag[i], fp_lazy);
             if (!jumped) {
                 regs->x[0] = local_ret;
             }
@@ -4114,16 +4213,16 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
         __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL);
         regs->x[0] = local_ret;
         jumped = handle_rpc_loop_regs(tctx, regs, RPC_KICK, nr, a0, a1, a2, a3, a4, a5,
-                                      kick_restart, 0ULL);
+                                      kick_restart, 0ULL, fp_lazy);
     } else {
         jumped = handle_rpc_loop_regs(tctx, regs, RPC_SYSCALL, nr, a0, a1, a2, a3, a4, a5, 0,
-                                      0ULL);
+                                      0ULL, fp_lazy);
     }
 
     drain_released_holds(tctx);
 
     if (!jumped && __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL) != 0) {
-        jumped = handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL);
+        jumped = handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, fp_lazy);
     }
     return jumped;
 }
@@ -4133,7 +4232,8 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
  * -EINTR whenever a caught signal handler runs (even with SA_RESTART). */
 static int handle_local_timed_futex_wait(struct ThreadCtx *tctx, struct GuestStartRegs *regs,
                                          uint64_t a0, uint64_t a1, uint64_t a2,
-                                         uint64_t a3, uint64_t a4, uint64_t a5) {
+                                         uint64_t a3, uint64_t a4, uint64_t a5,
+                                         int fp_lazy) {
     struct k_timespec req, now, dl, rem;
     if (safe_copy_from_guest(tctx, &req, (const void *)(uintptr_t)a3, sizeof(req)) != 0) {
         regs->x[0] = (uint64_t)(-EFAULT);
@@ -4164,7 +4264,7 @@ static int handle_local_timed_futex_wait(struct ThreadCtx *tctx, struct GuestSta
             __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL);
             regs->x[0] = (uint64_t)(-EINTR);
             if (handle_rpc_loop_regs(tctx, regs, RPC_KICK, SYS_futex, a0, a1, a2, a3, a4, a5,
-                                     0, 0ULL)) {
+                                     0, 0ULL, fp_lazy)) {
                 return 1;
             }
             sc2(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&now);
@@ -4185,7 +4285,8 @@ static int handle_local_timed_futex_wait(struct ThreadCtx *tctx, struct GuestSta
         regs->x[0] = (uint64_t)r;
         drain_released_holds(tctx);
         if (__atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL) != 0) {
-            return handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL);
+            return handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL,
+                                        fp_lazy);
         }
         return 0;
     }
@@ -4211,26 +4312,28 @@ long fast_svc_dispatch(struct ThreadCtx *tctx, struct FastSvcFrame *frame) {
         enum LocalSyscallResult local = try_local_syscall(tctx, nr, a0, a1, a2, a3, a4, a5,
                                                           &local_ret, &kick_restart, &unmaps);
         if (local == LOCAL_SC_PRE_KICK) {
-            if (drain_pre_syscall_kick(tctx, regs)) {
+            if (drain_pre_syscall_kick(tctx, regs, 1)) {
                 return 1;
             }
             continue;
         }
         if (local == LOCAL_SC_TIMED_FUTEX) {
-            return handle_local_timed_futex_wait(tctx, regs, a0, a1, a2, a3, a4, a5) ? 1L : 0L;
+            return handle_local_timed_futex_wait(tctx, regs, a0, a1, a2, a3, a4, a5, 1) ? 1L : 0L;
         }
         int jumped = finish_syscall_dispatch(tctx, regs, nr, a0, a1, a2, a3, a4, a5,
-                                             local, local_ret, kick_restart, &unmaps);
+                                             local, local_ret, kick_restart, &unmaps, 1);
 
-        /* If a Fast-SVC SYS_munmap unmapped memory overlapping [regs->sp - 64, regs->sp]
-         * (e.g. musl __unmapself via generic syscall wrapper), return via jump_guest_regs
-         * instead of writing back into the now-unmapped guest stack frame in .Lfast_ret_normal. */
+        /* If a Fast-SVC SYS_munmap unmapped memory overlapping [regs->sp - 160, regs->sp]
+         * (e.g. musl __unmapself via generic syscall wrapper, or unmapping a page covering
+         * the 128 B red zone + 32 B stub save frame), return via jump_guest_regs instead of
+         * writing back into the now-unmapped guest stack frame in .Lfast_ret_normal. */
         if (!jumped && nr == SYS_munmap && regs->x[0] == 0) {
             uint64_t alen = page_up_guest_len(a1);
             if (alen != 0 && in_guest_va(a0, alen)) {
-                uint64_t sp_lo = (regs->sp >= 64ULL) ? (regs->sp - 64ULL) : 0ULL;
+                uint64_t sp_lo = (regs->sp >= 160ULL) ? (regs->sp - 160ULL) : 0ULL;
                 uint64_t sp_hi = regs->sp;
                 if (ranges_overlap(a0, a0 + alen, sp_lo, sp_hi)) {
+                    save_live_fp_state(regs);
                     jumped = 1;
                 }
             }
@@ -4268,7 +4371,7 @@ static void sigsys_handler(int sig, void *si_ptr, void *uc_ptr) {
                 ucontext_to_regs(uc, &regs);
                 have_regs = 1;
             }
-            if (drain_pre_syscall_kick(tctx, &regs)) {
+            if (drain_pre_syscall_kick(tctx, &regs, 0)) {
                 regs_to_ucontext(&regs, uc);
                 return;
             }
@@ -4278,7 +4381,7 @@ static void sigsys_handler(int sig, void *si_ptr, void *uc_ptr) {
             if (!have_regs) {
                 ucontext_to_regs(uc, &regs);
             }
-            handle_local_timed_futex_wait(tctx, &regs, a0, a1, a2, a3, a4, a5);
+            handle_local_timed_futex_wait(tctx, &regs, a0, a1, a2, a3, a4, a5, 0);
             regs_to_ucontext(&regs, uc);
             return;
         }
@@ -4295,7 +4398,7 @@ static void sigsys_handler(int sig, void *si_ptr, void *uc_ptr) {
             ucontext_to_regs(uc, &regs);
         }
         finish_syscall_dispatch(tctx, &regs, nr, a0, a1, a2, a3, a4, a5,
-                                local, local_ret, kick_restart, &unmaps);
+                                local, local_ret, kick_restart, &unmaps, 0);
         regs_to_ucontext(&regs, uc);
         return;
     }
@@ -4350,7 +4453,7 @@ static void sigusr2_handler(int sig, void *si_ptr, void *uc_ptr) {
     }
     struct GuestStartRegs regs;
     ucontext_to_regs(uc, &regs);
-    handle_rpc_loop_regs(tctx, &regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL);
+    handle_rpc_loop_regs(tctx, &regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL, 0);
     regs_to_ucontext(&regs, uc);
 }
 
@@ -4376,7 +4479,7 @@ static void fault_handler(int sig, void *si_ptr, void *uc_ptr) {
     struct GuestStartRegs regs;
     ucontext_to_regs(uc, &regs);
     handle_rpc_loop_regs(tctx, &regs, RPC_FAULT, (uint64_t)sig,
-                         si->si_addr, (uint64_t)(int64_t)si->si_code, esr, 0, 0, 0, 0, 0ULL);
+                         si->si_addr, (uint64_t)(int64_t)si->si_code, esr, 0, 0, 0, 0, 0ULL, 0);
     regs_to_ucontext(&regs, uc);
 }
 

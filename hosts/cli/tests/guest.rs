@@ -156,7 +156,11 @@ fn build_native_guest_helper(cc: &str, out_path: &Path) {
     let guest_s = native_guest_dir.join("guest_asm.S");
     compile_freestanding_pie(
         cc,
-        &["-mno-outline-atomics", "-fno-jump-tables"],
+        &[
+            "-mgeneral-regs-only",
+            "-mno-outline-atomics",
+            "-fno-jump-tables",
+        ],
         &[&guest_c, &guest_s],
         out_path,
         "native guest helper",
@@ -2789,6 +2793,649 @@ __asm__(
         rss_kb >= 32 * 1024,
         "expected helper RSS >= 32768 kB in OOM kill report, got {rss_kb} kB; stderr={err}"
     );
+}
+
+#[test]
+fn tier3_munmap_redzone_and_read_implies_exec_fork_mdwe() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_munmap_redzone_and_read_implies_exec_fork_mdwe: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_bugs.so");
+    let (_, guest_src_base) = output("tier3_bugs_probe");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_bugs_probe_bin");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+typedef unsigned int u32;
+
+#define SYS_write       64
+#define SYS_personality 92
+#define SYS_exit_group  94
+#define SYS_prctl       167
+#define SYS_brk         214
+#define SYS_munmap      215
+#define SYS_clone       220
+#define SYS_mmap        222
+#define SYS_wait4       260
+
+#define PROT_READ   1
+#define PROT_WRITE  2
+#define MAP_PRIVATE 0x02
+#define MAP_ANON    0x20
+#define SIGCHLD     17
+#define SIGSEGV     11
+#define READ_IMPLIES_EXEC 0x00400000UL
+#define PR_SET_MDWE 65
+#define PR_MDWE_REFUSE_EXEC_GAIN 1
+
+/* Generic syscall wrapper where x8 comes from a parameter register (not `mov x8, #imm`),
+ * ensuring Fast-SVC patches its `svc #0` even when called with SYS_munmap. */
+__attribute__((noinline))
+static long generic_sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static void write_str(const char *s) {
+    u64 n = 0;
+    while (s[n]) n++;
+    generic_sc6(SYS_write, 1, (long)s, (long)n, 0, 0, 0);
+}
+
+static void flush_insn(void *addr) {
+    __asm__ volatile(
+        "dc cvau, %0\n"
+        "dsb ish\n"
+        "ic ivau, %0\n"
+        "dsb ish\n"
+        "isb\n"
+        :: "r"(addr) : "memory");
+}
+
+static long do_fork(void) {
+    register long x8 __asm__("x8") = SYS_clone;
+    register long x0 __asm__("x0") = SIGCHLD;
+    register long x1 __asm__("x1") = 0;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+                     : "memory", "cc");
+    return x0;
+}
+
+/* Executes Fast-SVC munmap(unmap_addr, unmap_len) while SP sits at temp_sp (80 bytes above the
+ * unmapped page boundary so [sp - 64, sp] stays mapped while [sp - 160, sp - 136) is unmapped). */
+__attribute__((noinline))
+static long munmap_on_shifted_sp(u64 unmap_addr, u64 unmap_len, u64 temp_sp) {
+    register long x0 __asm__("x0") = (long)unmap_addr;
+    register long x1 __asm__("x1") = (long)unmap_len;
+    register u64 x2 __asm__("x2") = temp_sp;
+    register long x8 __asm__("x8") = SYS_munmap;
+    __asm__ volatile(
+        "mov x19, sp\n"
+        "mov sp, x2\n"
+        "svc #0\n"
+        "mov sp, x19\n"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x8)
+        : "x19", "memory", "cc");
+    return x0;
+}
+
+static u64 detect_page_size(void) {
+    /* Probe host page size via two adjacent-size mmaps; 4 KiB or 16 KiB or 64 KiB. */
+    long a = generic_sc6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (a < 0) return 4096;
+    /* Try unmapping a 4 KiB subpage; if host page is 16 KiB, 4 KiB unmap rounds up or still works.
+     * For the red-zone test, 64 KiB covers every possible Linux ARM64 host page size cleanly. */
+    generic_sc6(SYS_munmap, a, 65536, 0, 0, 0, 0);
+    return 65536;
+}
+
+void _start(void) {
+    u64 pg = detect_page_size();
+
+    /* 1. Bug A: Fast-SVC SYS_munmap unmapping [sp - 160, sp - 64) must not fault on return. */
+    long r1 = generic_sc6(SYS_mmap, 0, (long)(2 * pg), PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (r1 < 0) {
+        write_str("FAIL_MMAP_1\n");
+        generic_sc6(SYS_exit_group, 10, 0, 0, 0, 0, 0);
+    }
+    u64 base = (u64)r1;
+    long ur = munmap_on_shifted_sp(base, pg, base + pg + 80);
+    if (ur != 0) {
+        write_str("FAIL_MUNMAP_REDZONE\n");
+        generic_sc6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
+    }
+    generic_sc6(SYS_munmap, (long)(base + pg), (long)pg, 0, 0, 0, 0);
+    write_str("OK_MUNMAP_REDZONE\n");
+
+    /* 2. Bug B: HDR_FLAG_READ_IMPLIES_EXEC must be inherited across native fork(). */
+    if (generic_sc6(SYS_personality, (long)READ_IMPLIES_EXEC, 0, 0, 0, 0, 0) < 0) {
+        write_str("FAIL_PERSONALITY\n");
+        generic_sc6(SYS_exit_group, 20, 0, 0, 0, 0, 0);
+    }
+    long pid = do_fork();
+    if (pid < 0) {
+        write_str("FAIL_FORK_1\n");
+        generic_sc6(SYS_exit_group, 21, 0, 0, 0, 0, 0);
+    }
+    if (pid == 0) {
+        long p = generic_sc6(SYS_mmap, 0, (long)pg, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p < 0) generic_sc6(SYS_exit_group, 22, 0, 0, 0, 0, 0);
+        *(volatile u32 *)p = 0xd65f03c0u; /* ret */
+        flush_insn((void *)p);
+        ((void (*)(void))p)();
+        generic_sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+    int st1 = 0;
+    generic_sc6(SYS_wait4, pid, (long)&st1, 0, 0, 0, 0);
+    if (st1 != 0) {
+        write_str("FAIL_FORK_RIE\n");
+        generic_sc6(SYS_exit_group, 23, 0, 0, 0, 0, 0);
+    }
+    write_str("OK_FORK_RIE\n");
+
+    /* 3. Bug C: handle_brk under READ_IMPLIES_EXEC + PR_SET_MDWE must NOT map heap RWX. */
+    long pid2 = do_fork();
+    if (pid2 < 0) {
+        write_str("FAIL_FORK_2\n");
+        generic_sc6(SYS_exit_group, 30, 0, 0, 0, 0, 0);
+    }
+    if (pid2 == 0) {
+        if (generic_sc6(SYS_prctl, PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0, 0) != 0) {
+            generic_sc6(SYS_exit_group, 31, 0, 0, 0, 0, 0);
+        }
+        long cur = generic_sc6(SYS_brk, 0, 0, 0, 0, 0, 0);
+        long grown = generic_sc6(SYS_brk, cur + (long)(2 * pg), 0, 0, 0, 0, 0);
+        if (grown < cur + (long)(2 * pg)) {
+            generic_sc6(SYS_exit_group, 32, 0, 0, 0, 0, 0);
+        }
+        u64 code_addr = ((u64)cur + pg - 1) & ~(pg - 1);
+        *(volatile u32 *)code_addr = 0xd65f03c0u; /* ret */
+        flush_insn((void *)code_addr);
+        /* Must SIGSEGV because MDWE prevents RWX heap growth even with READ_IMPLIES_EXEC. */
+        ((void (*)(void))code_addr)();
+        generic_sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+    int st2 = 0;
+    generic_sc6(SYS_wait4, pid2, (long)&st2, 0, 0, 0, 0);
+    int sig2 = st2 & 0x7f;
+    if (sig2 != SIGSEGV) {
+        write_str("FAIL_BRK_MDWE_RWX\n");
+        generic_sc6(SYS_exit_group, 33, 0, 0, 0, 0, 0);
+    }
+    write_str("OK_BRK_MDWE\n");
+
+    generic_sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+}
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).expect("write guest source");
+    compile_freestanding_pie(
+        &cc,
+        &["-fno-stack-protector"],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier3 bugs probe guest",
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args([
+            "--tier",
+            "3",
+            "--native-guest",
+            helper_path.to_str().unwrap(),
+            "--",
+            guest_bin_path.to_str().unwrap(),
+        ])
+        .env("APPINE_NATIVE_EXEC", "1")
+        .env("APPINE_NATIVE_FAST_SVC", "1")
+        .output()
+        .expect("run tier3 bugs probe");
+
+    let out_s = stdout(&out);
+    let err_s = stderr(&out);
+    assert!(
+        out.status.success(),
+        "tier3 bugs probe failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+        out.status
+    );
+    assert!(out_s.contains("OK_MUNMAP_REDZONE"), "stdout:\n{out_s}");
+    assert!(out_s.contains("OK_FORK_RIE"), "stdout:\n{out_s}");
+    assert!(out_s.contains("OK_BRK_MDWE"), "stdout:\n{out_s}");
+}
+
+#[test]
+fn tier3_lazy_neon_preserved_across_fast_svc_signals_and_fork() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_lazy_neon_preserved_across_fast_svc_signals_and_fork: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_neon.so");
+    let (_, guest_src_base) = output("tier3_neon_probe");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_neon_probe_bin");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+typedef unsigned int u32;
+typedef unsigned char u8;
+
+#define SYS_close         57
+#define SYS_pipe2         59
+#define SYS_read          63
+#define SYS_write         64
+#define SYS_fstat         80
+#define SYS_exit_group    94
+#define SYS_clock_gettime 113
+#define SYS_sched_yield   124
+#define SYS_kill          129
+#define SYS_rt_sigaction  134
+#define SYS_rt_sigprocmask 135
+#define SYS_getpid        172
+#define SYS_munmap        215
+#define SYS_clone         220
+#define SYS_mmap          222
+#define SYS_wait4         260
+
+#define PROT_READ   1
+#define PROT_WRITE  2
+#define MAP_PRIVATE 0x02
+#define MAP_ANON    0x20
+#define SIGUSR1     10
+#define SIGUSR2     12
+#define SIGPIPE     13
+#define SIGCHLD     17
+#define SIG_BLOCK   0
+#define SIG_SETMASK 2
+#define SA_SIGINFO  0x00000004UL
+#define FPSIMD_MAGIC 0x46508001u
+
+struct k_sigaction {
+    void (*handler)(int, void *, void *);
+    u64 flags;
+    void (*restorer)(void);
+    u64 mask;
+};
+
+struct FpSnapshot {
+    u64 v[64];
+    u32 fpcr;
+    u32 fpsr;
+    u64 tpidr;
+};
+
+__attribute__((noinline))
+static long generic_sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+#define LOAD_NEON_Q(base) \
+    "ldp q0,  q1,  [" base ", #0]\n"   \
+    "ldp q2,  q3,  [" base ", #32]\n"  \
+    "ldp q4,  q5,  [" base ", #64]\n"  \
+    "ldp q6,  q7,  [" base ", #96]\n"  \
+    "ldp q8,  q9,  [" base ", #128]\n" \
+    "ldp q10, q11, [" base ", #160]\n" \
+    "ldp q12, q13, [" base ", #192]\n" \
+    "ldp q14, q15, [" base ", #224]\n" \
+    "ldp q16, q17, [" base ", #256]\n" \
+    "ldp q18, q19, [" base ", #288]\n" \
+    "ldp q20, q21, [" base ", #320]\n" \
+    "ldp q22, q23, [" base ", #352]\n" \
+    "ldp q24, q25, [" base ", #384]\n" \
+    "ldp q26, q27, [" base ", #416]\n" \
+    "ldp q28, q29, [" base ", #448]\n" \
+    "ldp q30, q31, [" base ", #480]\n"
+
+#define SAVE_NEON_Q(base) \
+    "stp q0,  q1,  [" base ", #0]\n"   \
+    "stp q2,  q3,  [" base ", #32]\n"  \
+    "stp q4,  q5,  [" base ", #64]\n"  \
+    "stp q6,  q7,  [" base ", #96]\n"  \
+    "stp q8,  q9,  [" base ", #128]\n" \
+    "stp q10, q11, [" base ", #160]\n" \
+    "stp q12, q13, [" base ", #192]\n" \
+    "stp q14, q15, [" base ", #224]\n" \
+    "stp q16, q17, [" base ", #256]\n" \
+    "stp q18, q19, [" base ", #288]\n" \
+    "stp q20, q21, [" base ", #320]\n" \
+    "stp q22, q23, [" base ", #352]\n" \
+    "stp q24, q25, [" base ", #384]\n" \
+    "stp q26, q27, [" base ", #416]\n" \
+    "stp q28, q29, [" base ", #448]\n" \
+    "stp q30, q31, [" base ", #480]\n"
+
+#define LOAD_FP_STATE(base) \
+    LOAD_NEON_Q(base) \
+    "ldr w11, [" base ", #512]\n" \
+    "msr fpcr, x11\n" \
+    "ldr w11, [" base ", #516]\n" \
+    "msr fpsr, x11\n" \
+    "ldr x11, [" base ", #520]\n" \
+    "msr tpidr_el0, x11\n"
+
+#define SAVE_FP_STATE(base) \
+    SAVE_NEON_Q(base) \
+    "mrs x11, fpcr\n" \
+    "str w11, [" base ", #512]\n" \
+    "mrs x11, fpsr\n" \
+    "str w11, [" base ", #516]\n" \
+    "mrs x11, tpidr_el0\n" \
+    "str x11, [" base ", #520]\n"
+
+#define CLOBBER_NEON \
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", \
+    "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", \
+    "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", \
+    "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+
+/* Executes `svc #0` with zero compiler-generated instructions between loading `want` into
+ * hardware q0..q31/fpcr/fpsr/tpidr_el0 and saving the post-syscall hardware state into `got`. */
+__attribute__((noinline))
+static long sc_with_fp_check(const struct FpSnapshot *want, struct FpSnapshot *got,
+                             long nr, long a0, long a1, long a2, long a3) {
+    register long r_nr __asm__("x8") = nr;
+    register long r0 __asm__("x0") = a0;
+    register long r1 __asm__("x1") = a1;
+    register long r2 __asm__("x2") = a2;
+    register long r3 __asm__("x3") = a3;
+    register const struct FpSnapshot *r_want __asm__("x9") = want;
+    register struct FpSnapshot *r_got __asm__("x10") = got;
+    __asm__ volatile(
+        LOAD_FP_STATE("%[w]")
+        "svc #0\n"
+        SAVE_FP_STATE("%[g]")
+        : "+r"(r0)
+        : "r"(r_nr), "r"(r1), "r"(r2), "r"(r3), [w] "r"(r_want), [g] "r"(r_got)
+        : "x11", CLOBBER_NEON, "memory", "cc");
+    return r0;
+}
+
+__attribute__((noinline))
+static long munmap_shifted_with_fp_check(const struct FpSnapshot *want, struct FpSnapshot *got,
+                                         u64 unmap_addr, u64 unmap_len, u64 temp_sp) {
+    register long r0 __asm__("x0") = (long)unmap_addr;
+    register long r1 __asm__("x1") = (long)unmap_len;
+    register u64 r2 __asm__("x2") = temp_sp;
+    register long r8 __asm__("x8") = SYS_munmap;
+    register const struct FpSnapshot *r_want __asm__("x9") = want;
+    register struct FpSnapshot *r_got __asm__("x10") = got;
+    __asm__ volatile(
+        LOAD_FP_STATE("%[w]")
+        "mov x19, sp\n"
+        "mov sp, x2\n"
+        "svc #0\n"
+        "mov sp, x19\n"
+        SAVE_FP_STATE("%[g]")
+        : "+r"(r0)
+        : "r"(r1), "r"(r2), "r"(r8), [w] "r"(r_want), [g] "r"(r_got)
+        : "x11", "x19", CLOBBER_NEON, "memory", "cc");
+    return r0;
+}
+
+static void write_str(const char *s) {
+    u64 n = 0;
+    while (s[n]) n++;
+    generic_sc6(SYS_write, 1, (long)s, (long)n, 0, 0, 0);
+}
+
+static void die(const char *msg, int code) {
+    write_str(msg);
+    generic_sc6(SYS_exit_group, code, 0, 0, 0, 0, 0);
+}
+
+static void fill_canary(struct FpSnapshot *s, u64 seed) {
+    for (int i = 0; i < 64; i++) {
+        s->v[i] = seed ^ (0x0102030405060708ULL * (u64)(i + 1)) ^ ((u64)i << 56);
+    }
+    s->fpcr = (1u << 22); /* RMode = RP (+inf), always preserved by hardware */
+    s->fpsr = (1u << 4);  /* IXC sticky flag */
+    s->tpidr = 0x123456789abcdef0ULL ^ seed;
+}
+
+static int fp_eq(const struct FpSnapshot *a, const struct FpSnapshot *b) {
+    for (int i = 0; i < 64; i++) {
+        if (a->v[i] != b->v[i]) return 0;
+    }
+    return a->fpcr == b->fpcr && a->fpsr == b->fpsr && a->tpidr == b->tpidr;
+}
+
+static struct FpSnapshot g_sig_expected;
+static volatile int g_sig_count = 0;
+static volatile int g_sig_all_ok = 1;
+
+static void check_and_clobber_handler(int sig, void *si, void *uc_ptr) {
+    (void)sig;
+    (void)si;
+    g_sig_count++;
+    u64 tp = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    if (tp != g_sig_expected.tpidr) {
+        g_sig_all_ok = 0;
+    }
+    /* Inspect ucontext->uc_mcontext.__reserved (offset 176 + 288 = 464 from ucontext). */
+    const u8 *res = (const u8 *)uc_ptr + 176 + 288;
+    u32 magic = *(const u32 *)(res + 0);
+    u32 fpsr = *(const u32 *)(res + 8);
+    u32 fpcr = *(const u32 *)(res + 12);
+    const u64 *vregs = (const u64 *)(res + 16);
+    if (magic != FPSIMD_MAGIC || fpsr != g_sig_expected.fpsr || fpcr != g_sig_expected.fpcr) {
+        g_sig_all_ok = 0;
+    }
+    for (int i = 0; i < 64; i++) {
+        if (vregs[i] != g_sig_expected.v[i]) g_sig_all_ok = 0;
+    }
+
+    /* Clobber all NEON registers, FPCR, and FPSR inside handler to prove rt_sigreturn
+     * restores them from the patched guest rt_sigframe. */
+    struct FpSnapshot clobber;
+    fill_canary(&clobber, 0xdeadbeefcafebabeULL ^ (u64)sig);
+    clobber.fpcr = 0;
+    clobber.fpsr = 0;
+    __asm__ volatile(
+        LOAD_NEON_Q("%0")
+        "msr fpcr, xzr\n"
+        "msr fpsr, xzr\n"
+        :: "r"(clobber.v) : "memory");
+}
+
+void _start(void) {
+    struct FpSnapshot want, got;
+    u64 ts[2] = {0, 0};
+    u8 statbuf[128];
+
+    /* 1. Helper-local Fast-SVC syscalls (clock_gettime + sched_yield). */
+    fill_canary(&want, 0x1111222233334444ULL);
+    if (sc_with_fp_check(&want, &got, SYS_clock_gettime, 1, (long)ts, 0, 0) != 0 ||
+        !fp_eq(&want, &got)) {
+        die("FAIL_LOCAL_CLOCK\n", 1);
+    }
+    if (sc_with_fp_check(&want, &got, SYS_sched_yield, 0, 0, 0, 0) != 0 ||
+        !fp_eq(&want, &got)) {
+        die("FAIL_LOCAL_YIELD\n", 2);
+    }
+    write_str("OK_LOCAL\n");
+
+    /* 2. BKL-free Fast-SVC pipe RPC (write + read) + fstat. */
+    int fds[2] = {-1, -1};
+    if (generic_sc6(SYS_pipe2, (long)fds, 0, 0, 0, 0, 0) != 0) die("FAIL_PIPE2\n", 3);
+    char msg[16] = "hello-neon-pipe";
+    char rbuf[16];
+    fill_canary(&want, 0x5555666677778888ULL);
+    if (sc_with_fp_check(&want, &got, SYS_write, fds[1], (long)msg, 15, 0) != 15 ||
+        !fp_eq(&want, &got)) {
+        die("FAIL_FAST_PIPE_W\n", 4);
+    }
+    if (sc_with_fp_check(&want, &got, SYS_read, fds[0], (long)rbuf, 15, 0) != 15 ||
+        !fp_eq(&want, &got)) {
+        die("FAIL_FAST_PIPE_R\n", 5);
+    }
+    if (sc_with_fp_check(&want, &got, SYS_fstat, fds[0], (long)statbuf, 0, 0) != 0 ||
+        !fp_eq(&want, &got)) {
+        die("FAIL_FAST_FSTAT\n", 6);
+    }
+    write_str("OK_FAST_RPC\n");
+
+    /* 3. Signal delivery during lazy-FP Fast-SVC RPC (SIGPIPE on broken pipe write). */
+    generic_sc6(SYS_close, fds[0], 0, 0, 0, 0, 0);
+    struct k_sigaction sa;
+    sa.handler = check_and_clobber_handler;
+    sa.flags = SA_SIGINFO;
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (generic_sc6(SYS_rt_sigaction, SIGPIPE, (long)&sa, 0, 8, 0, 0) != 0 ||
+        generic_sc6(SYS_rt_sigaction, SIGUSR1, (long)&sa, 0, 8, 0, 0) != 0 ||
+        generic_sc6(SYS_rt_sigaction, SIGUSR2, (long)&sa, 0, 8, 0, 0) != 0) {
+        die("FAIL_SIGACTION\n", 7);
+    }
+    fill_canary(&g_sig_expected, 0x9999aaaabbbbccccULL);
+    g_sig_count = 0;
+    g_sig_all_ok = 1;
+    long epipe = sc_with_fp_check(&g_sig_expected, &got, SYS_write, fds[1], (long)msg, 4, 0);
+    generic_sc6(SYS_close, fds[1], 0, 0, 0, 0, 0);
+    if (epipe != -32 || g_sig_count != 1 || !g_sig_all_ok || !fp_eq(&g_sig_expected, &got)) {
+        die("FAIL_SIGPIPE_LAZY_FP\n", 8);
+    }
+    write_str("OK_SIGPIPE_LAZY_FP\n");
+
+    /* 4. Simultaneous delivery of 2 signals in one lazy-FP rt_sigprocmask(SIG_SETMASK). */
+    u64 blk = (1ULL << (SIGUSR1 - 1)) | (1ULL << (SIGUSR2 - 1));
+    u64 zero = 0;
+    generic_sc6(SYS_rt_sigprocmask, SIG_BLOCK, (long)&blk, 0, 8, 0, 0);
+    long self_pid = generic_sc6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    generic_sc6(SYS_kill, self_pid, SIGUSR1, 0, 0, 0, 0);
+    generic_sc6(SYS_kill, self_pid, SIGUSR2, 0, 0, 0, 0);
+    fill_canary(&g_sig_expected, 0x24681357fedcba98ULL);
+    g_sig_count = 0;
+    g_sig_all_ok = 1;
+    long smr = sc_with_fp_check(&g_sig_expected, &got, SYS_rt_sigprocmask, SIG_SETMASK,
+                                (long)&zero, 0, 8);
+    if (smr != 0 || g_sig_count != 2 || !g_sig_all_ok || !fp_eq(&g_sig_expected, &got)) {
+        die("FAIL_MULTI_SIG_LAZY_FP\n", 9);
+    }
+    write_str("OK_MULTI_SIG_LAZY_FP\n");
+
+    /* 5. Fast-SVC SYS_munmap stack red-zone jump_guest_regs path. */
+    u64 pg = 65536;
+    long m = generic_sc6(SYS_mmap, 0, (long)(2 * pg), PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m < 0) die("FAIL_MMAP\n", 10);
+    fill_canary(&want, 0x13572468ace0bdf1ULL);
+    long ur = munmap_shifted_with_fp_check(&want, &got, (u64)m, pg, (u64)m + pg + 80);
+    generic_sc6(SYS_munmap, m + (long)pg, (long)pg, 0, 0, 0, 0);
+    if (ur != 0 || !fp_eq(&want, &got)) die("FAIL_MUNMAP_JUMP_FP\n", 11);
+    write_str("OK_MUNMAP_JUMP_FP\n");
+
+    /* 6. Indirect Fast-SVC fork() preserves all NEON/FPCR/FPSR/TPIDR in both parent and child. */
+    fill_canary(&want, 0x7777333399991111ULL);
+    long pid = sc_with_fp_check(&want, &got, SYS_clone, SIGCHLD, 0, 0, 0);
+    if (pid < 0) die("FAIL_FORK\n", 12);
+    if (pid == 0) {
+        generic_sc6(SYS_exit_group, fp_eq(&want, &got) ? 0 : 13, 0, 0, 0, 0, 0);
+    }
+    if (!fp_eq(&want, &got)) die("FAIL_FORK_PARENT_FP\n", 14);
+    int st = 0;
+    generic_sc6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0);
+    if (st != 0) die("FAIL_FORK_CHILD_FP\n", 15);
+    write_str("OK_FORK_FP\n");
+
+    generic_sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+}
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).expect("write neon probe source");
+    compile_freestanding_pie(
+        &cc,
+        &["-fno-stack-protector"],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier3 lazy neon probe guest",
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args([
+            "--tier",
+            "3",
+            "--native-guest",
+            helper_path.to_str().unwrap(),
+            "--",
+            guest_bin_path.to_str().unwrap(),
+        ])
+        .env("APPINE_NATIVE_EXEC", "1")
+        .env("APPINE_NATIVE_FAST_SVC", "1")
+        .output()
+        .expect("run tier3 lazy neon probe");
+
+    let out_s = stdout(&out);
+    let err_s = stderr(&out);
+    assert!(
+        out.status.success(),
+        "tier3 lazy neon probe failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+        out.status
+    );
+    for marker in [
+        "OK_LOCAL",
+        "OK_FAST_RPC",
+        "OK_SIGPIPE_LAZY_FP",
+        "OK_MULTI_SIG_LAZY_FP",
+        "OK_MUNMAP_JUMP_FP",
+        "OK_FORK_FP",
+    ] {
+        assert!(
+            out_s.contains(marker),
+            "missing {marker} in stdout:\n{out_s}"
+        );
+    }
 }
 
 #[test]

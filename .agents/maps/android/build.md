@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/build.md` for the paired decision history (pre-split decisions D2–D7, D10, D12–D14, D20–D22, D24–D26, D28 and the dependency portion of D32 stay in `.agents/decisions/android/native.md`).
 >
 > Verified: 2026-12-27 (full refresh: 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
+>
+> Maintained: 2027-01-01 (targeted verification only since the full mapping; latest change: added `-mgeneral-regs-only` to `BuildNativeGuestTask` compiler flags for lazy NEON Fast-SVC)
 
 ## Responsibilities
 
@@ -12,7 +14,7 @@ Configures and packages the Android APK, `libappine.so` (`cargo-ndk`, Zig `libgh
 ## Key types
 
 - `CargoNdkTask` (`android/app/build.gradle.kts`) — variant task (`buildRust<Variant>`) invoking `cargo ndk -t arm64-v8a --platform 30 -o <jniLibs> build -p appine-android` with `CARGO_TARGET_DIR=target/android`, NDK `ANDROID_NDK_HOME` + `ANDROID_NDK_ROOT`, and resolved `ZIG`; disables Gradle up-to-date checks.
-- `BuildNativeGuestTask` (`android/app/build.gradle.kts`) — variant task (`buildNativeGuest<Variant>`) tracking `core/kernel/native_guest` (`@InputDirectory`, relative path sensitivity) and `ndkDirectory` (`@Input`), compiling `guest.c` + `guest_asm.S` with NDK `aarch64-linux-android30-clang` (or `clang.exe --target=aarch64-linux-android30` / `.cmd` fallback on Windows) as Bionic-free static-PIE (`-O2 -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -mno-outline-atomics -fno-jump-tables -fvisibility=hidden -fPIE -pie -Wl,--no-dynamic-linker -Wl,-Bsymbolic -Wl,-z,max-page-size=16384 -Wl,--build-id=none -Wall -Wextra -Werror`) into `generated/native-guest/<variant>/jniLibs/arm64-v8a/libappine_native_guest.so`, and running pure-Kotlin `verifyNativeGuestElf` (`ET_DYN`, `EM_AARCH64`, zero `PT_INTERP`, `>= 1` `PT_LOAD` with `p_align >= 16384`, `PT_DYNAMIC` `DF_1_PIE`, zero `DT_NEEDED`, zero dynamic relocations across `RELA`/`REL`/`RELR`/`JMPREL`/`ANDROID_*`).
+- `BuildNativeGuestTask` (`android/app/build.gradle.kts`) — variant task (`buildNativeGuest<Variant>`) tracking `core/kernel/native_guest` (`@InputDirectory`, relative path sensitivity) and `ndkDirectory` (`@Input`), compiling `guest.c` + `guest_asm.S` with NDK `aarch64-linux-android30-clang` (or `clang.exe --target=aarch64-linux-android30` / `.cmd` fallback on Windows) as Bionic-free static-PIE (`-O2 -mgeneral-regs-only -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -mno-outline-atomics -fno-jump-tables -fvisibility=hidden -fPIE -pie -Wl,--no-dynamic-linker -Wl,-Bsymbolic -Wl,-z,max-page-size=16384 -Wl,--build-id=none -Wall -Wextra -Werror`) into `generated/native-guest/<variant>/jniLibs/arm64-v8a/libappine_native_guest.so`, and running pure-Kotlin `verifyNativeGuestElf` (`ET_DYN`, `EM_AARCH64`, zero `PT_INTERP`, `>= 1` `PT_LOAD` with `p_align >= 16384`, `PT_DYNAMIC` `DF_1_PIE`, zero `DT_NEEDED`, zero dynamic relocations across `RELA`/`REL`/`RELR`/`JMPREL`/`ANDROID_*`).
 - `RootfsAssetTask` (`android/app/build.gradle.kts`) — shared `rootfsAsset` task reading `scripts/fetch-rootfs --assets`, verifying cached SHA-256 digests in `target/rootfs`, and staging `rootfs.tgz`, `doas.apk`, `bash/`, `procps/`, `bubblewrap/`, and `openrc/`.
 - `BrowserAssetTask` (`android/app/build.gradle.kts`) — shared `browserAsset` task compiling `hosts/android/open-url.c` (`-std=c11 -Wall -Wextra -Werror`) with Zig (`aarch64-linux-musl -static -O2 -s`) into `appine-open-url`; disables Gradle up-to-date checks.
 

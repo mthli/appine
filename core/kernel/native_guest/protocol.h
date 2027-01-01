@@ -49,6 +49,7 @@
 #define RPC_UNMAP_NOTIFY        8u
 #define RPC_RELEASE_HOLD        9u
 #define RPC_MREMAP_NOTIFY       10u
+#define RPC_FP_SYNCED           11u
 
 /* Host -> Guest actions */
 #define ACT_RESUME              1u
@@ -62,6 +63,16 @@
 #define ACT_SIGRETURN           9u
 #define ACT_UNMAP               10u
 #define ACT_MLOCK_OP            11u
+#define ACT_FETCH_FP            12u
+
+/* NativeSlot.regs_valid values */
+#define REGS_VALID_NONE         0u
+#define REGS_VALID_FULL         1u /* GPRs + SP/PC/PSTATE + TPIDR/FPCR/FPSR/v0..v31 */
+#define REGS_VALID_GPRS         2u /* GPRs + SP/PC/PSTATE only; FP/TPIDR live in helper */
+
+/* ACT_DELIVER_SIG aux_u32 flags: low bit keeps live hardware FP/TPIDR; bits [15:8] hold count
+ * (0..=64) of guest k_fpsimd_ctx frame VAs to patch (aux0..aux3 for <= 4, slot->v[0..n] > 4). */
+#define DELIVER_SIG_KEEP_LIVE_FP (1u << 0)
 
 /* NativeShmHeader.hdr_flags bitmask (offset 52) */
 #define HDR_FLAG_NO_LOCAL_SYSCALLS (1u << 0) /* ptrace / guest seccomp active: route syscalls to kernel */

@@ -305,6 +305,7 @@ fn native_guest_helper() -> Option<&'static Path> {
             let output = std::process::Command::new(&cc)
                 .args([
                     "-O2",
+                    "-mgeneral-regs-only",
                     "-nostdlib",
                     "-ffreestanding",
                     "-fno-builtin",

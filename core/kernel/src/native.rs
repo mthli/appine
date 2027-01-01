@@ -62,6 +62,7 @@ const RPC_MAP_DONE: u32 = 7;
 const RPC_UNMAP_NOTIFY: u32 = 8;
 const RPC_RELEASE_HOLD: u32 = 9;
 const RPC_MREMAP_NOTIFY: u32 = 10;
+const RPC_FP_SYNCED: u32 = 11;
 
 const ACT_RESUME: u32 = 1;
 const ACT_EXIT_THREAD: u32 = 2;
@@ -74,6 +75,12 @@ const ACT_DELIVER_SIG: u32 = 8;
 const ACT_SIGRETURN: u32 = 9;
 const ACT_UNMAP: u32 = 10;
 const ACT_MLOCK_OP: u32 = 11;
+const ACT_FETCH_FP: u32 = 12;
+
+const REGS_VALID_FULL: u32 = 1;
+const REGS_VALID_GPRS: u32 = 2;
+
+const DELIVER_SIG_KEEP_LIVE_FP: u32 = 1 << 0;
 
 pub(crate) const SYS_MLOCK: u32 = 228;
 pub(crate) const SYS_MUNLOCK: u32 = 229;
@@ -528,7 +535,7 @@ const EXEC_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const EXEC_CACHE_MAX_SEG_BYTES: u64 = 384 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ExecCacheKey {
+struct FileIdentity {
     dev: u64,
     ino: u64,
     mtime_sec: i64,
@@ -536,6 +543,33 @@ struct ExecCacheKey {
     ctime_sec: i64,
     ctime_nsec: i64,
     file_size: u64,
+}
+
+impl FileIdentity {
+    fn from_fd(host_fd: RawFd) -> Result<Self, Errno> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(host_fd, &mut st) } != 0 {
+            return Err(last_errno(libc::EBADF));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(Errno::EINVAL);
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Ok(Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime_sec: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
+            file_size: st.st_size.max(0) as u64,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ExecCacheKey {
+    file: FileIdentity,
     seg_off: u64,
     seg_len: u64,
     copy_len: u64,
@@ -590,34 +624,21 @@ impl ExecMemfdCache {
             .checked_next_multiple_of(page_size)
             .filter(|&l| l > 0 && l <= EXEC_CACHE_MAX_SEG_BYTES)
             .ok_or(Errno::EINVAL)?;
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(host_fd, &mut st) } != 0 {
-            return Err(last_errno(libc::EBADF));
-        }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(Errno::EINVAL);
-        }
-        let file_size = st.st_size.max(0) as u64;
+        let file = FileIdentity::from_fd(host_fd)?;
         // Require every mapped page to overlap the backing file so we never allocate or cache
         // zero-filled past-EOF pages (leaving past-EOF mappings to the uncached fallback path).
-        let file_pages_end = file_size
+        let file_pages_end = file
+            .file_size
             .checked_next_multiple_of(page_size)
             .ok_or(Errno::EINVAL)?;
         let seg_end = seg_off.checked_add(aligned).ok_or(Errno::EINVAL)?;
-        if seg_off >= file_size || seg_end > file_pages_end {
+        if seg_off >= file.file_size || seg_end > file_pages_end {
             return Err(Errno::EINVAL);
         }
         // Linux mmap(2) maps whole pages up to EOF and zero-fills only past file_size.
-        let copy_len = aligned.min(file_size - seg_off);
-        #[allow(clippy::unnecessary_cast)]
+        let copy_len = aligned.min(file.file_size - seg_off);
         let key = ExecCacheKey {
-            dev: st.st_dev as u64,
-            ino: st.st_ino as u64,
-            mtime_sec: st.st_mtime as i64,
-            mtime_nsec: st.st_mtime_nsec as i64,
-            ctime_sec: st.st_ctime as i64,
-            ctime_nsec: st.st_ctime_nsec as i64,
-            file_size,
+            file,
             seg_off,
             seg_len: aligned,
             copy_len,
@@ -823,6 +844,317 @@ pub(crate) fn clear_exec_cache() {
     if let Some(cache) = EXEC_CACHE.get() {
         lock_unpoison(cache).clear();
     }
+    if let Some(cache) = SVC_SCAN_CACHE.get() {
+        lock_unpoison(cache).clear();
+    }
+}
+
+const SVC_SCAN_CACHE_MAX_ENTRIES: usize = 1024;
+const MAX_SVC_SCAN_SEG_BYTES: u64 = 4 * 1024 * 1024;
+const INSN_SVC0: u32 = 0xd400_0001;
+const ELF_EM_AARCH64: u16 = 183;
+const ELF_MAX_SHNUM: u16 = 256;
+const ELF_SHT_PROGBITS: u32 = 1;
+const ELF_SHF_EXECINSTR: u64 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SvcScanKey {
+    file: FileIdentity,
+    file_off: u64,
+    filesz: u64,
+    epoch: u64,
+}
+
+struct SvcScanEntry {
+    has_svc: bool,
+    last_use: u64,
+}
+
+struct SvcScanCache {
+    entries: HashMap<SvcScanKey, SvcScanEntry>,
+    max_entries: usize,
+    clock: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl SvcScanCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            clock: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn key_for(
+        host_fd: RawFd,
+        file_off: u64,
+        filesz: u64,
+        epoch: u64,
+    ) -> Result<SvcScanKey, Errno> {
+        Ok(SvcScanKey {
+            file: FileIdentity::from_fd(host_fd)?,
+            file_off,
+            filesz,
+            epoch,
+        })
+    }
+
+    fn get_locked(&mut self, key: &SvcScanKey) -> Option<bool> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.clock += 1;
+            entry.last_use = self.clock;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return Some(entry.has_svc);
+        }
+        None
+    }
+
+    fn insert_locked(&mut self, key: SvcScanKey, has_svc: bool) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            self.clock += 1;
+            existing.has_svc = has_svc;
+            existing.last_use = self.clock;
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        while !self.entries.is_empty() && self.entries.len() >= self.max_entries {
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_use)
+                .map(|(&k, _)| k)
+            {
+                self.entries.remove(&victim);
+            } else {
+                break;
+            }
+        }
+        if self.max_entries > 0 {
+            self.clock += 1;
+            self.entries.insert(
+                key,
+                SvcScanEntry {
+                    has_svc,
+                    last_use: self.clock,
+                },
+            );
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64, usize) {
+        (self.hits, self.misses, self.entries.len())
+    }
+}
+
+static SVC_SCAN_CACHE: OnceLock<Mutex<SvcScanCache>> = OnceLock::new();
+
+fn global_svc_scan_cache() -> &'static Mutex<SvcScanCache> {
+    SVC_SCAN_CACHE.get_or_init(|| Mutex::new(SvcScanCache::new(SVC_SCAN_CACHE_MAX_ENTRIES)))
+}
+
+/// Mirrors `is_skip_fast_svc_prev` in `guest.c`: returns true for `mov x8/w8, #imm`
+/// immediately preceding a syscall that Fast-SVC intentionally leaves for `SIGSYS`.
+#[inline]
+fn is_skip_fast_svc_prev(insn: u32) -> bool {
+    if (insn & 0x7fe0_001f) != 0x5280_0008 {
+        return false;
+    }
+    let nr = (insn >> 5) & 0xffff;
+    matches!(nr, 93 | 94 | 139 | 215 | 220 | 435)
+}
+
+fn pread_full_or_eof(fd: RawFd, off: u64, dst: &mut [u8]) -> Result<usize, Errno> {
+    let mut done = 0usize;
+    while done < dst.len() {
+        let pos = off
+            .checked_add(done as u64)
+            .and_then(|o| libc::off_t::try_from(o).ok())
+            .ok_or(Errno::EIO)?;
+        let nr = unsafe { libc::pread(fd, dst[done..].as_mut_ptr().cast(), dst.len() - done, pos) };
+        if nr < 0 {
+            let err = last_errno(libc::EIO);
+            if err == Errno::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+        if nr == 0 {
+            break;
+        }
+        done += nr as usize;
+    }
+    Ok(done)
+}
+
+/// Scans an ELF64 LE AArch64 executable segment's `SHT_PROGBITS | SHF_EXECINSTR` sections
+/// (mirroring `guest.c::patch_elf_exec_segment_locked`) and reports whether any patchable
+/// `svc #0` instruction exists in `[file_off, file_off + filesz)`.
+fn elf_exec_seg_has_patchable_svc(
+    host_fd: RawFd,
+    seg_vaddr: u64,
+    file_off: u64,
+    filesz: u64,
+) -> Result<bool, Errno> {
+    if filesz < 4 || (seg_vaddr & 3) != 0 {
+        return Ok(false);
+    }
+    let Some(seg_file_end) = file_off.checked_add(filesz) else {
+        return Ok(false);
+    };
+
+    let mut eh = [0u8; 64];
+    if pread_full_or_eof(host_fd, 0, &mut eh)? != eh.len() {
+        return Ok(false);
+    }
+    if &eh[0..4] != b"\x7fELF" || eh[4] != 2 || eh[5] != 1 {
+        return Ok(false);
+    }
+    let e_machine = u16::from_le_bytes([eh[18], eh[19]]);
+    let e_shoff = u64::from_le_bytes(eh[40..48].try_into().unwrap());
+    let e_shentsize = u16::from_le_bytes([eh[58], eh[59]]);
+    let e_shnum = u16::from_le_bytes([eh[60], eh[61]]);
+    if e_machine != ELF_EM_AARCH64
+        || e_shoff == 0
+        || e_shentsize != 64
+        || e_shnum == 0
+        || e_shnum > ELF_MAX_SHNUM
+    {
+        return Ok(false);
+    }
+
+    let sh_bytes = usize::from(e_shnum) * 64;
+    let mut shdrs = vec![0u8; sh_bytes];
+    if pread_full_or_eof(host_fd, e_shoff, &mut shdrs)? != sh_bytes {
+        return Ok(false);
+    }
+
+    let mut buf = [0u8; 64 * 1024];
+    for sh in shdrs.chunks_exact(64) {
+        let sh_type = u32::from_le_bytes(sh[4..8].try_into().unwrap());
+        let sh_flags = u64::from_le_bytes(sh[8..16].try_into().unwrap());
+        let sh_offset = u64::from_le_bytes(sh[24..32].try_into().unwrap());
+        let sh_size = u64::from_le_bytes(sh[32..40].try_into().unwrap());
+        if sh_type != ELF_SHT_PROGBITS || (sh_flags & ELF_SHF_EXECINSTR) == 0 || sh_size < 4 {
+            continue;
+        }
+        let Some(sh_end) = sh_offset.checked_add(sh_size) else {
+            continue;
+        };
+        let s_lo = sh_offset.max(file_off);
+        let s_hi = sh_end.min(seg_file_end);
+        if s_lo >= s_hi {
+            continue;
+        }
+        let Some(rel_lo) = (s_lo - file_off).checked_add(3).map(|v| v & !3) else {
+            continue;
+        };
+        let rel_hi = ((s_hi - file_off) & !3).min(1u64 << 32);
+        if rel_lo >= rel_hi {
+            continue;
+        }
+
+        let mut prev_word = if rel_lo >= 4 {
+            let mut prev_bytes = [0u8; 4];
+            if pread_full_or_eof(host_fd, file_off + rel_lo - 4, &mut prev_bytes)? == 4 {
+                Some(u32::from_le_bytes(prev_bytes))
+            } else {
+                Some(0)
+            }
+        } else {
+            None
+        };
+
+        let mut off = rel_lo;
+        while off < rel_hi {
+            let want = ((rel_hi - off) as usize).min(buf.len());
+            let got = pread_full_or_eof(host_fd, file_off + off, &mut buf[..want])?;
+            let aligned_got = got & !3;
+            for chunk in buf[..aligned_got].chunks_exact(4) {
+                let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if w == INSN_SVC0 && !prev_word.is_some_and(is_skip_fast_svc_prev) {
+                    return Ok(true);
+                }
+                prev_word = Some(w);
+            }
+            if got < want {
+                // Past EOF: guest.c zero-fills remaining bytes (never INSN_SVC0).
+                break;
+            }
+            off += want as u64;
+        }
+    }
+    Ok(false)
+}
+
+/// Cached `has_svc` probe for dynamically linked main executable segments (`<= 4 MiB`).
+/// On any I/O error or concurrent file/epoch change, fails safe to `true` (uncached) so the
+/// helper falls back to its normal anonymous copy + scan path.
+fn exec_seg_has_patchable_svc_in(
+    cache_lock: &Mutex<SvcScanCache>,
+    epoch: &AtomicU64,
+    host_fd: RawFd,
+    seg_vaddr: u64,
+    file_off: u64,
+    filesz: u64,
+) -> bool {
+    let expected_epoch = epoch.load(Ordering::Acquire);
+    let Ok(key) = SvcScanCache::key_for(host_fd, file_off, filesz, expected_epoch) else {
+        return true;
+    };
+    {
+        let mut cache = lock_unpoison(cache_lock);
+        if let Some(hit) = cache.get_locked(&key) {
+            return hit;
+        }
+    }
+    let Ok(has_svc) = elf_exec_seg_has_patchable_svc(host_fd, seg_vaddr, file_off, filesz) else {
+        return true;
+    };
+    if epoch.load(Ordering::Acquire) != expected_epoch {
+        return true;
+    }
+    let Ok(key_after) = SvcScanCache::key_for(host_fd, file_off, filesz, expected_epoch) else {
+        return true;
+    };
+    if key_after != key {
+        return true;
+    }
+    let mut cache = lock_unpoison(cache_lock);
+    if epoch.load(Ordering::Acquire) != expected_epoch {
+        return true;
+    }
+    cache.insert_locked(key, has_svc);
+    has_svc
+}
+
+fn exec_seg_has_patchable_svc(host_fd: RawFd, seg_vaddr: u64, file_off: u64, filesz: u64) -> bool {
+    exec_seg_has_patchable_svc_in(
+        global_svc_scan_cache(),
+        &EXEC_CACHE_EPOCH,
+        host_fd,
+        seg_vaddr,
+        file_off,
+        filesz,
+    )
 }
 
 fn exec_memfd_try_get_in(
@@ -2622,34 +2954,53 @@ impl<'a> SlotRef<'a> {
         }
     }
 
-    fn load_into_cpu(self, st: &mut CpuState) {
+    fn load_into_cpu(self, st: &mut CpuState) -> bool {
         unsafe {
-            if std::ptr::addr_of!((*self.ptr).regs_valid).read() != 0 {
+            let rv = std::ptr::addr_of!((*self.ptr).regs_valid).read();
+            let fp_lazy = rv == REGS_VALID_GPRS;
+            if rv == REGS_VALID_FULL {
                 st.x = std::ptr::addr_of!((*self.ptr).x).read();
-                st.fpcr = std::ptr::addr_of!((*self.ptr).fpcr).read() as u64;
-                st.fpsr = std::ptr::addr_of!((*self.ptr).fpsr).read() as u64;
-                let v = std::ptr::addr_of!((*self.ptr).v).read();
-                for i in 0..32 {
-                    st.v[i] = [v[i * 2], v[i * 2 + 1]];
-                }
+                self.load_fp_into_cpu(st);
+            } else if fp_lazy {
+                st.x = std::ptr::addr_of!((*self.ptr).x).read();
             } else {
                 st.x[..6].copy_from_slice(&std::ptr::addr_of!((*self.ptr).args).read());
                 st.x[8] = std::ptr::addr_of!((*self.ptr).nr).read();
+                st.tpidr_el0 = std::ptr::addr_of!((*self.ptr).tpidr).read();
             }
             st.sp = std::ptr::addr_of!((*self.ptr).sp).read();
             st.pc = std::ptr::addr_of!((*self.ptr).pc).read();
-            st.tpidr_el0 = std::ptr::addr_of!((*self.ptr).tpidr).read();
             crate::ptrace::set_pstate(st, std::ptr::addr_of!((*self.ptr).pstate).read());
+            fp_lazy
         }
     }
 
-    fn store_cpu(self, st: &CpuState) {
+    fn load_fp_into_cpu(self, st: &mut CpuState) {
+        unsafe {
+            st.tpidr_el0 = std::ptr::addr_of!((*self.ptr).tpidr).read();
+            st.fpcr = std::ptr::addr_of!((*self.ptr).fpcr).read() as u64;
+            st.fpsr = std::ptr::addr_of!((*self.ptr).fpsr).read() as u64;
+            let v = std::ptr::addr_of!((*self.ptr).v).read();
+            for i in 0..32 {
+                st.v[i] = [v[i * 2], v[i * 2 + 1]];
+            }
+        }
+    }
+
+    fn store_gprs(self, st: &CpuState) {
         unsafe {
             std::ptr::addr_of_mut!((*self.ptr).x).write(st.x);
             std::ptr::addr_of_mut!((*self.ptr).sp).write(st.sp);
             std::ptr::addr_of_mut!((*self.ptr).pc).write(st.pc);
-            std::ptr::addr_of_mut!((*self.ptr).tpidr).write(st.tpidr_el0);
             std::ptr::addr_of_mut!((*self.ptr).pstate).write(crate::ptrace::pstate_of(st));
+            std::ptr::addr_of_mut!((*self.ptr).regs_valid).write(REGS_VALID_GPRS);
+        }
+    }
+
+    fn store_cpu(self, st: &CpuState) {
+        self.store_gprs(st);
+        unsafe {
+            std::ptr::addr_of_mut!((*self.ptr).tpidr).write(st.tpidr_el0);
             std::ptr::addr_of_mut!((*self.ptr).fpcr).write(st.fpcr as u32);
             std::ptr::addr_of_mut!((*self.ptr).fpsr).write(st.fpsr as u32);
             let mut v = [0u64; 64];
@@ -2658,7 +3009,17 @@ impl<'a> SlotRef<'a> {
                 v[i * 2 + 1] = st.v[i][1];
             }
             std::ptr::addr_of_mut!((*self.ptr).v).write(v);
-            std::ptr::addr_of_mut!((*self.ptr).regs_valid).write(1);
+            std::ptr::addr_of_mut!((*self.ptr).regs_valid).write(REGS_VALID_FULL);
+        }
+    }
+
+    fn store_sigframe_vas(self, vas: &[u64]) {
+        let count = vas.len().min(64);
+        unsafe {
+            let dst = std::ptr::addr_of_mut!((*self.ptr).v).cast::<u64>();
+            for (i, &va) in vas[..count].iter().enumerate() {
+                dst.add(i).write(va);
+            }
         }
     }
 
@@ -3702,6 +4063,12 @@ pub(crate) struct NativeThread {
     pending_fork_resume: Option<ForkResume>,
     /// True if this thread currently has a helper thread blocked waiting for an RPC reply.
     in_rpc: bool,
+    /// True when the current Fast-SVC RPC skipped saving `tpidr`/`fpcr`/`fpsr`/`v[0..31]` into
+    /// SHM (`REGS_VALID_GPRS`), leaving them live in helper hardware registers.
+    fp_lazy: bool,
+    /// Guest `k_fpsimd_ctx` VAs written by `signal::setup_frame` while `fp_lazy` is true, to be
+    /// populated by the helper from live hardware FP/NEON registers on `ACT_DELIVER_SIG`.
+    lazy_fp_sigframes: Vec<u64>,
     pending_action: Option<PendingAction>,
 }
 
@@ -3732,6 +4099,8 @@ impl NativeThread {
             reset_slot_on_drop,
             pending_fork_resume,
             in_rpc: false,
+            fp_lazy: false,
+            lazy_fp_sigframes: Vec::new(),
             pending_action: None,
         }
     }
@@ -3754,6 +4123,18 @@ impl NativeThread {
 
     pub(crate) fn has_pending_action(&self) -> bool {
         self.pending_action.is_some()
+    }
+
+    pub(crate) fn note_lazy_fp_sigframe(&mut self, fpsimd_va: u64) {
+        if self.fp_lazy {
+            self.lazy_fp_sigframes.push(fpsimd_va);
+        }
+    }
+
+    fn take_lazy_fp(&mut self) -> (bool, Vec<u64>) {
+        let lazy = self.fp_lazy;
+        self.fp_lazy = false;
+        (lazy, std::mem::take(&mut self.lazy_fp_sigframes))
     }
 
     pub(crate) fn alloc_child_slot(&self) -> Option<usize> {
@@ -4224,7 +4605,10 @@ pub(crate) fn execute_fork(
     };
     wait_pre_fork_unmaps_committed(proc, fork_unmap_seq);
     let inherited_flags = proc.shm.hdr().hdr_flags.load(Ordering::Acquire)
-        & (HDR_FLAG_NO_LOCAL_SYSCALLS | HDR_FLAG_TIME_NS_OFFSETS | HDR_FLAG_KERNEL_FUTEX);
+        & (HDR_FLAG_NO_LOCAL_SYSCALLS
+            | HDR_FLAG_TIME_NS_OFFSETS
+            | HDR_FLAG_KERNEL_FUTEX
+            | HDR_FLAG_READ_IMPLIES_EXEC);
     let child_proc = NativeProc::new_with_reservation(
         child_host_pid as i32,
         false,
@@ -5181,9 +5565,21 @@ fn map_plan_segments(
             .iter()
             .enumerate()
             .all(|(j, &(os, oe))| j == idx || oe <= seg_start || os >= seg_end);
-        let scan_seg = fast_flag != 0
-            && seg.host_file.is_some()
-            && (seg.is_interp || !has_interp || seg.filesz <= 4 * 1024 * 1024);
+        let is_exec = (seg.prot & libc::PROT_EXEC as u32) != 0;
+        let scan_seg = if is_exec
+            && fast_flag != 0
+            && let Some(ref f) = seg.host_file
+        {
+            if seg.is_interp || !has_interp {
+                true
+            } else if seg.filesz <= MAX_SVC_SCAN_SEG_BYTES {
+                exec_seg_has_patchable_svc(f.as_raw_fd(), seg.vaddr, seg.file_off, seg.filesz)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let (msg, backing) = if isolated_pages
             && !scan_seg
@@ -5608,7 +6004,40 @@ fn reply_exit_for_task(
     NativeExit::Exit
 }
 
-fn prepare_exit(cx: &mut Cx<'_>) -> (bool, u64, Vec<u64>) {
+/// Materializes lazy FP/NEON and `TPIDR_EL0` state from the native helper into `cpu` via
+/// `ACT_FETCH_FP` when `ptrace::stop` or `coredump` needs an exact full register snapshot.
+/// Caller must hold zero `RefCell` borrows across `cx.unlocked`.
+pub(crate) fn sync_lazy_fp(cx: &mut Cx<'_>, cpu: &mut Cpu) {
+    let Some((proc, slot_idx)) = ({
+        let nb = cx.task.native.borrow();
+        nb.as_ref()
+            .filter(|nt| nt.in_rpc && nt.fp_lazy)
+            .map(|nt| (Arc::clone(&nt.proc), nt.slot_idx))
+    }) else {
+        return;
+    };
+    let fetched = cx.unlocked(|| {
+        let slot = proc.shm.slot(slot_idx);
+        slot.write_simple_reply(ACT_FETCH_FP, 0, 0);
+        wake_guest_slot(slot);
+        wait_slot_req(&proc, slot_idx, None, None) == WaitResult::Ready
+            && slot.read_op() == RPC_FP_SYNCED
+    });
+    if fetched {
+        proc.shm.slot(slot_idx).load_fp_into_cpu(cpu.state_mut());
+    }
+    if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
+        nt.fp_lazy = false;
+        nt.lazy_fp_sigframes.clear();
+    }
+}
+
+fn prepare_exit(cx: &mut Cx<'_>, cpu: Option<&mut Cpu>) -> (bool, u64, Vec<u64>) {
+    if let Some(cpu) = cpu
+        && cx.t.group.borrow().core.is_some()
+    {
+        sync_lazy_fp(cx, cpu);
+    }
     let clear_tid = std::mem::take(&mut cx.t.clear_child_tid);
     let (head, _) = cx.task.robust_list.replace((0, 0));
     let mut robust_wakes = Vec::new();
@@ -5673,6 +6102,8 @@ fn reply_cpu_state(
     old_pstate: u64,
     force_full_restore: bool,
     is_sigreturn: bool,
+    fp_lazy: bool,
+    lazy_fp_sigframes: &[u64],
     inline_out: Option<&NativeInlineIo>,
     host_pid: i32,
 ) {
@@ -5691,13 +6122,27 @@ fn reply_cpu_state(
         {
             let _ = flush_inline_out_via_vm(host_pid, io);
         }
-        slot.store_cpu(cur);
-        let act = if is_sigreturn {
-            ACT_SIGRETURN
+        if !is_sigreturn && fp_lazy {
+            slot.store_gprs(cur);
+            let count = lazy_fp_sigframes.len().min(64);
+            let aux_u32 = DELIVER_SIG_KEEP_LIVE_FP | ((count as u32) << 8);
+            if count <= 4 {
+                let mut f = [0u64; 4];
+                f[..count].copy_from_slice(&lazy_fp_sigframes[..count]);
+                slot.write_reply(ACT_DELIVER_SIG, 0, aux_u32, f[0], f[1], f[2], f[3]);
+            } else {
+                slot.store_sigframe_vas(&lazy_fp_sigframes[..count]);
+                slot.write_reply(ACT_DELIVER_SIG, 0, aux_u32, 0, 0, 0, 0);
+            }
         } else {
-            ACT_DELIVER_SIG
-        };
-        slot.write_simple_reply(act, 0, 0);
+            slot.store_cpu(cur);
+            let act = if is_sigreturn {
+                ACT_SIGRETURN
+            } else {
+                ACT_DELIVER_SIG
+            };
+            slot.write_simple_reply(act, 0, 0);
+        }
     } else {
         slot.write_simple_reply(ACT_RESUME, cur.x[0], 0);
         if let Some(io) = inline_out
@@ -5765,7 +6210,7 @@ fn finish_deferred_reply(
         let flow = signal::deliver(&mut cx, cpu, false);
         force_full_restore = cx.task.trace.borrow().tracer.is_some();
         if let Flow::Exit = flow {
-            (exit_is_group, clear_tid_for_exit, robust_wakes) = prepare_exit(&mut cx);
+            (exit_is_group, clear_tid_for_exit, robust_wakes) = prepare_exit(&mut cx, Some(cpu));
         }
         flow
     });
@@ -5787,9 +6232,12 @@ fn finish_deferred_reply(
             &robust_wakes,
         ));
     }
-    if let Some(nt) = task.native.borrow_mut().as_mut() {
+    let (fp_lazy, lazy_fp_sigframes) = if let Some(nt) = task.native.borrow_mut().as_mut() {
         nt.in_rpc = false;
-    }
+        nt.take_lazy_fp()
+    } else {
+        (false, Vec::new())
+    };
     reply_cpu_state(
         proc.shm.slot(slot_idx),
         cpu.state(),
@@ -5798,6 +6246,8 @@ fn finish_deferred_reply(
         old_pstate,
         force_full_restore,
         false,
+        fp_lazy,
+        &lazy_fp_sigframes,
         None,
         proc.host_pid(),
     );
@@ -6220,7 +6670,7 @@ fn handle_pending_clone_thread(
             cx.task.frozen.set(false);
         }
         if cx.task.killed.get() || r.is_err() {
-            (is_group_exit, clear_tid, robust_wakes) = prepare_exit(&mut cx);
+            (is_group_exit, clear_tid, robust_wakes) = prepare_exit(&mut cx, None);
         }
         r
     };
@@ -6315,7 +6765,7 @@ fn handle_fast_native_rpc_panic(
         );
         let mut state = task.state.borrow_mut();
         let mut cx = Cx::new(shared, k, task, &mut state);
-        prepare_exit(&mut cx)
+        prepare_exit(&mut cx, None)
     };
     if let Some(nt) = task.native.borrow_mut().as_mut() {
         nt.in_rpc = true;
@@ -6522,8 +6972,9 @@ pub(crate) fn run_loop(
             old_sp,
             old_pstate,
             inline_hint,
+            loaded_fp_lazy,
         ) = {
-            slot.load_into_cpu(cpu.state_mut());
+            let fp_lazy = slot.load_into_cpu(cpu.state_mut());
             let hint = inline_path_buf.map(|(buf, len)| (args[1], buf, len));
             (
                 args[0],
@@ -6535,6 +6986,7 @@ pub(crate) fn run_loop(
                 slot.read_sp(),
                 crate::ptrace::pstate_of(cpu.state()),
                 hint,
+                fp_lazy,
             )
         };
         let fault_addr = arg0;
@@ -6567,6 +7019,8 @@ pub(crate) fn run_loop(
             let _unmap_commit = unmap_seq.map(|seq| UnmapCommitGuard::new(&proc, seq));
             if let Some(nt) = task.native.borrow_mut().as_mut() {
                 nt.in_rpc = true;
+                nt.fp_lazy = loaded_fp_lazy;
+                nt.lazy_fp_sigframes.clear();
             }
             let mut state = task.state.borrow_mut();
             proc.drain_deferred_maps(&mut state.mm.borrow_mut());
@@ -6727,7 +7181,8 @@ pub(crate) fn run_loop(
                 fast.refresh(shared, cx.task, cx.t);
             }
             if let Flow::Exit = flow {
-                (exit_is_group, clear_tid_for_exit, robust_wakes) = prepare_exit(&mut cx);
+                (exit_is_group, clear_tid_for_exit, robust_wakes) =
+                    prepare_exit(&mut cx, Some(cpu));
             }
             flow
         });
@@ -6848,6 +7303,11 @@ pub(crate) fn run_loop(
                     }
                     None => {
                         let is_sigreturn = op == RPC_SYSCALL && nr == SYS_RT_SIGRETURN;
+                        let (fp_lazy, lazy_fp_sigframes) = task
+                            .native
+                            .borrow_mut()
+                            .as_mut()
+                            .map_or((false, Vec::new()), NativeThread::take_lazy_fp);
                         let mut io_borrow = task.native_inline_io.borrow_mut();
                         reply_cpu_state(
                             proc.shm.slot(slot_idx),
@@ -6857,6 +7317,8 @@ pub(crate) fn run_loop(
                             old_pstate,
                             force_full_restore,
                             is_sigreturn,
+                            fp_lazy,
+                            &lazy_fp_sigframes,
                             io_borrow.as_deref(),
                             proc.host_pid(),
                         );
@@ -9140,6 +9602,233 @@ VmFlags: rd wr mr mw me ac\n";
             .unwrap_err(),
             Errno::EAGAIN
         );
+    }
+
+    /// Builds a minimal valid ELF64 LE AArch64 image containing a single `SHT_PROGBITS |
+    /// SHF_EXECINSTR` section filled with `insns` starting at file offset 0x100.
+    fn build_minimal_aarch64_elf(insns: &[u32]) -> Vec<u8> {
+        let code_off = 0x100usize;
+        let code_size = insns.len() * 4;
+        let sh_off = (code_off + code_size + 7) & !7;
+        let total = sh_off + 2 * 64;
+        let mut img = vec![0u8; total];
+
+        // ELF64 LE AArch64 header
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        img[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes()); // e_shoff
+        img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        img[60..62].copy_from_slice(&2u16.to_le_bytes()); // e_shnum (NULL + .text)
+
+        for (i, &w) in insns.iter().enumerate() {
+            let p = code_off + i * 4;
+            img[p..p + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Section 1: SHT_PROGBITS (1), SHF_ALLOC | SHF_EXECINSTR (6)
+        let s1 = sh_off + 64;
+        img[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes());
+        img[s1 + 8..s1 + 16].copy_from_slice(&6u64.to_le_bytes());
+        img[s1 + 24..s1 + 32].copy_from_slice(&(code_off as u64).to_le_bytes());
+        img[s1 + 32..s1 + 40].copy_from_slice(&(code_size as u64).to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn svc_scan_cache_detects_patchable_svc_respects_skips_and_epoch() {
+        const INSN_NOP: u32 = 0xd503_201f;
+        const INSN_RET: u32 = 0xd65f_03c0;
+        const MOV_X8_GETPID: u32 = 0xd280_0008 | (172 << 5);
+        const MOV_X8_EXIT_GROUP: u32 = 0xd280_0008 | (94 << 5);
+        const MOV_W8_MUNMAP: u32 = 0x5280_0008 | (215 << 5);
+
+        let dir = TempDir::new("appine-svc-scan-cache");
+        let cache = Mutex::new(SvcScanCache::new(2));
+        let epoch = AtomicU64::new(1);
+
+        // 1. Dynamically linked main with zero svc #0 -> cached as false (no-svc).
+        let p_clean = dir.join("clean");
+        let img_clean = build_minimal_aarch64_elf(&[INSN_NOP, INSN_RET]);
+        std::fs::write(&p_clean, &img_clean).unwrap();
+        let f_clean = std::fs::File::open(&p_clean).unwrap();
+        assert!(!exec_seg_has_patchable_svc_in(
+            &cache,
+            &epoch,
+            f_clean.as_raw_fd(),
+            0,
+            0,
+            img_clean.len() as u64
+        ));
+        assert_eq!(lock_unpoison(&cache).stats(), (0, 1, 1));
+        // Second call hits cache without re-scanning.
+        assert!(!exec_seg_has_patchable_svc_in(
+            &cache,
+            &epoch,
+            f_clean.as_raw_fd(),
+            0,
+            0,
+            img_clean.len() as u64
+        ));
+        assert_eq!(lock_unpoison(&cache).stats(), (1, 1, 1));
+
+        // 2. Binary with ONLY skipped svc #0 (exit_group / munmap) -> false.
+        let p_skip = dir.join("skip_only");
+        let img_skip = build_minimal_aarch64_elf(&[
+            MOV_X8_EXIT_GROUP,
+            INSN_SVC0,
+            MOV_W8_MUNMAP,
+            INSN_SVC0,
+            INSN_RET,
+        ]);
+        std::fs::write(&p_skip, &img_skip).unwrap();
+        let f_skip = std::fs::File::open(&p_skip).unwrap();
+        assert!(!exec_seg_has_patchable_svc_in(
+            &cache,
+            &epoch,
+            f_skip.as_raw_fd(),
+            0,
+            0,
+            img_skip.len() as u64
+        ));
+
+        // 3. Binary with a patchable svc #0 (getpid) -> true, and evicts LRU under cap=2.
+        let p_svc = dir.join("has_svc");
+        let img_svc = build_minimal_aarch64_elf(&[INSN_NOP, MOV_X8_GETPID, INSN_SVC0, INSN_RET]);
+        std::fs::write(&p_svc, &img_svc).unwrap();
+        let f_svc = std::fs::File::open(&p_svc).unwrap();
+        assert!(exec_seg_has_patchable_svc_in(
+            &cache,
+            &epoch,
+            f_svc.as_raw_fd(),
+            0,
+            0,
+            img_svc.len() as u64
+        ));
+        assert_eq!(lock_unpoison(&cache).stats().2, 2);
+
+        // 4. Epoch bump invalidates prior cached entries so an overwritten binary re-scans.
+        epoch.fetch_add(1, Ordering::AcqRel);
+        std::fs::write(&p_clean, &img_svc).unwrap();
+        let f_clean2 = std::fs::File::open(&p_clean).unwrap();
+        assert!(exec_seg_has_patchable_svc_in(
+            &cache,
+            &epoch,
+            f_clean2.as_raw_fd(),
+            0,
+            0,
+            img_svc.len() as u64
+        ));
+    }
+
+    #[test]
+    fn lazy_fp_slot_roundtrip_and_deliver_sig_frame_encoding() {
+        let shm = ShmMapping::create().expect("create shm");
+        let slot = shm.slot(0);
+        let mmu = appine_engine::Mmu::new();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let mut src_cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. REGS_VALID_GPRS loads GPRs/SP/PC/PSTATE without overwriting CpuState FP/TPIDR.
+        let st = cpu.state_mut();
+        st.tpidr_el0 = 0xaaaa_bbbb_cccc_dddd;
+        st.fpcr = 1 << 22;
+        st.fpsr = 1 << 4;
+        st.v[0] = [0x1111, 0x2222];
+
+        let src = src_cpu.state_mut();
+        src.x[0] = 42;
+        src.x[8] = 63;
+        src.sp = 0x3f_ef00_0000;
+        src.pc = 0x40_0000;
+        slot.store_gprs(src);
+
+        assert!(slot.load_into_cpu(st));
+        assert_eq!(st.x[0], 42);
+        assert_eq!(st.x[8], 63);
+        assert_eq!(st.sp, 0x3f_ef00_0000);
+        assert_eq!(st.pc, 0x40_0000);
+        assert_eq!(st.tpidr_el0, 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(st.fpcr, 1 << 22);
+        assert_eq!(st.v[0], [0x1111, 0x2222]);
+
+        // 2. load_fp_into_cpu materializes TPIDR/FPCR/FPSR/v0..v31 after ACT_FETCH_FP.
+        src.tpidr_el0 = 0x1234_5678;
+        src.fpcr = 1 << 24;
+        src.fpsr = 0x1f;
+        src.v[31] = [0xdead, 0xbeef];
+        slot.store_cpu(src);
+        assert!(!slot.load_into_cpu(st));
+        assert_eq!(st.tpidr_el0, 0x1234_5678);
+        assert_eq!(st.fpcr, 1 << 24);
+        assert_eq!(st.fpsr, 0x1f);
+        assert_eq!(st.v[31], [0xdead, 0xbeef]);
+
+        // 3. reply_cpu_state encodes <= 4 lazy-FP sigframes in aux0..aux3 and > 4 in slot->v.
+        let old_pc = src.pc;
+        let old_sp = src.sp;
+        let old_pstate = crate::ptrace::pstate_of(src);
+        src.pc = 0x50_0000;
+        reply_cpu_state(
+            slot,
+            src,
+            old_pc,
+            old_sp,
+            old_pstate,
+            false,
+            false,
+            true,
+            &[0x1000_0000, 0x2000_0000],
+            None,
+            0,
+        );
+        unsafe {
+            assert_eq!(
+                std::ptr::addr_of!((*slot.ptr).action).read(),
+                ACT_DELIVER_SIG
+            );
+            assert_eq!(
+                std::ptr::addr_of!((*slot.ptr).aux_u32).read(),
+                DELIVER_SIG_KEEP_LIVE_FP | (2 << 8)
+            );
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).aux0).read(), 0x1000_0000);
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).aux1).read(), 0x2000_0000);
+        }
+
+        let six_frames = [
+            0x1000_0000u64,
+            0x2000_0000,
+            0x3000_0000,
+            0x4000_0000,
+            0x5000_0000,
+            0x6000_0000,
+        ];
+        reply_cpu_state(
+            slot,
+            src,
+            old_pc,
+            old_sp,
+            old_pstate,
+            false,
+            false,
+            true,
+            &six_frames,
+            None,
+            0,
+        );
+        unsafe {
+            assert_eq!(
+                std::ptr::addr_of!((*slot.ptr).aux_u32).read(),
+                DELIVER_SIG_KEEP_LIVE_FP | (6 << 8)
+            );
+            let v = std::ptr::addr_of!((*slot.ptr).v).read();
+            assert_eq!(&v[..6], &six_frames);
+        }
     }
 
     #[test]

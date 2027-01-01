@@ -127,6 +127,44 @@ exit_thread_releasing_slot:
     b    1b
 .size exit_thread_releasing_slot, . - exit_thread_releasing_slot
 
+/* save_live_fp_state(struct GuestStartRegs *regs):
+ * Lazily captures live hardware TPIDR_EL0, FPCR, FPSR, and NEON q0..q31 into `regs` on slow
+ * paths (signals, clone/fork, ptrace, coredump, stack-unmapping munmap). Compiled into a
+ * dedicated FP/SIMD section so guest.c can compile with -mgeneral-regs-only under Clang/GCC. */
+.arch_extension fp
+.arch_extension simd
+.global save_live_fp_state
+.hidden save_live_fp_state
+.type save_live_fp_state, %function
+save_live_fp_state:
+    mrs  x1, tpidr_el0
+    str  x1, [x0, #272]             /* regs->tpidr */
+    mrs  x1, fpcr
+    str  w1, [x0, #280]             /* regs->fpcr */
+    mrs  x1, fpsr
+    str  w1, [x0, #284]             /* regs->fpsr */
+    add  x2, x0, #288               /* regs->v */
+    stp  q0,  q1,  [x2, #0]
+    stp  q2,  q3,  [x2, #32]
+    stp  q4,  q5,  [x2, #64]
+    stp  q6,  q7,  [x2, #96]
+    stp  q8,  q9,  [x2, #128]
+    stp  q10, q11, [x2, #160]
+    stp  q12, q13, [x2, #192]
+    stp  q14, q15, [x2, #224]
+    stp  q16, q17, [x2, #256]
+    stp  q18, q19, [x2, #288]
+    stp  q20, q21, [x2, #320]
+    stp  q22, q23, [x2, #352]
+    stp  q24, q25, [x2, #384]
+    stp  q26, q27, [x2, #416]
+    stp  q28, q29, [x2, #448]
+    stp  q30, q31, [x2, #480]
+    ret
+.size save_live_fp_state, . - save_live_fp_state
+.arch_extension nosimd
+.arch_extension nofp
+
 /* host_sigreturn_frame(const void *rt_sigframe, uint64_t tpidr):
  * Restores TPIDR_EL0, points SP at a 16-byte-aligned Linux AArch64 rt_sigframe on the host
  * altstack, and executes SYS_rt_sigreturn(139) so the host kernel atomically restores ALL 31
@@ -591,7 +629,10 @@ native_fast_svc_entry:
     str  x4,  [x17, #248]            /* frame->regs.sp */
     str  x30, [x17, #800]            /* frame->stub_ret_lr */
 
-    /* Save NZCV (+ PSTATE.DIT bit 24 when supported), TPIDR_EL0, FPCR, FPSR */
+    /* Save NZCV (+ PSTATE.DIT bit 24 when supported).
+     * TPIDR_EL0, FPCR, FPSR, and NEON q0..q31 are NOT saved or restored on the normal Fast-SVC
+     * path because guest.c is compiled with -mgeneral-regs-only; slow paths that require a full
+     * snapshot lazily call save_live_fp_state(). */
     mrs  x0, nzcv
     adrp x1, g_has_dit
     add  x1, x1, :lo12:g_has_dit
@@ -602,12 +643,6 @@ native_fast_svc_entry:
     orr  x0, x0, x1
 .Lfast_no_dit:
     str  x0, [x17, #264]             /* frame->regs.pstate */
-    mrs  x0, tpidr_el0
-    str  x0, [x17, #272]             /* frame->regs.tpidr */
-    mrs  x0, fpcr
-    str  w0, [x17, #280]
-    mrs  x0, fpsr
-    str  w0, [x17, #284]
 
     /* Switch SP to top of host altstack (tctx + 256 KiB - 16) */
     add  x4,  x16, #0x40, lsl #12
@@ -617,30 +652,12 @@ native_fast_svc_entry:
     adrp x0, g_has_sme
     add  x0, x0, :lo12:g_has_sme
     ldr  w0, [x0]
-    cbz  w0, .Lfast_save_neon
+    cbz  w0, .Lfast_call_c
     .inst 0xd53b4240                 /* mrs x0, svcr */
-    tbz  x0, #0, .Lfast_save_neon
+    tbz  x0, #0, .Lfast_call_c
     .inst 0xd503427f                 /* smstop sm (preserves ZA, clears SM per Linux ABI) */
 
-.Lfast_save_neon:
-    add  x2, x17, #288
-    stp  q0,  q1,  [x2, #0]
-    stp  q2,  q3,  [x2, #32]
-    stp  q4,  q5,  [x2, #64]
-    stp  q6,  q7,  [x2, #96]
-    stp  q8,  q9,  [x2, #128]
-    stp  q10, q11, [x2, #160]
-    stp  q12, q13, [x2, #192]
-    stp  q14, q15, [x2, #224]
-    stp  q16, q17, [x2, #256]
-    stp  q18, q19, [x2, #288]
-    stp  q20, q21, [x2, #320]
-    stp  q22, q23, [x2, #352]
-    stp  q24, q25, [x2, #384]
-    stp  q26, q27, [x2, #416]
-    stp  q28, q29, [x2, #448]
-    stp  q30, q31, [x2, #480]
-
+.Lfast_call_c:
     /* Save x17 (&tctx->fast_frame) in callee-saved x19 across C call */
     mov  x19, x17
     mov  x0, x16
@@ -655,32 +672,8 @@ native_fast_svc_entry:
     bl   jump_guest_regs
 
 .Lfast_ret_normal:
-    /* Restore NEON, FPCR, FPSR, TPIDR_EL0, NZCV from frame (x19 -> x17) */
+    /* Restore NZCV from frame (x19 -> x17); NEON, FPCR, FPSR, and TPIDR_EL0 stayed live. */
     mov  x17, x19
-    add  x2, x17, #288
-    ldp  q0,  q1,  [x2, #0]
-    ldp  q2,  q3,  [x2, #32]
-    ldp  q4,  q5,  [x2, #64]
-    ldp  q6,  q7,  [x2, #96]
-    ldp  q8,  q9,  [x2, #128]
-    ldp  q10, q11, [x2, #160]
-    ldp  q12, q13, [x2, #192]
-    ldp  q14, q15, [x2, #224]
-    ldp  q16, q17, [x2, #256]
-    ldp  q18, q19, [x2, #288]
-    ldp  q20, q21, [x2, #320]
-    ldp  q22, q23, [x2, #352]
-    ldp  q24, q25, [x2, #384]
-    ldp  q26, q27, [x2, #416]
-    ldp  q28, q29, [x2, #448]
-    ldp  q30, q31, [x2, #480]
-
-    ldr  x1, [x17, #272]
-    msr  tpidr_el0, x1
-    ldr  w1, [x17, #280]
-    msr  fpcr, x1
-    ldr  w1, [x17, #284]
-    msr  fpsr, x1
     ldr  x1, [x17, #264]
     and  x1, x1, #0xf0000000
     msr  nzcv, x1

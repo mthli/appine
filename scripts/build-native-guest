@@ -116,6 +116,7 @@ trap 'rm -f "$tmp"' EXIT INT TERM
 
 "$cc" \
     -O2 \
+    -mgeneral-regs-only \
     -nostdlib \
     -ffreestanding \
     -fno-builtin \

@@ -184,6 +184,7 @@ abstract class BuildNativeGuestTask : DefaultTask() {
             commandLine(
                 clangCmd + listOf(
                     "-O2",
+                    "-mgeneral-regs-only",
                     "-nostdlib",
                     "-ffreestanding",
                     "-fno-builtin",
