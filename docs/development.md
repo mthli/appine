@@ -199,15 +199,16 @@ scripts/dev sh -c 'cargo build --release -p appine-run -p appine-bench &&
 
 ### PRoot comparison benchmark
 
-`scripts/bench-proot` reproduces the native vs. Appine (Tier 1 / Tier 2) vs.
-PRoot 5.4.0 comparison reported in [proot-benchmark.md](proot-benchmark.md). It
-requires a release `appine-run` binary and the `appine-difftest:latest` Docker
-image (built by `scripts/difftest`).
+`scripts/bench-proot` reproduces the native vs. Appine (Tier 1 / Tier 2 / Tier 3)
+vs. PRoot 5.4.0 comparison reported in [proot-benchmark.md](proot-benchmark.md).
+It requires a release `appine-run` binary and the `appine-difftest:latest`
+Docker image (built by `scripts/difftest`); passing `--tier3` also builds
+`libappine_native_guest.so` automatically if needed.
 
 ```sh
-scripts/bench-proot --tier2                # full Tier 1 + Tier 2 suite; JSON in target/proot-bench/results.json
-scripts/bench-proot --tier2 --quick        # shorter run
-scripts/bench-proot --tier2 --only developer # one benchmark group
+scripts/bench-proot --tier2 --tier3 # full Tier 1 + Tier 2 + Tier 3 suite; JSON in target/proot-bench/results.json
+scripts/bench-proot --tier2 --tier3 --quick # shorter run
+scripts/bench-proot --tier2 --tier3 --only developer # one benchmark group
 ```
 
 ### Tracing and profiling

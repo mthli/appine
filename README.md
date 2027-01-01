@@ -77,39 +77,53 @@ filesystems, and namespaces.
 
 ## Performance
 
-Running both the CPU engine and kernel in-process creates a clear trade-off
-against native ARM64 Linux and `ptrace`-based tools such as PRoot:
-compute-heavy workloads pay for translated memory checks, while syscalls,
-process spawning, and filesystem-heavy commands stay close to native speed
-because they avoid kernel-boundary and `ptrace` round trips.
+Appine offers three execution modes in **Settings**, letting you trade off
+in-process translation against native CPU execution while keeping the same
+user-space Linux kernel:
+
+- **Tier 1 (default)** translates ARM64 code in-process with a software TLB and
+  works on both 4 KiB and 16 KiB Android devices.
+- **Tier 2 (Direct Arena, 4 KiB-page devices)** mirrors guest memory into a
+  reserved host address window, cutting build and compute times by ~15–33%
+  without spawning extra host processes.
+- **Tier 3 (Native execution, 4 KiB and 16 KiB devices)** runs heavier binaries
+  natively on the ARM64 CPU inside sandboxed (`seccomp-bpf`) helper processes
+  while keeping lightweight shells and coreutils in Tier 1, bringing compute
+  and C/C++ builds close to native speed while keeping Appine's advantage on
+  shell spawning and filesystem-heavy commands.
 
 Values below are relative to native ARM64 Linux (`1.0×`, lower is faster) in a
-warm session on an 8-core ARM64 Linux VM (`scripts/bench-proot --tier2`, release
-build):
+warm session on an 8-core ARM64 Linux VM (`scripts/bench-proot --tier2 --tier3`,
+release build):
 
-| Workload | Appine (Tier 1) | Appine (Tier 2) | PRoot (`seccomp`, `-l`) |
-|---|---:|---:|---:|
-| `gcc -O2` (`-j4`, 15 C files) | 2.8× | 2.1× | 1.0× |
-| `go build` (cold build) | 2.7× | 2.0× | fails\* |
-| `node` compute (V8 JIT) | 2.0× | 1.7× | 1.2× |
-| `gzip` (16 MiB) | 1.7× | 1.4× | 1.0× |
-| `tar` + `cp -r` + `rm -rf` (1,023 files) | 2.5× | 2.5× | 24.1× |
-| `git status` (1,023-file repo) | 1.7× | 1.7× | 23.3× |
-| `find /usr -type f` | 1.2× | 1.2× | 36.2× |
-| Shell spawning (`100× /bin/true`) | 1.5× | 1.4× | 3.9× |
+| Workload | Appine (Tier 1) | Appine (Tier 2) | Appine (Tier 3) | PRoot (`seccomp`, `-l`) |
+|---|---:|---:|---:|---:|
+| `gcc -O2` (`-j4`, 15 C files) | 2.8× | 2.1× | 1.0× | 1.0× |
+| `go build` (cold build) | 2.6× | 2.0× | 2.1× | fails\* |
+| `node` compute (V8 JIT) | 1.9× | 1.7× | 1.1× | 1.1× |
+| `python3` sieve + JSON | 3.0× | 2.5× | 1.2× | 1.6× |
+| `gzip` (16 MiB) | 1.7× | 1.4× | 1.7×† | 1.0× |
+| `tar` + `cp -r` + `rm -rf` (1,023 files) | 2.5× | 2.4× | 2.5× | 25.8× |
+| `git status` (1,023-file repo) | 1.8× | 1.9× | 3.7× | 22.4× |
+| `find /usr -type f` | 1.1× | 1.2× | 1.2× | 37.9× |
+| Shell spawning (`100× /bin/true`) | 1.5× | 1.4× | 1.5× | 3.9× |
 
-Tier 1 (default) uses a software TLB and works on both 4 KiB and 16 KiB Android
-devices. Tier 2 (Direct Arena, selectable in **Settings** on 4 KiB-page devices)
-mirrors guest memory into a reserved host address window, cutting build and
-compute times by ~15–33% (`gcc`, `go build`, `node`, `gzip`, `sqlite`, `lua`)
-while matching or beating Tier 1 on shell spawning and filesystem workloads.
+On Tier 3, `gcc`, `lua`, `python3`, `node`, `sqlite`, and `java` run at
+1.0–1.4× native speed, while shell pipelines, `find`, and `tar`/`cp`/`rm` stay
+at Tier 1 speed because Tier 3's default `auto` policy keeps short-lived shells
+and BusyBox utilities in-process (on Alpine, `gzip` is BusyBox, so it runs on
+Tier 1 by default; forcing native execution gives `1.2×`, †). Short-lived
+native commands such as `git status` pay a few milliseconds of helper-process
+startup (`9.3 ms` vs `4.5 ms` on Tier 1), still ~6× faster than PRoot (`56.3 ms`).
 
 PRoot is run with `seccomp` acceleration enabled and `-l` (`--link2symlink`),
 matching Android usage where hard links are restricted. Because Appine runs as
 a persistent app process on Android, warm in-session times reflect interactive
-use; cold CLI startup adds ~15–19 ms to open the store. On narrower mobile
-cores, translation overhead is slightly higher, while Android's `link2symlink`,
-SELinux, and phantom process limits affect PRoot more heavily. See the
+use; cold CLI startup adds ~15–17 ms to open the store. On narrower mobile
+cores, Tier 1/2 translation overhead is slightly higher while Tier 3 avoids
+translation altogether (and bounds its helper pool to stay well under Android's
+phantom process limit); Android's `link2symlink`, SELinux, and phantom process
+limits affect PRoot more heavily. See the
 [PRoot benchmark report](docs/proot-benchmark.md) for methodology, full
 results, and the `go build` failure note (\*).
 
