@@ -1066,6 +1066,10 @@ fn mode_for_envp(envp: &[Vec<u8>]) -> NativeMode {
     )
 }
 
+fn path_basename(path: &[u8]) -> &[u8] {
+    path.rsplit(|&b| b == b'/').next().unwrap_or(path)
+}
+
 /// Binary translators (Valgrind tools, QEMU user-mode) inspect `/proc/self/maps` strictly and
 /// decode raw instructions from client ELF mappings (`ld-linux`, `libc.so`) in their own JIT.
 /// Rewriting `svc #0` into branches to helper-created Fast-SVC islands (`b <island> -> br x17`
@@ -1078,7 +1082,7 @@ fn is_binary_translator_exe(exe_path: &[u8]) -> bool {
     {
         return true;
     }
-    let base = exe_path.rsplit(|&b| b == b'/').next().unwrap_or(exe_path);
+    let base = path_basename(exe_path);
     const TRANSLATOR_PREFIXES: &[&[u8]] = &[
         b"memcheck-",
         b"helgrind-",
@@ -1139,231 +1143,375 @@ fn zygote_enabled(envp: &[Vec<u8>]) -> bool {
     )
 }
 
-/// In `APPINE_NATIVE_EXEC=auto`, keep tiny shells, short-lived coreutils, and background
-/// init/container/session plumbing daemons in DBT so the `APPINE_NATIVE_MAX_PROCS` helper pool is
-/// reserved for compilers, language runtimes, benchmarks, and Wayland/Vulkan/GUI applications.
-fn is_auto_eligible(exe_path: &[u8]) -> bool {
-    let base = exe_path.rsplit(|&b| b == b'/').next().unwrap_or(exe_path);
-    if base.is_empty() {
-        return false;
+/// Maximum steady-state `APPINE_NATIVE_MAX_PROCS` cap treated as a constrained helper pool
+/// (matches Android's stock `max_phantom_processes = 32` budget where `ANDROID_PHANTOM_MAX_NATIVE_PROCS = 16`).
+/// When `cap == 0` (unlimited) or `cap > CONSTRAINED_POOL_MAX_PROCS` (e.g. non-Android Linux,
+/// Android < 12, or Android 12+ with Phantom Process Killer disabled), [`CONSTRAINED_ONLY_DBT_EXACT`]
+/// services are admitted to Tier 3 natively instead of being held back in DBT.
+const CONSTRAINED_POOL_MAX_PROCS: usize = 32;
+
+const fn is_constrained_proc_cap(cap: usize) -> bool {
+    cap != 0 && cap <= CONSTRAINED_POOL_MAX_PROCS
+}
+
+/// Classification of an executable under `APPINE_NATIVE_EXEC=auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoExecClass {
+    /// Always stay in Tier 1 DBT: short-lived shells, coreutils, exec-chain wrappers, and idle
+    /// system/desktop/container plumbing daemons whose helper spawn or ~1.3 MiB per-process SHM
+    /// footprint outweighs native execution.
+    AlwaysDbt,
+    /// Stay in Tier 1 DBT only when the native helper pool is constrained (`cap != 0 && cap <= 32`);
+    /// otherwise run natively for CPU-intensive or latency-sensitive work (audio DSP, container
+    /// image pulls/unpacking, SSH/SFTP encryption).
+    ConstrainedOnlyDbt,
+    /// Eligible for Tier 3 native execution whenever a helper slot is available.
+    Native,
+}
+
+impl AutoExecClass {
+    const fn permits_native(self, cap: usize) -> bool {
+        match self {
+            Self::AlwaysDbt => false,
+            Self::ConstrainedOnlyDbt => !is_constrained_proc_cap(cap),
+            Self::Native => true,
+        }
     }
-    const LIGHTWEIGHT: &[&[u8]] = &[
-        // Shells and multi-call shell binaries
-        b"sh",
-        b"dash",
-        b"ash",
-        b"bash",
-        b"zsh",
-        b"fish",
-        b"csh",
-        b"tcsh",
-        b"ksh",
-        b"busybox",
-        b"toybox",
-        // Trivial coreutils, text/file filters, and short-lived procps/util-linux commands
-        b"env",
-        b"true",
-        b"false",
-        b"echo",
-        b"printf",
-        b"cat",
-        b"ls",
-        b"dir",
-        b"vdir",
-        b"mkdir",
-        b"rm",
-        b"rmdir",
-        b"cp",
-        b"mv",
-        b"chmod",
-        b"chown",
-        b"chgrp",
-        b"ln",
-        b"touch",
-        b"mktemp",
-        b"install",
-        b"sync",
-        b"dd",
-        b"stat",
-        b"readlink",
-        b"realpath",
-        b"dirname",
-        b"basename",
-        b"sed",
-        b"awk",
-        b"mawk",
-        b"gawk",
-        b"grep",
-        b"egrep",
-        b"fgrep",
-        b"cut",
-        b"tr",
-        b"head",
-        b"tail",
-        b"wc",
-        b"sort",
-        b"uniq",
-        b"tee",
-        b"xargs",
-        b"find",
-        b"diff",
-        b"cmp",
-        b"comm",
-        b"paste",
-        b"join",
-        b"fold",
-        b"fmt",
-        b"nl",
-        b"od",
-        b"hexdump",
-        b"xxd",
-        b"test",
-        b"[",
-        b"expr",
-        b"seq",
-        b"yes",
-        b"date",
-        b"sleep",
-        b"timeout",
-        b"watch",
-        b"nice",
-        b"nohup",
-        b"setsid",
-        b"flock",
-        b"id",
-        b"whoami",
-        b"groups",
-        b"uname",
-        b"hostname",
-        b"nproc",
-        b"pwd",
-        b"tty",
-        b"stty",
-        b"clear",
-        b"tput",
-        b"reset",
-        b"ps",
-        b"pgrep",
-        b"pkill",
-        b"kill",
-        b"killall",
-        b"pidof",
-        b"which",
-        b"whereis",
-        b"getent",
-        b"mount",
-        b"umount",
-        b"mountpoint",
-        b"ip",
-        b"ss",
-        b"chroot",
-        b"nsenter",
-        b"unshare",
-        // Init, login/auth wrappers, and system/container plumbing daemons
-        b"init",
-        b"openrc",
-        b"openrc-init",
-        b"openrc-run",
-        b"openrc-shutdown",
-        b"supervise-daemon",
-        b"start-stop-daemon",
-        b"rc-service",
-        b"rc-status",
-        b"agetty",
-        b"getty",
-        b"login",
-        b"su",
-        b"sudo",
-        b"doas",
-        b"runuser",
-        b"dbus-daemon",
-        b"dbus-launch",
-        b"dbus-run-session",
-        b"dbus-broker",
-        b"dbus-broker-launch",
-        b"systemd",
-        b"udevd",
-        b"syslogd",
-        b"klogd",
-        b"udhcpc",
-        b"cron",
-        b"crond",
-        b"sshd",
-        b"sftp-server",
-        b"ssh-agent",
-        b"gpg-agent",
-        b"docker",
-        b"dockerd",
-        b"docker-init",
-        b"docker-proxy",
-        b"containerd",
-        b"runc",
-        b"crun",
-        b"conmon",
-        b"podman",
-        b"bwrap",
-        // Idle desktop session, portal, accessibility, and audio plumbing daemons
-        b"dconf-service",
-        b"gvfsd",
-        b"pipewire",
-        b"pipewire-pulse",
-        b"wireplumber",
-        b"pulseaudio",
-        b"xdg-desktop-portal",
-        b"xdg-document-portal",
-        b"xdg-permission-store",
-        b"at-spi-bus-launcher",
-        b"at-spi2-registryd",
-        b"startplasma-wayland",
-        b"plasma_session",
-        b"kwin_wayland_wrapper",
-        b"kded5",
-        b"kded6",
-        b"ksmserver",
-        b"kglobalacceld",
-        b"kactivitymanagerd",
-        b"ksecretd",
-        b"kwalletd5",
-        b"kwalletd6",
-        b"kscreen_backend_launcher",
-        b"kaccess",
-        b"kclockd",
-        b"org_kde_powerdevil",
-        b"gmenudbusmenuproxy",
-        b"xembedsniproxy",
-        b"ksystemstats",
-        b"kiod5",
-        b"kiod6",
-        b"kioworker",
-        b"baloo_file",
-        b"baloo_file_extractor",
-        b"polkit-kde-authentication-agent-1",
-        b"polkitd",
-        b"udisksd",
-        b"geoclue",
-        b"fusermount3",
-    ];
-    if LIGHTWEIGHT.contains(&base) {
-        return false;
+}
+
+/// Strictly byte-sorted basenames always kept in Tier 1 DBT under `APPINE_NATIVE_EXEC=auto`.
+const ALWAYS_DBT_EXACT: &[&[u8]] = &[
+    b"DiscoverNotifier",
+    b"[",
+    b"aardvark-dns",
+    b"accounts-daemon",
+    b"agetty",
+    b"ash",
+    b"avahi-daemon",
+    b"awk",
+    b"baloo_file",
+    b"baloo_file_extractor",
+    b"basename",
+    b"bash",
+    b"busybox",
+    b"bwrap",
+    b"cat",
+    b"catatonit",
+    b"chgrp",
+    b"chmod",
+    b"chown",
+    b"chroot",
+    b"chrt",
+    b"clear",
+    b"cmp",
+    b"colord",
+    b"comm",
+    b"conmon",
+    b"coreutils",
+    b"cp",
+    b"cron",
+    b"crond",
+    b"crun",
+    b"csh",
+    b"cut",
+    b"dash",
+    b"date",
+    b"dbus-broker",
+    b"dbus-broker-launch",
+    b"dbus-daemon",
+    b"dbus-launch",
+    b"dbus-run-session",
+    b"dbus-send",
+    b"dbus-update-activation-environment",
+    b"dconf-service",
+    b"dd",
+    b"df",
+    b"diff",
+    b"dir",
+    b"dirmngr",
+    b"dirname",
+    b"doas",
+    b"docker",
+    b"docker-init",
+    b"docker-proxy",
+    b"du",
+    b"dumb-init",
+    b"dunst",
+    b"echo",
+    b"egrep",
+    b"env",
+    b"evolution-addressbook-factory",
+    b"evolution-alarm-notify",
+    b"evolution-calendar-factory",
+    b"evolution-source-registry",
+    b"expr",
+    b"false",
+    b"fgrep",
+    b"find",
+    b"fish",
+    b"flatpak-portal",
+    b"flatpak-session-helper",
+    b"flock",
+    b"fmt",
+    b"fold",
+    b"free",
+    b"fuse-overlayfs",
+    b"fusermount",
+    b"fusermount3",
+    b"gawk",
+    b"gcr-ssh-agent",
+    b"geoclue",
+    b"getconf",
+    b"getent",
+    b"getopt",
+    b"getty",
+    b"gmenudbusmenuproxy",
+    b"gnome-keyring-daemon",
+    b"gosu",
+    b"gpg-agent",
+    b"grep",
+    b"groups",
+    b"gvfsd",
+    b"head",
+    b"hexdump",
+    b"hostname",
+    b"hypridle",
+    b"hyprpaper",
+    b"id",
+    b"init",
+    b"install",
+    b"ionice",
+    b"ip",
+    b"ip6tables",
+    b"iptables",
+    b"join",
+    b"journalctl",
+    b"kaccess",
+    b"kactivitymanagerd",
+    b"kbuildsycoca5",
+    b"kbuildsycoca6",
+    b"kclockd",
+    b"kconf_update",
+    b"kdeconnectd",
+    b"kded5",
+    b"kded6",
+    b"keyboxd",
+    b"kglobalacceld",
+    b"kill",
+    b"killall",
+    b"kiod5",
+    b"kiod6",
+    b"kioworker",
+    b"klogd",
+    b"kscreen_backend_launcher",
+    b"ksecretd",
+    b"ksh",
+    b"ksmserver",
+    b"ksystemstats",
+    b"kwallet-pam",
+    b"kwalletd5",
+    b"kwalletd6",
+    b"kwin_wayland_wrapper",
+    b"ln",
+    b"locale",
+    b"logger",
+    b"login",
+    b"loginctl",
+    b"ls",
+    b"lxqt-notificationd",
+    b"lxqt-policykit-agent",
+    b"lxqt-session",
+    b"mako",
+    b"mawk",
+    b"mkdir",
+    b"mkfifo",
+    b"mknod",
+    b"mksh",
+    b"mktemp",
+    b"mount",
+    b"mountpoint",
+    b"mv",
+    b"netavark",
+    b"newgidmap",
+    b"newuidmap",
+    b"nft",
+    b"nice",
+    b"nl",
+    b"nohup",
+    b"nproc",
+    b"nsenter",
+    b"od",
+    b"openrc",
+    b"org_kde_powerdevil",
+    b"passt",
+    b"pasta",
+    b"paste",
+    b"pgrep",
+    b"pidof",
+    b"pipewire-media-session",
+    b"pkg-config",
+    b"pkgconf",
+    b"pkill",
+    b"plasma-browser-integration-host",
+    b"plasma_session",
+    b"polkit-kde-authentication-agent-1",
+    b"polkitd",
+    b"power-profiles-daemon",
+    b"printenv",
+    b"printf",
+    b"ps",
+    b"pwd",
+    b"rc-service",
+    b"rc-status",
+    b"readlink",
+    b"realpath",
+    b"reset",
+    b"rm",
+    b"rmdir",
+    b"rootlesskit",
+    b"rtkit-daemon",
+    b"run-parts",
+    b"runc",
+    b"runsv",
+    b"runsvdir",
+    b"runuser",
+    b"s6-supervise",
+    b"s6-svscan",
+    b"scdaemon",
+    b"sed",
+    b"seq",
+    b"setpriv",
+    b"setsid",
+    b"sh",
+    b"sleep",
+    b"slirp4netns",
+    b"sort",
+    b"ss",
+    b"ssh-agent",
+    b"start-stop-daemon",
+    b"startplasma-wayland",
+    b"stat",
+    b"stdbuf",
+    b"stty",
+    b"su",
+    b"su-exec",
+    b"sudo",
+    b"supervise-daemon",
+    b"swaybg",
+    b"swayidle",
+    b"sync",
+    b"sysctl",
+    b"syslogd",
+    b"systemctl",
+    b"systemd",
+    b"tail",
+    b"taskset",
+    b"tcsh",
+    b"tee",
+    b"test",
+    b"timeout",
+    b"tini",
+    b"touch",
+    b"toybox",
+    b"tput",
+    b"tr",
+    b"true",
+    b"truncate",
+    b"tty",
+    b"udevd",
+    b"udhcpc",
+    b"udisksd",
+    b"umount",
+    b"uname",
+    b"uniq",
+    b"unlink",
+    b"unshare",
+    b"upowerd",
+    b"uptime",
+    b"vdir",
+    b"watch",
+    b"wc",
+    b"whereis",
+    b"which",
+    b"whoami",
+    b"wireplumber",
+    b"wl-copy",
+    b"wl-paste",
+    b"xargs",
+    b"xclip",
+    b"xdg-dbus-proxy",
+    b"xdg-desktop-portal",
+    b"xdg-document-portal",
+    b"xdg-permission-store",
+    b"xembedsniproxy",
+    b"xfce4-notifyd",
+    b"xfce4-session",
+    b"xfconfd",
+    b"xfsettingsd",
+    b"xsel",
+    b"xtables-legacy-multi",
+    b"xtables-nft-multi",
+    b"xxd",
+    b"yes",
+    b"zsh",
+];
+
+/// Strictly byte-sorted basename prefixes always kept in Tier 1 DBT under `APPINE_NATIVE_EXEC=auto`.
+const ALWAYS_DBT_PREFIXES: &[&[u8]] = &[
+    b"at-spi",
+    b"containerd-shim",
+    b"gsd-",
+    b"gvfsd-",
+    b"ibus-",
+    b"openrc-",
+    b"systemd-",
+    b"tracker-miner-",
+    b"xdg-desktop-portal-",
+];
+
+/// Strictly byte-sorted basenames kept in Tier 1 DBT only under a constrained native helper pool
+/// (such as stock Android 12+ with `max_phantom_processes = 32`); released to Tier 3 when the cap
+/// is unrestricted (`0` or `> CONSTRAINED_POOL_MAX_PROCS`).
+const CONSTRAINED_ONLY_DBT_EXACT: &[&[u8]] = &[
+    b"containerd",
+    b"dockerd",
+    b"pipewire",
+    b"pipewire-pulse",
+    b"podman",
+    b"pulseaudio",
+    b"sftp-server",
+    b"sshd",
+];
+
+/// Classifies `exe_path` for `APPINE_NATIVE_EXEC=auto` routing using a two-tier filter:
+/// - [`AutoExecClass::AlwaysDbt`]: short-lived shells/coreutils, exec-chain wrappers, and idle
+///   background plumbing daemons.
+/// - [`AutoExecClass::ConstrainedOnlyDbt`]: CPU- or latency-sensitive daemons (`pipewire`,
+///   `pulseaudio`, `dockerd`, `containerd`, `podman`, `sshd`, `sftp-server`) held in DBT only when
+///   the native helper pool is constrained (`cap != 0 && cap <= CONSTRAINED_POOL_MAX_PROCS`).
+/// - [`AutoExecClass::Native`]: compilers, language runtimes, benchmarks, and GUI/Wayland apps.
+fn classify_auto_exec(exe_path: &[u8]) -> AutoExecClass {
+    let base = path_basename(exe_path);
+    if base.is_empty() {
+        return AutoExecClass::AlwaysDbt;
+    }
+    if ALWAYS_DBT_EXACT.binary_search(&base).is_ok() {
+        return AutoExecClass::AlwaysDbt;
     }
     if base == b"agent"
         && exe_path
             .windows(b"/geoclue-".len())
             .any(|w| w == b"/geoclue-")
     {
-        return false;
+        return AutoExecClass::AlwaysDbt;
     }
-    const LIGHTWEIGHT_PREFIXES: &[&[u8]] = &[
-        b"systemd-",
-        b"containerd-shim",
-        b"gvfsd-",
-        b"xdg-desktop-portal-",
-        b"at-spi",
-    ];
-    if LIGHTWEIGHT_PREFIXES.iter().any(|p| base.starts_with(p)) {
-        return false;
+    if ALWAYS_DBT_PREFIXES.iter().any(|p| base.starts_with(p)) {
+        return AutoExecClass::AlwaysDbt;
     }
-    true
+    if CONSTRAINED_ONLY_DBT_EXACT.binary_search(&base).is_ok() {
+        return AutoExecClass::ConstrainedOnlyDbt;
+    }
+    AutoExecClass::Native
 }
 
 /// Returns true only for libc and dynamic-linker shared objects where syscall wrappers live.
@@ -1373,7 +1521,7 @@ pub(crate) fn should_scan_fast_svc_lib(path: Option<&[u8]>) -> bool {
     let Some(path) = path else {
         return false;
     };
-    let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    let base = path_basename(path);
     base.starts_with(b"libc.so")
         || (base.starts_with(b"libc-") && base.ends_with(b".so"))
         || base.starts_with(b"ld-linux")
@@ -1528,6 +1676,7 @@ fn fork_burst_cap(cap: usize) -> usize {
 }
 
 impl ProcReservation {
+    #[cfg(test)]
     fn try_acquire(explicit_cap: Option<usize>) -> Option<Self> {
         let limit = explicit_cap.unwrap_or_else(default_max_native_procs);
         Self::try_acquire_with_limit(explicit_cap, limit)
@@ -1711,30 +1860,35 @@ pub(crate) fn reserve_for_exec(
     if !tier.uses_native() {
         return None;
     }
-    let helper = helper?.clone();
-    match mode_for_envp(envp) {
+    let helper = helper?;
+    let auto_class = match mode_for_envp(envp) {
         NativeMode::Disabled => return None,
-        NativeMode::Always => {}
+        NativeMode::Always => AutoExecClass::Native,
         NativeMode::Auto => {
-            if !is_auto_eligible(exe_path) {
+            let class = classify_auto_exec(exe_path);
+            if class == AutoExecClass::AlwaysDbt {
                 return None;
             }
+            class
         }
-    }
+    };
     if let Some(task) = task
         && (crate::ptrace::traced(task) || task.seccomp_on.load(Ordering::Relaxed))
     {
         return None;
     }
     let explicit_cap = explicit_max_native_procs(envp);
-    let Some(reservation) = ProcReservation::try_acquire(explicit_cap) else {
-        let cap = explicit_cap.unwrap_or_else(default_max_native_procs);
+    let cap = explicit_cap.unwrap_or_else(default_max_native_procs);
+    if !auto_class.permits_native(cap) {
+        return None;
+    }
+    let Some(reservation) = ProcReservation::try_acquire_with_limit(explicit_cap, cap) else {
         crate::debug::log(format_args!(
             "native_exec: active cap ({cap}) reached; falling back to DBT"
         ));
         return None;
     };
-    Some((reservation, helper))
+    Some((reservation, helper.clone()))
 }
 
 /// Sends `SIGUSR2` to a native helper thread to interrupt user code or host futex/sleep.
@@ -7789,39 +7943,134 @@ mod tests {
 
     #[test]
     fn auto_eligible_exe_filter() {
-        // Auto mode keeps tiny shells, coreutils, and system/session plumbing in DBT
-        for skipped in [
-            b"/bin/sh".as_slice(),
+        // Verify sorted / non-duplicate / non-overlapping table invariants required by binary_search.
+        for (name, table) in [
+            ("ALWAYS_DBT_EXACT", ALWAYS_DBT_EXACT),
+            ("ALWAYS_DBT_PREFIXES", ALWAYS_DBT_PREFIXES),
+            ("CONSTRAINED_ONLY_DBT_EXACT", CONSTRAINED_ONLY_DBT_EXACT),
+        ] {
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "{name} must be strictly byte-sorted without duplicates: {:?} >= {:?}",
+                    String::from_utf8_lossy(pair[0]),
+                    String::from_utf8_lossy(pair[1]),
+                );
+            }
+        }
+        for &entry in ALWAYS_DBT_EXACT {
+            assert!(
+                !ALWAYS_DBT_PREFIXES.iter().any(|p| entry.starts_with(p)),
+                "ALWAYS_DBT_EXACT entry {:?} is already covered by ALWAYS_DBT_PREFIXES",
+                String::from_utf8_lossy(entry),
+            );
+            assert!(
+                CONSTRAINED_ONLY_DBT_EXACT.binary_search(&entry).is_err(),
+                "entry {:?} must not appear in both ALWAYS_DBT_EXACT and CONSTRAINED_ONLY_DBT_EXACT",
+                String::from_utf8_lossy(entry),
+            );
+        }
+        for &entry in CONSTRAINED_ONLY_DBT_EXACT {
+            assert!(
+                !ALWAYS_DBT_PREFIXES.iter().any(|p| entry.starts_with(p)),
+                "CONSTRAINED_ONLY_DBT_EXACT entry {:?} is shadowed by ALWAYS_DBT_PREFIXES",
+                String::from_utf8_lossy(entry),
+            );
+        }
+
+        // Pool-constraint predicate: 0 is unlimited; 1..=32 is constrained; > 32 is unrestricted.
+        assert!(!is_constrained_proc_cap(0));
+        assert!(is_constrained_proc_cap(1));
+        assert!(is_constrained_proc_cap(ANDROID_PHANTOM_MAX_NATIVE_PROCS));
+        assert!(is_constrained_proc_cap(CONSTRAINED_POOL_MAX_PROCS));
+        assert!(!is_constrained_proc_cap(CONSTRAINED_POOL_MAX_PROCS + 1));
+        assert!(!is_constrained_proc_cap(UNRESTRICTED_MAX_NATIVE_PROCS));
+
+        // Tier 1 (AlwaysDbt): kept in DBT regardless of pool cap.
+        for always_dbt in [
+            b"".as_slice(),
+            b"/",
+            b"/bin/sh",
             b"/usr/bin/bash",
             b"/bin/dash",
             b"/bin/busybox",
+            b"/usr/bin/coreutils",
             b"/usr/bin/env",
             b"/bin/true",
             b"/bin/false",
             b"/usr/bin/dirname",
             b"/usr/bin/basename",
             b"/usr/bin/cat",
+            b"/usr/bin/pkg-config",
+            b"/usr/bin/getconf",
+            b"/usr/bin/stdbuf",
+            b"/usr/bin/setpriv",
+            b"/usr/bin/newuidmap",
+            b"/usr/bin/s6-supervise",
             b"/usr/bin/dbus-daemon",
             b"/lib/systemd/systemd-journald",
-            b"/usr/bin/dockerd",
-            b"/usr/bin/containerd",
             b"/usr/bin/containerd-shim-runc-v2",
+            b"/usr/bin/tini",
+            b"/usr/bin/rootlesskit",
+            b"/usr/sbin/iptables",
+            b"/usr/bin/wireplumber",
             b"/usr/bin/kded6",
+            b"/usr/libexec/DiscoverNotifier",
+            b"/usr/libexec/gcr-ssh-agent",
+            b"/usr/bin/wl-copy",
+            b"/usr/bin/dunst",
             b"/usr/libexec/xdg-desktop-portal-kde",
-            b"/usr/bin/pipewire",
+            b"/usr/libexec/at-spi-bus-launcher",
+            b"/usr/libexec/at-spi2-registryd",
+            b"/usr/libexec/gsd-power",
+            b"/usr/libexec/evolution-source-registry",
+            b"/usr/bin/ibus-daemon",
+            b"/usr/bin/xfconfd",
             b"/usr/libexec/udisks2/udisksd",
             b"/usr/libexec/geoclue",
             b"/usr/libexec/geoclue-2.0/demos/agent",
+            b"/usr/bin/fusermount",
             b"/usr/bin/fusermount3",
         ] {
-            assert!(
-                !is_auto_eligible(skipped),
-                "expected DBT for {}",
-                String::from_utf8_lossy(skipped)
+            let class = classify_auto_exec(always_dbt);
+            assert_eq!(
+                class,
+                AutoExecClass::AlwaysDbt,
+                "expected AlwaysDbt for {}",
+                String::from_utf8_lossy(always_dbt)
             );
+            assert!(!class.permits_native(ANDROID_PHANTOM_MAX_NATIVE_PROCS));
+            assert!(!class.permits_native(UNRESTRICTED_MAX_NATIVE_PROCS));
+            assert!(!class.permits_native(0));
         }
 
-        // Auto mode runs compilers, runtimes, benchmarks, and GUI/Wayland/Vulkan/KDE apps natively
+        // Tier 2 (ConstrainedOnlyDbt): kept in DBT only under constrained pools (cap <= 32),
+        // admitted to Tier 3 native execution when unrestricted.
+        for constrained_only in [
+            b"/usr/bin/pipewire".as_slice(),
+            b"/usr/bin/pipewire-pulse",
+            b"/usr/bin/pulseaudio",
+            b"/usr/bin/dockerd",
+            b"/usr/bin/containerd",
+            b"/usr/bin/podman",
+            b"/usr/sbin/sshd",
+            b"/usr/lib/openssh/sftp-server",
+        ] {
+            let class = classify_auto_exec(constrained_only);
+            assert_eq!(
+                class,
+                AutoExecClass::ConstrainedOnlyDbt,
+                "expected ConstrainedOnlyDbt for {}",
+                String::from_utf8_lossy(constrained_only)
+            );
+            assert!(!class.permits_native(ANDROID_PHANTOM_MAX_NATIVE_PROCS));
+            assert!(!class.permits_native(CONSTRAINED_POOL_MAX_PROCS));
+            assert!(class.permits_native(CONSTRAINED_POOL_MAX_PROCS + 1));
+            assert!(class.permits_native(UNRESTRICTED_MAX_NATIVE_PROCS));
+            assert!(class.permits_native(0));
+        }
+
+        // Native workloads: compilers, runtimes, benchmarks, and GUI/Wayland/Vulkan/KDE apps.
         for native in [
             b"/usr/bin/gcc".as_slice(),
             b"/usr/bin/clang-19",
@@ -7841,11 +8090,16 @@ mod tests {
             b"/usr/bin/foot",
             b"/usr/bin/kalk",
         ] {
-            assert!(
-                is_auto_eligible(native),
-                "expected native for {}",
+            let class = classify_auto_exec(native);
+            assert_eq!(
+                class,
+                AutoExecClass::Native,
+                "expected Native for {}",
                 String::from_utf8_lossy(native)
             );
+            assert!(class.permits_native(ANDROID_PHANTOM_MAX_NATIVE_PROCS));
+            assert!(class.permits_native(UNRESTRICTED_MAX_NATIVE_PROCS));
+            assert!(class.permits_native(0));
         }
     }
 
@@ -8468,7 +8722,7 @@ VmFlags: rd wr mr mw me ac\n";
         drop(reserved);
 
         // Tier::Native in explicit auto mode still filters lightweight commands to Tier 1 DBT.
-        let auto_env = [
+        let auto_constrained_env = [
             b"APPINE_NATIVE_EXEC=auto".to_vec(),
             b"APPINE_NATIVE_MAX_PROCS=16".to_vec(),
         ];
@@ -8476,16 +8730,63 @@ VmFlags: rd wr mr mw me ac\n";
             reserve_for_exec(
                 Tier::Native,
                 Some(&helper),
-                &auto_env,
+                &auto_constrained_env,
                 b"/bin/busybox",
                 None
             )
             .is_none()
         );
+        // Constrained-only services stay in DBT at cap=16, but run natively when unrestricted.
+        assert!(
+            reserve_for_exec(
+                Tier::Native,
+                Some(&helper),
+                &auto_constrained_env,
+                b"/usr/bin/pipewire",
+                None
+            )
+            .is_none()
+        );
+        let auto_unrestricted_env = [
+            b"APPINE_NATIVE_EXEC=auto".to_vec(),
+            b"APPINE_NATIVE_MAX_PROCS=64".to_vec(),
+        ];
+        assert!(
+            reserve_for_exec(
+                Tier::Native,
+                Some(&helper),
+                &auto_unrestricted_env,
+                b"/bin/busybox",
+                None
+            )
+            .is_none()
+        );
+        let pipewire_reserved = reserve_for_exec(
+            Tier::Native,
+            Some(&helper),
+            &auto_unrestricted_env,
+            b"/usr/bin/pipewire",
+            None,
+        );
+        assert!(pipewire_reserved.is_some());
+        drop(pipewire_reserved);
+        let auto_unlimited_env = [
+            b"APPINE_NATIVE_EXEC=auto".to_vec(),
+            b"APPINE_NATIVE_MAX_PROCS=0".to_vec(),
+        ];
+        let dockerd_reserved = reserve_for_exec(
+            Tier::Native,
+            Some(&helper),
+            &auto_unlimited_env,
+            b"/usr/bin/dockerd",
+            None,
+        );
+        assert!(dockerd_reserved.is_some());
+        drop(dockerd_reserved);
         let auto_reserved = reserve_for_exec(
             Tier::Native,
             Some(&helper),
-            &auto_env,
+            &auto_constrained_env,
             b"/usr/bin/python3",
             None,
         );
