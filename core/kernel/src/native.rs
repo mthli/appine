@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::ptr::NonNull;
@@ -307,8 +308,14 @@ const BOOT_CMD_MAP_SEG: u32 = 1;
 const BOOT_CMD_MAP_STACK: u32 = 2;
 const BOOT_CMD_GO: u32 = 3;
 
+const BOOT_BATCH_MAX_MSGS: usize = 68;
+const BOOT_BATCH_MAX_FDS: usize = 64;
+const BOOT_FD_NONE: u64 = 0xffff_ffff;
+const BOOT_INLINE_STACK_MAX: usize = NATIVE_INLINE_IN_MAX + NATIVE_INLINE_OUT_MAX;
+
 const ZYGOTE_MAGIC: u32 = 0x4150_5A47;
 const ZYGOTE_CMD_SPAWN: u32 = 1;
+const ZYGOTE_CMD_PREMAP_VDSO: u32 = 2;
 
 const UNRESTRICTED_MAX_NATIVE_PROCS: usize = 2048;
 /// Conservative steady-state native helper cap on stock Android 12+ where ActivityManager's
@@ -416,6 +423,26 @@ struct BootHello {
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
+struct ZygotePremapReq {
+    magic: u32,
+    cmd: u32,
+    vvar_base: u64,
+    vvar_len: u64,
+    vdso_base: u64,
+    vdso_len: u64,
+    vdso_filesz: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct ZygotePremapResp {
+    err: i32,
+    memfd_exec_blocked: u32,
+    hello: BootHello,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
 struct BootMsg {
     cmd: u32,
     prot: u32,
@@ -515,11 +542,18 @@ const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_out_slices) == 116
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_path) == 1280);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_in) == 1536);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_out) == 5632);
+const _: () = assert!(
+    std::mem::offset_of!(NativeSlot, inline_out)
+        == std::mem::offset_of!(NativeSlot, inline_in) + NATIVE_INLINE_IN_MAX
+);
+const _: () = assert!(BOOT_INLINE_STACK_MAX == 8192);
 const _: () = assert!(std::mem::size_of::<NativeSlot>() == 9728);
 const _: () = assert!(std::mem::size_of::<BootHello>() == 48);
 const _: () = assert!(std::mem::size_of::<BootMsg>() == 56);
 const _: () = assert!(std::mem::size_of::<ZygoteReq>() == 8);
 const _: () = assert!(std::mem::size_of::<ZygoteResp>() == 8);
+const _: () = assert!(std::mem::size_of::<ZygotePremapReq>() == 48);
+const _: () = assert!(std::mem::size_of::<ZygotePremapResp>() == 56);
 
 // ---- Global native backend state ----
 
@@ -1236,11 +1270,15 @@ pub(crate) fn memfd_exec_blocked() -> bool {
     MEMFD_EXEC_BLOCKED.load(Ordering::Acquire)
 }
 
-fn sync_memfd_exec_blocked(proc: &NativeProc) {
-    if proc.shm.hdr().memfd_exec_blocked.load(Ordering::Acquire) != 0
-        && !MEMFD_EXEC_BLOCKED.swap(true, Ordering::AcqRel)
-    {
+fn latch_host_memfd_exec_blocked() {
+    if !MEMFD_EXEC_BLOCKED.swap(true, Ordering::AcqRel) {
         clear_exec_cache();
+    }
+}
+
+fn sync_memfd_exec_blocked(proc: &NativeProc) {
+    if proc.shm.hdr().memfd_exec_blocked.load(Ordering::Acquire) != 0 {
+        latch_host_memfd_exec_blocked();
     }
 }
 
@@ -2630,13 +2668,13 @@ fn futex_wake(addr: &AtomicU32, n: i32) {
 
 fn send_ctrl_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> Result<(), Errno> {
     #[repr(C, align(8))]
-    struct CmsgBuf([u8; 64]);
+    struct CmsgBuf([u8; 320]);
 
     let iov = libc::iovec {
         iov_base: payload.as_ptr().cast_mut().cast(),
         iov_len: payload.len(),
     };
-    let mut cbuf = CmsgBuf([0u8; 64]);
+    let mut cbuf = CmsgBuf([0u8; 320]);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
     msg.msg_iovlen = 1;
@@ -2797,6 +2835,10 @@ struct ShmMapping {
     fd: OwnedFd,
     ptr: NonNull<NativeShm>,
     map_len: usize,
+    /// Highest slot index whose pages may already be materialized in `fd` (updated when a
+    /// recycled mapping is reset so `has_clean_tail` and `reset_for_reuse` stay exact across
+    /// varying thread counts).
+    slot_watermark: usize,
 }
 
 unsafe impl Send for ShmMapping {}
@@ -3155,6 +3197,17 @@ impl<'a> SlotRef<'a> {
         }
     }
 
+    /// Stages the initial guest stack image (`<= BOOT_INLINE_STACK_MAX`) into `slots[0]`'s
+    /// contiguous `inline_in..inline_out` buffer before `BOOT_CMD_MAP_STACK` so the helper copies
+    /// it locally without a separate `process_vm_writev` + ACK round-trip.
+    fn write_boot_inline_stack(self, bytes: &[u8]) {
+        debug_assert!(bytes.len() <= BOOT_INLINE_STACK_MAX);
+        unsafe {
+            let dst = std::ptr::addr_of_mut!((*self.ptr).inline_in).cast::<u8>();
+            volatile_copy_to_shm(bytes, dst);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_reply(
         self,
@@ -3212,6 +3265,18 @@ impl<'a> SlotRef<'a> {
 }
 
 impl ShmMapping {
+    /// Writes the immutable SHM header fields and sets slot 0 to `SLOT_IDLE` (`Release`) so
+    /// `NativeProc::new_with_reservation` never clobbers a forked child's early `RPC_FORK_DONE`.
+    unsafe fn init_header_and_slot0(shm: *mut NativeShm) {
+        unsafe {
+            std::ptr::addr_of_mut!((*shm).hdr.magic).write(NATIVE_SHM_MAGIC);
+            std::ptr::addr_of_mut!((*shm).hdr.version).write(NATIVE_SHM_VERSION);
+            std::ptr::addr_of_mut!((*shm).hdr.max_slots).write(NATIVE_MAX_SLOTS as u32);
+            (*std::ptr::addr_of!((*shm).hdr.id_valid)).store(0, Ordering::Release);
+            (*std::ptr::addr_of!((*shm).slots[0].state)).store(SLOT_IDLE, Ordering::Release);
+        }
+    }
+
     fn create() -> Result<Self, Errno> {
         let map_len = std::mem::size_of::<NativeShm>().next_multiple_of(host_page_size() as usize);
         let fd: OwnedFd = appine_hal::memfd(c"appine-native-shm")
@@ -3241,18 +3306,49 @@ impl ShmMapping {
             return Err(last_errno(libc::ENOMEM));
         }
         let ptr = NonNull::new(raw.cast::<NativeShm>()).ok_or(Errno::ENOMEM)?;
-        unsafe {
-            let shm = ptr.as_ptr();
-            std::ptr::addr_of_mut!((*shm).hdr.magic).write(NATIVE_SHM_MAGIC);
-            std::ptr::addr_of_mut!((*shm).hdr.version).write(NATIVE_SHM_VERSION);
-            std::ptr::addr_of_mut!((*shm).hdr.max_slots).write(NATIVE_MAX_SLOTS as u32);
-            (*std::ptr::addr_of!((*shm).hdr.id_valid)).store(0, Ordering::Release);
-            // Initialize slot 0 to SLOT_IDLE before the SHM fd can be shared with any helper so
-            // `NativeProc::new_with_reservation` never clobbers a forked child's early
-            // `SLOT_REQ_READY` (RPC_FORK_DONE). Slots 1..NATIVE_MAX_SLOTS stay SLOT_FREE (0).
-            (*std::ptr::addr_of!((*shm).slots[0].state)).store(SLOT_IDLE, Ordering::Release);
+        // Slots 1..NATIVE_MAX_SLOTS start zeroed (`SLOT_FREE`).
+        unsafe { Self::init_header_and_slot0(ptr.as_ptr()) };
+        Ok(Self {
+            fd,
+            ptr,
+            map_len,
+            slot_watermark: 0,
+        })
+    }
+
+    fn acquire() -> Result<Self, Errno> {
+        acquire_shm_from(&SHM_POOL)
+    }
+
+    fn has_clean_tail(&self, clear_up_to_slot: usize) -> bool {
+        let slots = (clear_up_to_slot + 1).min(NATIVE_MAX_SLOTS);
+        let touched_end =
+            std::mem::offset_of!(NativeShm, slots) + slots * std::mem::size_of::<NativeSlot>();
+        let expected_max_bytes = touched_end.next_multiple_of(host_page_size() as usize);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) } != 0 || st.st_blocks < 0 {
+            return false;
         }
-        Ok(Self { fd, ptr, map_len })
+        (st.st_blocks as u64).saturating_mul(512) <= expected_max_bytes as u64
+    }
+
+    fn reset_for_reuse(&mut self, clear_up_to_slot: usize) {
+        let clear_slots = (clear_up_to_slot + 1).min(NATIVE_MAX_SLOTS);
+        self.slot_watermark = clear_slots - 1;
+        unsafe {
+            let shm = self.ptr.as_ptr();
+            std::ptr::write_bytes(
+                std::ptr::addr_of_mut!((*shm).hdr).cast::<u8>(),
+                0,
+                std::mem::size_of::<NativeShmHeader>(),
+            );
+            std::ptr::write_bytes(
+                std::ptr::addr_of_mut!((*shm).slots).cast::<u8>(),
+                0,
+                clear_slots * std::mem::size_of::<NativeSlot>(),
+            );
+            Self::init_header_and_slot0(shm);
+        }
     }
 
     fn hdr(&self) -> &NativeShmHeader {
@@ -3279,6 +3375,98 @@ impl Drop for ShmMapping {
             libc::munmap(self.ptr.as_ptr().cast(), self.map_len);
         }
     }
+}
+
+/// Bounded recycle pool of `NativeShm` `memfd` mappings for short-lived Tier 3 helpers.
+const SHM_POOL_CAP: usize = 8;
+/// Do not retain mappings whose high-water slot exceeded this bound (keeps pooled RSS tiny).
+const SHM_POOL_MAX_SLOT_TO_RETAIN: usize = 8;
+
+struct PooledShm {
+    shm: ShmMapping,
+    /// When `Some`, the last Zygote-spawned helper was still mid-exit at `NativeProc::drop`;
+    /// `shm` may only be reused after `pidfd_is_exited` confirms `exit_mm` + `exit_files`.
+    owner_pidfd: Option<OwnedFd>,
+    clear_up_to_slot: usize,
+}
+
+static SHM_POOL: Mutex<Vec<PooledShm>> = Mutex::new(Vec::new());
+
+fn pidfd_is_exited(pfd: &OwnedFd) -> bool {
+    let mut p = libc::pollfd {
+        fd: pfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let r = unsafe { libc::poll(&mut p, 1, 0) };
+    r > 0 && (p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+}
+
+fn acquire_shm_from(pool: &Mutex<Vec<PooledShm>>) -> Result<ShmMapping, Errno> {
+    loop {
+        let candidate = {
+            let mut entries = lock_unpoison(pool);
+            entries
+                .iter()
+                .rposition(|e| e.owner_pidfd.is_none())
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .rposition(|e| e.owner_pidfd.as_ref().is_some_and(pidfd_is_exited))
+                })
+                .map(|pos| entries.remove(pos))
+        };
+        let Some(mut entry) = candidate else {
+            return ShmMapping::create();
+        };
+        drop(entry.owner_pidfd);
+        let clear_up_to = entry.clear_up_to_slot.max(entry.shm.slot_watermark);
+        if clear_up_to <= SHM_POOL_MAX_SLOT_TO_RETAIN && entry.shm.has_clean_tail(clear_up_to) {
+            entry.shm.reset_for_reuse(clear_up_to);
+            return Ok(entry.shm);
+        }
+        // Unexpected page allocation beyond `clear_up_to` or oversized watermark: drop and retry.
+    }
+}
+
+fn recycle_shm_into(
+    pool: &Mutex<Vec<PooledShm>>,
+    shm: ShmMapping,
+    owner_pidfd: Option<OwnedFd>,
+    max_used_slot: usize,
+) {
+    let clear_up_to = max_used_slot.max(shm.slot_watermark);
+    if clear_up_to > SHM_POOL_MAX_SLOT_TO_RETAIN {
+        return;
+    }
+    let evicted = {
+        let mut entries = lock_unpoison(pool);
+        let evicted = if entries.len() >= SHM_POOL_CAP {
+            Some(entries.remove(0))
+        } else {
+            None
+        };
+        entries.push(PooledShm {
+            shm,
+            owner_pidfd,
+            clear_up_to_slot: clear_up_to,
+        });
+        evicted
+    };
+    drop(evicted);
+}
+
+fn recycle_shm(shm: ShmMapping, owner_pidfd: Option<OwnedFd>, max_used_slot: usize) {
+    recycle_shm_into(&SHM_POOL, shm, owner_pidfd, max_used_slot);
+}
+
+/// Drains all recycled `NativeShm` mappings (called on `Machine::trim_memory` and OOM reclaim).
+pub(crate) fn clear_shm_pool() {
+    let drained = {
+        let mut entries = lock_unpoison(&SHM_POOL);
+        std::mem::take(&mut *entries)
+    };
+    drop(drained);
 }
 
 // ---- NativeProc & NativeThread ----
@@ -3353,9 +3541,11 @@ pub(crate) struct NativeProc {
     reaped: AtomicBool,
     slot_released: AtomicBool,
     clean_exit: AtomicBool,
+    has_forked: AtomicBool,
+    max_used_slot: AtomicUsize,
     exit_status: AtomicI32,
     active_threads: AtomicU32,
-    shm: ShmMapping,
+    shm: ManuallyDrop<ShmMapping>,
     /// Serializes all `SCM_RIGHTS` control-socket handshakes (`wait_ctrl_drained -> send_ctrl ->
     /// wake_guest_slot`, and `wait_slot_req` for `SyncRpc` / `ACT_FORK_PROC`) so concurrent
     /// threads never interleave FDs on `ctrl`.
@@ -3401,9 +3591,11 @@ impl NativeProc {
             reaped: AtomicBool::new(false),
             slot_released: AtomicBool::new(false),
             clean_exit: AtomicBool::new(false),
+            has_forked: AtomicBool::new(false),
+            max_used_slot: AtomicUsize::new(0),
             exit_status: AtomicI32::new(-1),
             active_threads: AtomicU32::new(0),
-            shm,
+            shm: ManuallyDrop::new(shm),
             ctrl_op: Mutex::new(CtrlState {
                 sock: ctrl,
                 tx_seq: 0,
@@ -3854,6 +4046,7 @@ impl NativeProc {
                         let slot = self.shm.slot(i);
                         if slot.state().load(Ordering::Acquire) == SLOT_FREE {
                             *used = true;
+                            self.max_used_slot.fetch_max(i, Ordering::AcqRel);
                             slot.host_tid().store(0, Ordering::Release);
                             slot.state().store(SLOT_IDLE, Ordering::Release);
                             return Some(i);
@@ -3936,6 +4129,22 @@ impl Drop for NativeProc {
                     }
                     break;
                 }
+            }
+        }
+        let shm = unsafe { ManuallyDrop::take(&mut self.shm) };
+        let max_used = self.max_used_slot.load(Ordering::Acquire);
+        if self.host_pid > 0
+            && !self.has_forked.load(Ordering::Acquire)
+            && max_used <= SHM_POOL_MAX_SLOT_TO_RETAIN
+        {
+            if self.direct_child {
+                recycle_shm(shm, None, max_used);
+            } else if let Some(pfd) = self.pidfd.take() {
+                let owner_pidfd = (!pidfd_is_exited(&pfd)).then_some(pfd);
+                recycle_shm(shm, owner_pidfd, max_used);
+            } else if unsafe { libc::kill(self.host_pid, 0) } != 0 && last_errno(0) == Errno::ESRCH
+            {
+                recycle_shm(shm, None, max_used);
             }
         }
     }
@@ -4559,7 +4768,7 @@ pub(crate) fn execute_fork(
 ) -> Result<(Arc<NativeProc>, i32, ForkFlightGuard), Errno> {
     let reservation =
         ProcReservation::try_acquire_for_fork(proc.explicit_max_procs).ok_or(Errno::EAGAIN)?;
-    let child_shm = ShmMapping::create()?;
+    let child_shm = ShmMapping::acquire()?;
     let (child_host_ctrl, child_guest_ctrl) = create_ctrl_socketpair()?;
 
     let (child_host_pid, fork_unmap_seq, fork_guard) = {
@@ -4567,6 +4776,7 @@ pub(crate) fn execute_fork(
         if !wait_ctrl_drained(proc, ctrl.tx_seq) || !wait_all_deferred_maps_done(proc) {
             return Err(Errno::EAGAIN);
         }
+        proc.has_forked.store(true, Ordering::Release);
         let guard = ForkFlightGuard::begin(Arc::clone(proc));
         send_ctrl_fds(
             ctrl.sock.as_raw_fd(),
@@ -4609,10 +4819,15 @@ pub(crate) fn execute_fork(
             | HDR_FLAG_TIME_NS_OFFSETS
             | HDR_FLAG_KERNEL_FUTEX
             | HDR_FLAG_READ_IMPLIES_EXEC);
+    let child_pidfd = {
+        let raw =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, child_host_pid as libc::pid_t, 0u32) };
+        (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
+    };
     let child_proc = NativeProc::new_with_reservation(
         child_host_pid as i32,
         false,
-        None,
+        child_pidfd,
         child_shm,
         child_host_ctrl,
         reservation,
@@ -4803,13 +5018,7 @@ fn helper_exited(proc: &NativeProc) -> bool {
         return true;
     }
     if let Some(ref pfd) = proc.pidfd {
-        let mut p = libc::pollfd {
-            fd: pfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let r = unsafe { libc::poll(&mut p, 1, 0) };
-        if r > 0 && (p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        if pidfd_is_exited(pfd) {
             proc.reaped.store(true, Ordering::Release);
             return true;
         }
@@ -5138,6 +5347,10 @@ struct ZygoteClient {
     /// unkilled (preserving existing children's `PR_SET_PDEATHSIG`) while bypassing `self.sock`
     /// so future spawns fall back directly without stalling or desynchronizing the stream.
     wedged: AtomicBool,
+    /// Template `BootHello` returned by `ZYGOTE_CMD_PREMAP_VDSO` once static pages (`[vvar]`,
+    /// `[vdso]`, `SIGRET_STUB_VA`, slot 0 altstack, and signal handlers) are pre-mapped in the
+    /// Zygote. When `Some`, spawned children skip per-exec `BootHello` and `[vvar]`/`[vdso]` IPC.
+    premap_hello: Option<BootHello>,
 }
 
 impl ZygoteClient {
@@ -5149,6 +5362,7 @@ impl ZygoteClient {
             sock,
             reaped: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
+            premap_hello: None,
         }
     }
 
@@ -5187,7 +5401,55 @@ impl ZygoteClient {
             sock: host_sock,
             reaped: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
+            premap_hello: None,
         })
+    }
+
+    /// Sends `ZYGOTE_CMD_PREMAP_VDSO` once on a freshly started `--zygote` so `[vvar]` and guest
+    /// `[vdso]` are mapped into the Zygote and inherited copy-on-write by every forked child,
+    /// returning the template `BootHello` (real host HWCAP/vDSO/helper_base).
+    fn premap_vdso(&mut self, host_page: u64) -> Result<BootHello, ZygoteSpawnErr> {
+        if let Some(hello) = self.premap_hello {
+            return Ok(hello);
+        }
+        let layout = guest_vdso_layout(host_page)
+            .map_err(|_| ZygoteSpawnErr::TransportDead(Errno::ENOMEM))?;
+        let req = ZygotePremapReq {
+            magic: ZYGOTE_MAGIC,
+            cmd: ZYGOTE_CMD_PREMAP_VDSO,
+            vvar_base: layout.vvar_base,
+            vvar_len: layout.vvar_len,
+            vdso_base: layout.vdso_base,
+            vdso_len: layout.vdso_len,
+            vdso_filesz: layout.vdso_filesz,
+        };
+        let req_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&req as *const ZygotePremapReq).cast::<u8>(),
+                std::mem::size_of::<ZygotePremapReq>(),
+            )
+        };
+        send_ctrl_fds(self.sock.as_raw_fd(), req_bytes, &[layout.vdso_fd])
+            .map_err(ZygoteSpawnErr::TransportDead)?;
+        let mut resp = ZygotePremapResp::default();
+        let resp_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut resp as *mut ZygotePremapResp).cast::<u8>(),
+                std::mem::size_of::<ZygotePremapResp>(),
+            )
+        };
+        recv_ctrl_exact(self.sock.as_raw_fd(), resp_bytes)
+            .map_err(ZygoteSpawnErr::TransportDead)?;
+        if resp.err != 0 {
+            return Err(ZygoteSpawnErr::TransportDead(Errno(resp.err)));
+        }
+        validate_boot_hello(&resp.hello)
+            .map_err(|_| ZygoteSpawnErr::TransportDead(Errno::EINVAL))?;
+        if resp.memfd_exec_blocked != 0 {
+            latch_host_memfd_exec_blocked();
+        }
+        self.premap_hello = Some(resp.hello);
+        Ok(resp.hello)
     }
 
     /// Reaps `self.pid` with `WNOHANG` if it has exited, retrying on `EINTR`.
@@ -5319,9 +5581,18 @@ pub(crate) fn zygote_host_pid() -> Option<i32> {
 }
 
 fn alloc_helper_channels() -> Result<(ShmMapping, OwnedFd, OwnedFd), Errno> {
-    let shm = ShmMapping::create()?;
+    let shm = ShmMapping::acquire()?;
     let (host_ctrl, guest_ctrl) = create_ctrl_socketpair()?;
     Ok((shm, host_ctrl, guest_ctrl))
+}
+
+struct SpawnedHelper {
+    host_pid: i32,
+    direct_child: bool,
+    pidfd: Option<OwnedFd>,
+    shm: ShmMapping,
+    host_ctrl: OwnedFd,
+    zygote_hello: Option<BootHello>,
 }
 
 /// Spawns a fresh helper process via the pre-forked single-threaded `--zygote` spawner (falling
@@ -5330,11 +5601,11 @@ fn alloc_helper_channels() -> Result<(ShmMapping, OwnedFd, OwnedFd), Errno> {
 /// Owns `(ShmMapping, host_ctrl)` creation so any fallback after `send_ctrl_fds` queued the old
 /// pair into a timed-out/dead Zygote drops the old pair (closing `host_ctrl`) and allocates a
 /// fresh pair, ensuring no late Zygote child can ever share SHM or `ctrl` with the fallback helper.
-/// Returns `(host_pid, is_direct_child, optional_pidfd, shm, host_ctrl)`.
 fn spawn_helper_process(
     helper: &HelperLaunch,
     use_zygote: bool,
-) -> Result<(i32, bool, Option<OwnedFd>, ShmMapping, OwnedFd), Errno> {
+    host_page: u64,
+) -> Result<SpawnedHelper, Errno> {
     let (mut shm, mut host_ctrl, mut guest_ctrl) = alloc_helper_channels()?;
     let mut need_fresh_pair = false;
 
@@ -5346,7 +5617,11 @@ fn spawn_helper_process(
                 let mut started_fresh = false;
                 if guard.is_none() {
                     match ZygoteClient::start(helper) {
-                        Ok(client) => {
+                        Ok(mut client) => {
+                            if client.premap_vdso(host_page).is_err() {
+                                drop(client);
+                                break;
+                            }
                             *guard = Some(client);
                             started_fresh = true;
                         }
@@ -5357,7 +5632,19 @@ fn spawn_helper_process(
                     match client.spawn(shm.fd.as_raw_fd(), guest_ctrl.as_raw_fd(), started_fresh) {
                         Ok((child_pid, pidfd)) => {
                             drop(guest_ctrl);
-                            return Ok((child_pid, false, pidfd, shm, host_ctrl));
+                            let zygote_hello = client.premap_hello.map(|mut h| {
+                                h.host_pid = child_pid;
+                                h.host_tid = child_pid;
+                                h
+                            });
+                            return Ok(SpawnedHelper {
+                                host_pid: child_pid,
+                                direct_child: false,
+                                pidfd,
+                                shm,
+                                host_ctrl,
+                                zygote_hello,
+                            });
                         }
                         Err(ZygoteSpawnErr::ForkFailed(_)) => {
                             // Healthy Zygote returned a transient fork/send error (or was already
@@ -5401,7 +5688,14 @@ fn spawn_helper_process(
         false,
     )?;
     drop(guest_ctrl);
-    Ok((pid, true, None, shm, host_ctrl))
+    Ok(SpawnedHelper {
+        host_pid: pid,
+        direct_child: true,
+        pidfd: None,
+        shm,
+        host_ctrl,
+        zygote_hello: None,
+    })
 }
 
 // ---- Spawning and bootstrapping a new native helper process ----
@@ -5427,6 +5721,20 @@ pub(crate) struct SpawnedNative {
     pub interp_file_segs: Vec<(u64, u64, u64)>,
 }
 
+fn validate_boot_hello(hello: &BootHello) -> Result<(), LoadError> {
+    if hello.magic != NATIVE_SHM_MAGIC
+        || hello.version != NATIVE_SHM_VERSION
+        || hello.helper_base < GUEST_VA_LIMIT
+    {
+        crate::debug::log(format_args!(
+            "native_exec: invalid BootHello (magic={:#x} base={:#x})",
+            hello.magic, hello.helper_base
+        ));
+        return Err(LoadError::Memory(Errno::EINVAL));
+    }
+    Ok(())
+}
+
 fn recv_boot_hello(proc: &NativeProc) -> Result<BootHello, LoadError> {
     let mut hello = BootHello::default();
     let hello_bytes = unsafe {
@@ -5439,22 +5747,14 @@ fn recv_boot_hello(proc: &NativeProc) -> Result<BootHello, LoadError> {
         let ctrl = lock_unpoison(&proc.ctrl_op);
         recv_ctrl_exact(ctrl.sock.as_raw_fd(), hello_bytes).map_err(LoadError::Memory)?;
     }
-    if hello.magic != NATIVE_SHM_MAGIC
-        || hello.version != NATIVE_SHM_VERSION
-        || hello.helper_base < GUEST_VA_LIMIT
-    {
-        crate::debug::log(format_args!(
-            "native_exec: invalid BootHello (magic={:#x} base={:#x})",
-            hello.magic, hello.helper_base
-        ));
-        return Err(LoadError::Memory(Errno::EINVAL));
-    }
+    validate_boot_hello(&hello)?;
     Ok(hello)
 }
 
 enum BootSegBacking<'a> {
     None,
     Host(&'a std::fs::File),
+    RawFd(RawFd),
     CachedExec(Arc<OwnedFd>),
     TempMemfd(OwnedFd),
 }
@@ -5464,9 +5764,105 @@ impl BootSegBacking<'_> {
         match self {
             Self::None => None,
             Self::Host(f) => Some(f.as_raw_fd()),
+            Self::RawFd(fd) => Some(*fd),
             Self::CachedExec(f) => Some(f.as_raw_fd()),
             Self::TempMemfd(f) => Some(f.as_raw_fd()),
         }
+    }
+}
+
+/// Batches bootstrap `BootMsg`s and deduplicates transferred `SCM_RIGHTS` FDs into a single
+/// `SOCK_SEQPACKET` datagram (auto-flushing only if an ELF exceeds `BOOT_BATCH_MAX_MSGS` or
+/// `BOOT_BATCH_MAX_FDS`).
+struct BootBatchBuilder<'a> {
+    msgs: Vec<BootMsg>,
+    fds: Vec<RawFd>,
+    backings: Vec<BootSegBacking<'a>>,
+    used_exec_memfd: bool,
+}
+
+impl<'a> BootBatchBuilder<'a> {
+    fn new() -> Self {
+        Self {
+            msgs: Vec::with_capacity(16),
+            fds: Vec::with_capacity(8),
+            backings: Vec::with_capacity(16),
+            used_exec_memfd: false,
+        }
+    }
+
+    fn push_seg(
+        &mut self,
+        proc: &NativeProc,
+        mut msg: BootMsg,
+        backing: BootSegBacking<'a>,
+    ) -> Result<(), Errno> {
+        let raw_fd = backing.raw_fd();
+        let need_new_fd = raw_fd.is_some_and(|fd| !self.fds.contains(&fd));
+        if self.msgs.len() >= BOOT_BATCH_MAX_MSGS
+            || (need_new_fd && self.fds.len() >= BOOT_BATCH_MAX_FDS)
+        {
+            self.flush(proc, false)?;
+        }
+        msg.aux1 = if let Some(fd) = raw_fd {
+            let idx = if let Some(pos) = self.fds.iter().position(|&f| f == fd) {
+                pos
+            } else {
+                let pos = self.fds.len();
+                self.fds.push(fd);
+                self.backings.push(backing);
+                pos
+            };
+            idx as u64
+        } else {
+            BOOT_FD_NONE
+        };
+        if (msg.aux0 & u64::from(BOOT_MAP_FLAG_EXEC_MEMFD)) != 0 {
+            self.used_exec_memfd = true;
+        }
+        self.msgs.push(msg);
+        Ok(())
+    }
+
+    fn push_msg(&mut self, proc: &NativeProc, msg: BootMsg) -> Result<(), Errno> {
+        if self.msgs.len() >= BOOT_BATCH_MAX_MSGS {
+            self.flush(proc, false)?;
+        }
+        self.msgs.push(msg);
+        Ok(())
+    }
+
+    fn flush(&mut self, proc: &NativeProc, expect_ack: bool) -> Result<(), Errno> {
+        if self.msgs.is_empty() {
+            return Ok(());
+        }
+        let payload = unsafe {
+            std::slice::from_raw_parts(
+                self.msgs.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(self.msgs.as_slice()),
+            )
+        };
+        let send_res = {
+            let ctrl = lock_unpoison(&proc.ctrl_op);
+            let res = send_ctrl_fds(ctrl.sock.as_raw_fd(), payload, &self.fds);
+            if res.is_ok() && expect_ack {
+                let mut st_bytes = [0u8; 4];
+                recv_ctrl_exact(ctrl.sock.as_raw_fd(), &mut st_bytes).and_then(|()| {
+                    let status = i32::from_ne_bytes(st_bytes);
+                    if status < 0 {
+                        Err(Errno(-status))
+                    } else {
+                        Ok(())
+                    }
+                })
+            } else {
+                res
+            }
+        };
+        self.msgs.clear();
+        self.fds.clear();
+        self.backings.clear();
+        send_res
     }
 }
 
@@ -5528,14 +5924,15 @@ fn try_direct_boot_segment<'a>(
         file_off,
         filesz: seg_len,
         aux0: flags,
-        aux1: 0,
+        aux1: BOOT_FD_NONE,
     };
     Some((msg, backing))
 }
 
-fn map_plan_segments(
+fn enqueue_plan_segments<'a>(
     proc: &NativeProc,
-    plan: &NativeElfPlan,
+    batch: &mut BootBatchBuilder<'a>,
+    plan: &'a NativeElfPlan,
     fast_flag: u64,
     host_page: u64,
 ) -> Result<(), LoadError> {
@@ -5613,16 +6010,14 @@ fn map_plan_segments(
                 file_off,
                 filesz: seg.filesz,
                 aux0: if scan_seg { fast_flag } else { 0 },
-                aux1: 0,
+                aux1: BOOT_FD_NONE,
             };
             (msg, backing)
         };
 
-        send_boot_cmd(proc, &msg, backing.raw_fd()).map_err(LoadError::Memory)?;
-        if (msg.aux0 & u64::from(BOOT_MAP_FLAG_EXEC_MEMFD)) != 0 {
-            sync_memfd_exec_blocked(proc);
-        }
-        drop(backing);
+        batch
+            .push_seg(proc, msg, backing)
+            .map_err(LoadError::Memory)?;
     }
     Ok(())
 }
@@ -5674,10 +6069,18 @@ fn vdso_svc_memfd(host_page: u64) -> Result<(RawFd, u64, u64), LoadError> {
     }
 }
 
-/// Maps Appine's guest `[vdso]` (`vdso::svc_image()`) and read-only `[vvar]` strictly below
-/// `SIGRET_STUB_VA` (< 256 GiB) so guest code never sees the host kernel's vDSO above the VA
-/// ceiling (closing seccomp bypasses and enforcing time-ns offsets / guest CPU clocks).
-fn map_guest_vdso(proc: &NativeProc, host_page: u64) -> Result<(u64, u64, u64, u64), LoadError> {
+struct GuestVdsoLayout {
+    vdso_fd: RawFd,
+    vdso_base: u64,
+    vdso_len: u64,
+    vdso_filesz: u64,
+    vvar_base: u64,
+    vvar_len: u64,
+}
+
+/// Computes the immutable guest `[vvar]` and `[vdso]` layout strictly below `SIGRET_STUB_VA`
+/// (< 256 GiB) so guest code never sees the host kernel's vDSO above the VA ceiling.
+fn guest_vdso_layout(host_page: u64) -> Result<GuestVdsoLayout, LoadError> {
     let (vdso_fd, vdso_len, vdso_filesz) = vdso_svc_memfd(host_page)?;
     let vvar_len = crate::vdso::vvar()
         .and_then(|v| v.len.checked_next_multiple_of(host_page))
@@ -5688,41 +6091,54 @@ fn map_guest_vdso(proc: &NativeProc, host_page: u64) -> Result<(u64, u64, u64, u
     let vvar_base = vdso_base
         .checked_sub(vvar_len)
         .ok_or(LoadError::Memory(Errno::ENOMEM))?;
+    Ok(GuestVdsoLayout {
+        vdso_fd,
+        vdso_base,
+        vdso_len,
+        vdso_filesz,
+        vvar_base,
+        vvar_len,
+    })
+}
 
-    if vvar_len > 0 {
+fn enqueue_guest_vdso(
+    proc: &NativeProc,
+    batch: &mut BootBatchBuilder<'_>,
+    layout: &GuestVdsoLayout,
+) -> Result<(), LoadError> {
+    if layout.vvar_len > 0 {
         let vvar_msg = BootMsg {
             cmd: BOOT_CMD_MAP_SEG,
             prot: libc::PROT_READ as u32,
-            vaddr: vvar_base,
-            memsz: vvar_len,
+            vaddr: layout.vvar_base,
+            memsz: layout.vvar_len,
             file_off: 0,
             filesz: 0,
             aux0: u64::from(BOOT_MAP_FLAG_VVAR),
-            aux1: 0,
+            aux1: BOOT_FD_NONE,
         };
-        send_boot_cmd(proc, &vvar_msg, None).map_err(LoadError::Memory)?;
+        batch
+            .push_seg(proc, vvar_msg, BootSegBacking::None)
+            .map_err(LoadError::Memory)?;
     }
 
     let vdso_msg = BootMsg {
         cmd: BOOT_CMD_MAP_SEG,
         prot: (libc::PROT_READ | libc::PROT_EXEC) as u32,
-        vaddr: vdso_base,
-        memsz: vdso_len,
+        vaddr: layout.vdso_base,
+        memsz: layout.vdso_len,
         file_off: 0,
-        filesz: vdso_filesz,
+        filesz: layout.vdso_filesz,
         aux0: u64::from(BOOT_MAP_FLAG_DIRECT | BOOT_MAP_FLAG_EXEC_MEMFD | BOOT_MAP_FLAG_VDSO),
-        aux1: 0,
+        aux1: BOOT_FD_NONE,
     };
-    send_boot_cmd(proc, &vdso_msg, Some(vdso_fd)).map_err(LoadError::Memory)?;
-    sync_memfd_exec_blocked(proc);
-
-    Ok((vdso_base, vdso_len, vvar_base, vvar_len))
+    batch
+        .push_seg(proc, vdso_msg, BootSegBacking::RawFd(layout.vdso_fd))
+        .map_err(LoadError::Memory)?;
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn setup_initial_stack(
-    proc: &NativeProc,
-    pid: i32,
+fn build_initial_stack_image(
     plan: &NativeElfPlan,
     args: &Args<'_>,
     host_page: u64,
@@ -5731,15 +6147,6 @@ fn setup_initial_stack(
     guest_hwcap2: u64,
 ) -> Result<loader::NativeStackImage, LoadError> {
     let stack_base = STACK_TOP - STACK_SIZE;
-    let stack_msg = BootMsg {
-        cmd: BOOT_CMD_MAP_STACK,
-        prot: (libc::PROT_READ | libc::PROT_WRITE) as u32,
-        vaddr: stack_base,
-        memsz: STACK_SIZE,
-        ..BootMsg::default()
-    };
-    send_boot_cmd(proc, &stack_msg, None).map_err(LoadError::Memory)?;
-
     let mut random = [0u8; 16];
     appine_hal::fill_random(&mut random).map_err(|e| LoadError::Memory(Errno(e)))?;
 
@@ -5773,7 +6180,6 @@ fn setup_initial_stack(
     if stack_img.sp < stack_base {
         return Err(LoadError::ArgumentsTooLong);
     }
-    vm_write(pid, stack_img.sp, &stack_img.bytes).map_err(LoadError::Memory)?;
     Ok(stack_img)
 }
 
@@ -5794,8 +6200,14 @@ pub(crate) fn spawn_and_load(
     let plan: NativeElfPlan = prepared.plan_native_with_page_size(host_page)?;
 
     let use_zygote = zygote_enabled(args.envp);
-    let (pid, direct_child, pidfd, shm, host_ctrl) =
-        spawn_helper_process(helper, use_zygote).map_err(LoadError::Memory)?;
+    let SpawnedHelper {
+        host_pid: pid,
+        direct_child,
+        pidfd,
+        shm,
+        host_ctrl,
+        zygote_hello,
+    } = spawn_helper_process(helper, use_zygote, host_page).map_err(LoadError::Memory)?;
 
     // Wrap immediately in NativeProc so any early error kills/reaps `pid` and releases the reservation!
     let proc =
@@ -5807,30 +6219,36 @@ pub(crate) fn spawn_and_load(
         0
     };
 
-    // 1. Receive BootHello from helper and cache real host HWCAP/HWCAP2.
-    let hello = recv_boot_hello(&proc)?;
+    // 1. Obtain real host HWCAP/HWCAP2 (cached by prewarmed --zygote, or BootHello on direct spawn).
+    let (hello, vdso_premapped) = match zygote_hello {
+        Some(h) => (h, true),
+        None => (recv_boot_hello(&proc)?, false),
+    };
     let guest_hwcap = hello.hwcap;
     let guest_hwcap2 = hello.hwcap2 & !HWCAP2_MASK;
     HOST_HWCAP.store(guest_hwcap, Ordering::Relaxed);
     HOST_HWCAP2.store(guest_hwcap2, Ordering::Relaxed);
 
-    // 2. Map every PT_LOAD segment of main ELF and interpreter ELF, plus guest [vvar]/[vdso].
-    map_plan_segments(&proc, &plan, fast_flag, host_page)?;
-    let (vdso_base, vdso_len, vvar_base, vvar_len) = map_guest_vdso(&proc, host_page)?;
-
-    // 3–4. Map and populate the initial guest stack + auxv.
-    let stack_img = setup_initial_stack(
-        &proc,
-        pid,
+    // 2. Compute [vvar]/[vdso] layout and build the initial stack image locally.
+    let vdso_layout = guest_vdso_layout(host_page)?;
+    let stack_img = build_initial_stack_image(
         &plan,
         args,
         host_page,
-        vdso_base,
+        vdso_layout.vdso_base,
         guest_hwcap,
         guest_hwcap2,
     )?;
 
-    // 5. Send BOOT_CMD_GO -> helper arms sigaltstack, signal handlers, seccomp, and jumps to guest!
+    // 3. Batch PT_LOAD segments (+ [vvar]/[vdso] on direct spawn) + stack + BOOT_CMD_GO into a
+    //    single deduplicated SCM_RIGHTS round-trip (staging <= 8 KiB stacks inline in NativeShm).
+    let mut batch = BootBatchBuilder::new();
+    enqueue_plan_segments(&proc, &mut batch, &plan, fast_flag, host_page)?;
+    if !vdso_premapped {
+        enqueue_guest_vdso(&proc, &mut batch, &vdso_layout)?;
+    }
+
+    let stack_base = STACK_TOP - STACK_SIZE;
     let go_msg = BootMsg {
         cmd: BOOT_CMD_GO,
         prot: fast_flag as u32,
@@ -5841,7 +6259,51 @@ pub(crate) fn spawn_and_load(
         aux0: guest_tid as u64,
         aux1: SIGRET_STUB_VA,
     };
-    send_boot_cmd(&proc, &go_msg, None).map_err(LoadError::Memory)?;
+
+    if stack_img.bytes.len() <= BOOT_INLINE_STACK_MAX {
+        proc.shm.slot(0).write_boot_inline_stack(&stack_img.bytes);
+        let stack_msg = BootMsg {
+            cmd: BOOT_CMD_MAP_STACK,
+            prot: (libc::PROT_READ | libc::PROT_WRITE) as u32,
+            vaddr: stack_base,
+            memsz: STACK_SIZE,
+            file_off: 0,
+            filesz: 0,
+            aux0: stack_img.sp,
+            aux1: stack_img.bytes.len() as u64,
+        };
+        batch
+            .push_msg(&proc, stack_msg)
+            .map_err(LoadError::Memory)?;
+        batch.push_msg(&proc, go_msg).map_err(LoadError::Memory)?;
+        batch.flush(&proc, true).map_err(LoadError::Memory)?;
+    } else {
+        let stack_msg = BootMsg {
+            cmd: BOOT_CMD_MAP_STACK,
+            prot: (libc::PROT_READ | libc::PROT_WRITE) as u32,
+            vaddr: stack_base,
+            memsz: STACK_SIZE,
+            ..BootMsg::default()
+        };
+        batch
+            .push_msg(&proc, stack_msg)
+            .map_err(LoadError::Memory)?;
+        batch.flush(&proc, true).map_err(LoadError::Memory)?;
+        vm_write(pid, stack_img.sp, &stack_img.bytes).map_err(LoadError::Memory)?;
+        batch.push_msg(&proc, go_msg).map_err(LoadError::Memory)?;
+        batch.flush(&proc, true).map_err(LoadError::Memory)?;
+    }
+
+    if batch.used_exec_memfd {
+        sync_memfd_exec_blocked(&proc);
+    }
+
+    let (vdso_base, vdso_len, vvar_base, vvar_len) = (
+        vdso_layout.vdso_base,
+        vdso_layout.vdso_len,
+        vdso_layout.vvar_base,
+        vdso_layout.vvar_len,
+    );
 
     let page_mask = host_page - 1;
     let mut main_file_segs = Vec::new();
@@ -5890,24 +6352,6 @@ pub(crate) fn spawn_and_load(
         main_file_segs,
         interp_file_segs,
     })
-}
-
-fn send_boot_cmd(proc: &NativeProc, msg: &BootMsg, fd: Option<RawFd>) -> Result<(), Errno> {
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            (msg as *const BootMsg).cast::<u8>(),
-            std::mem::size_of::<BootMsg>(),
-        )
-    };
-    let ctrl = lock_unpoison(&proc.ctrl_op);
-    send_ctrl_fds(ctrl.sock.as_raw_fd(), bytes, fd.as_slice())?;
-    let mut st_bytes = [0u8; 4];
-    recv_ctrl_exact(ctrl.sock.as_raw_fd(), &mut st_bytes)?;
-    let status = i32::from_ne_bytes(st_bytes);
-    if status < 0 {
-        return Err(Errno(-status));
-    }
-    Ok(())
 }
 
 // ---- Main per-thread Native Execution RPC Loop ----
@@ -10290,17 +10734,21 @@ VmFlags: rd wr mr mw me ac\n";
         let fb_launch = HelperLaunch::Direct {
             exe: CString::new(fallback_script.to_str().unwrap()).unwrap(),
         };
-        let (pid, direct_child, pidfd, _shm, hctrl) =
-            spawn_helper_process(&fb_launch, true).expect("fallback direct spawn");
-        assert!(direct_child, "expected direct fallback when --zygote exits");
-        assert!(pidfd.is_none());
-        assert!(pid > 0);
+        let spawned = spawn_helper_process(&fb_launch, true, host_page_size())
+            .expect("fallback direct spawn");
+        assert!(
+            spawned.direct_child,
+            "expected direct fallback when --zygote exits"
+        );
+        assert!(spawned.pidfd.is_none());
+        assert!(spawned.zygote_hello.is_none());
+        assert!(spawned.host_pid > 0);
         unsafe {
-            libc::kill(pid, libc::SIGKILL);
+            libc::kill(spawned.host_pid, libc::SIGKILL);
             let mut st: libc::c_int = 0;
-            libc::waitpid(pid, &mut st, 0);
+            libc::waitpid(spawned.host_pid, &mut st, 0);
         }
-        drop(hctrl);
+        drop(spawned.host_ctrl);
     }
 
     #[test]
@@ -10452,6 +10900,13 @@ VmFlags: rd wr mr mw me ac\n";
         })
         .unwrap();
 
+        let shm_for_trim = ShmMapping::create().expect("create shm for trim");
+        recycle_shm(shm_for_trim, None, 0);
+        assert!(
+            !lock_unpoison(&SHM_POOL).is_empty(),
+            "SHM_POOL must hold recycled mapping before trim_memory"
+        );
+
         let before_epoch = exec_cache_epoch();
         machine.trim_memory();
         assert!(
@@ -10461,6 +10916,10 @@ VmFlags: rd wr mr mw me ac\n";
         assert!(
             exec_memfd_try_get(file.as_raw_fd(), 0, page).is_none(),
             "Machine::trim_memory must clear cached exec memfds"
+        );
+        assert!(
+            lock_unpoison(&SHM_POOL).is_empty(),
+            "Machine::trim_memory must drain SHM_POOL"
         );
     }
 
@@ -11827,5 +12286,400 @@ SwapPss:            2048 kB\n";
         drop(r2);
         drop(r1);
         assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base);
+    }
+
+    #[test]
+    fn shm_pool_recycles_resets_quarantines_pidfd_and_rejects_dirty_tail() {
+        let fd_ino = |fd: RawFd| -> u64 {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
+            #[allow(clippy::unnecessary_cast)]
+            {
+                st.st_ino as u64
+            }
+        };
+
+        let pool: Mutex<Vec<PooledShm>> = Mutex::new(Vec::new());
+
+        // 1. Acquire on empty pool creates fresh SHM with slot 0 IDLE and slot 1 FREE.
+        let shm = acquire_shm_from(&pool).expect("fresh shm");
+        let ino1 = fd_ino(shm.fd.as_raw_fd());
+        assert_eq!(shm.slot(0).state().load(Ordering::Acquire), SLOT_IDLE);
+        assert_eq!(shm.slot(1).state().load(Ordering::Acquire), SLOT_FREE);
+
+        // 2. Dirty hdr and slots 0..=2, recycle with max_used_slot = 2, and verify reuse + reset.
+        shm.hdr().id_valid.store(1, Ordering::Release);
+        shm.hdr().hdr_flags.store(HDR_FLAG_MDWE, Ordering::Release);
+        shm.hdr().unmap_tx_seq.store(77, Ordering::Release);
+        for idx in 0..=2 {
+            let slot = shm.slot(idx);
+            slot.state().store(SLOT_REQ_READY, Ordering::Release);
+            unsafe {
+                std::ptr::addr_of_mut!((*slot.ptr).x[0]).write(0xdead_beef_u64 + idx as u64);
+                std::ptr::addr_of_mut!((*slot.ptr).inline_in[0]).write(0xAA);
+                std::ptr::addr_of_mut!((*slot.ptr).inline_out[NATIVE_INLINE_OUT_MAX - 1])
+                    .write(0x55);
+            }
+        }
+        recycle_shm_into(&pool, shm, None, 2);
+
+        let reused = acquire_shm_from(&pool).expect("recycled shm");
+        assert_eq!(
+            fd_ino(reused.fd.as_raw_fd()),
+            ino1,
+            "expected same memfd inode"
+        );
+        assert_eq!(reused.slot_watermark, 2);
+        assert_eq!(reused.hdr().magic, NATIVE_SHM_MAGIC);
+        assert_eq!(reused.hdr().version, NATIVE_SHM_VERSION);
+        assert_eq!(reused.hdr().id_valid.load(Ordering::Acquire), 0);
+        assert_eq!(reused.hdr().hdr_flags.load(Ordering::Acquire), 0);
+        assert_eq!(reused.hdr().unmap_tx_seq.load(Ordering::Acquire), 0);
+        assert_eq!(reused.slot(0).state().load(Ordering::Acquire), SLOT_IDLE);
+        assert_eq!(reused.slot(1).state().load(Ordering::Acquire), SLOT_FREE);
+        assert_eq!(reused.slot(2).state().load(Ordering::Acquire), SLOT_FREE);
+        unsafe {
+            assert_eq!(std::ptr::addr_of!((*reused.slot(0).ptr).x[0]).read(), 0);
+            assert_eq!(
+                std::ptr::addr_of!((*reused.slot(2).ptr).inline_out[NATIVE_INLINE_OUT_MAX - 1])
+                    .read(),
+                0
+            );
+        }
+
+        // 3. Re-recycling the watermark=2 SHM from a single-threaded proc (max_used_slot = 0)
+        //    preserves slot_watermark=2 so has_clean_tail still passes and reuses it.
+        recycle_shm_into(&pool, reused, None, 0);
+        let reused2 = acquire_shm_from(&pool).expect("reused with preserved watermark");
+        assert_eq!(fd_ino(reused2.fd.as_raw_fd()), ino1);
+
+        // 4. Dirtying a far slot beyond slot_watermark triggers has_clean_tail rejection.
+        unsafe {
+            std::ptr::addr_of_mut!((*reused2.slot(24).ptr).x[0]).write(0x1234_5678);
+        }
+        recycle_shm_into(&pool, reused2, None, 0);
+        let fresh_after_dirty = acquire_shm_from(&pool).expect("fresh shm after dirty tail");
+        assert_ne!(
+            fd_ino(fresh_after_dirty.fd.as_raw_fd()),
+            ino1,
+            "dirty tail beyond watermark must not be reused"
+        );
+        drop(fresh_after_dirty);
+
+        // 5. Oversized max_used_slot (> SHM_POOL_MAX_SLOT_TO_RETAIN) is dropped, not pooled.
+        let big = ShmMapping::create().unwrap();
+        recycle_shm_into(&pool, big, None, SHM_POOL_MAX_SLOT_TO_RETAIN + 1);
+        assert!(lock_unpoison(&pool).is_empty());
+
+        // 6. Capacity bound holds at SHM_POOL_CAP.
+        for _ in 0..(SHM_POOL_CAP + 3) {
+            let s = ShmMapping::create().unwrap();
+            recycle_shm_into(&pool, s, None, 0);
+        }
+        assert_eq!(lock_unpoison(&pool).len(), SHM_POOL_CAP);
+        lock_unpoison(&pool).clear();
+
+        // 7. pidfd quarantine: live child blocks reuse; exited child unblocks reuse immediately.
+        let cpid = unsafe { libc::fork() };
+        assert!(cpid >= 0);
+        if cpid == 0 {
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let raw_pfd = unsafe { libc::syscall(libc::SYS_pidfd_open, cpid, 0u32) } as RawFd;
+        if raw_pfd >= 0 {
+            let pfd = unsafe { OwnedFd::from_raw_fd(raw_pfd) };
+            let qshm = ShmMapping::create().unwrap();
+            let qino = fd_ino(qshm.fd.as_raw_fd());
+            recycle_shm_into(&pool, qshm, Some(pfd), 0);
+
+            // While child is alive, acquire must NOT return the quarantined SHM.
+            let other = acquire_shm_from(&pool).unwrap();
+            assert_ne!(fd_ino(other.fd.as_raw_fd()), qino);
+            drop(other);
+            assert_eq!(lock_unpoison(&pool).len(), 1);
+
+            // Kill and reap child; pidfd becomes POLLIN and acquire immediately reuses qino.
+            unsafe {
+                libc::kill(cpid, libc::SIGKILL);
+                let mut st: libc::c_int = 0;
+                libc::waitpid(cpid, &mut st, 0);
+            }
+            let reclaimed = acquire_shm_from(&pool).unwrap();
+            assert_eq!(
+                fd_ino(reclaimed.fd.as_raw_fd()),
+                qino,
+                "quarantined shm must be reused once pidfd reports exited"
+            );
+            drop(reclaimed);
+        } else {
+            unsafe {
+                libc::kill(cpid, libc::SIGKILL);
+                let mut st: libc::c_int = 0;
+                libc::waitpid(cpid, &mut st, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn boot_batch_builder_deduplicates_fds_and_stages_inline_stack() {
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
+        let (proc, gctrl) = make_test_proc(0);
+
+        let dir = TempDir::new("appine-boot-batch-test");
+        let f1_path = dir.join("main.elf");
+        let f2_path = dir.join("ld.so");
+        std::fs::write(&f1_path, b"main-elf-bytes").unwrap();
+        std::fs::write(&f2_path, b"interp-bytes").unwrap();
+        let f1 = std::fs::File::open(&f1_path).unwrap();
+        let f2 = std::fs::File::open(&f2_path).unwrap();
+
+        let stack_payload = b"hello-inline-stack-payload-1234567890";
+        proc.shm.slot(0).write_boot_inline_stack(stack_payload);
+
+        let mut batch = BootBatchBuilder::new();
+        let seg_msg = |vaddr: u64, flags: u32| BootMsg {
+            cmd: BOOT_CMD_MAP_SEG,
+            prot: libc::PROT_READ as u32,
+            vaddr,
+            memsz: 4096,
+            file_off: 0,
+            filesz: 4096,
+            aux0: u64::from(flags),
+            aux1: BOOT_FD_NONE,
+        };
+        batch
+            .push_seg(&proc, seg_msg(0x40_0000, 0), BootSegBacking::Host(&f1))
+            .unwrap();
+        batch
+            .push_seg(&proc, seg_msg(0x41_0000, 0), BootSegBacking::Host(&f1))
+            .unwrap();
+        batch
+            .push_seg(&proc, seg_msg(0x38_0000_0000, 0), BootSegBacking::Host(&f2))
+            .unwrap();
+        batch
+            .push_seg(
+                &proc,
+                seg_msg(0x38_0001_0000, BOOT_MAP_FLAG_EXEC_MEMFD),
+                BootSegBacking::Host(&f2),
+            )
+            .unwrap();
+        batch
+            .push_seg(&proc, seg_msg(0x42_0000, 0), BootSegBacking::Host(&f1))
+            .unwrap();
+        batch
+            .push_seg(
+                &proc,
+                seg_msg(0x3f_f7fe_0000, BOOT_MAP_FLAG_VVAR),
+                BootSegBacking::None,
+            )
+            .unwrap();
+        batch
+            .push_msg(
+                &proc,
+                BootMsg {
+                    cmd: BOOT_CMD_MAP_STACK,
+                    prot: (libc::PROT_READ | libc::PROT_WRITE) as u32,
+                    vaddr: STACK_TOP - STACK_SIZE,
+                    memsz: STACK_SIZE,
+                    file_off: 0,
+                    filesz: 0,
+                    aux0: STACK_TOP - 64,
+                    aux1: stack_payload.len() as u64,
+                },
+            )
+            .unwrap();
+        batch
+            .push_msg(
+                &proc,
+                BootMsg {
+                    cmd: BOOT_CMD_GO,
+                    prot: BOOT_GO_FLAG_FAST_SVC,
+                    vaddr: 0x40_1000,
+                    memsz: STACK_TOP - 64,
+                    file_off: 0x43_0000,
+                    filesz: MMAP_TOP,
+                    aux0: 1,
+                    aux1: SIGRET_STUB_VA,
+                },
+            )
+            .unwrap();
+        assert!(batch.used_exec_memfd);
+
+        // Flush without ACK so we can inspect the exact single SOCK_SEQPACKET datagram on gctrl.
+        batch.flush(&proc, false).unwrap();
+
+        let mut msgs = [BootMsg::default(); 16];
+        let mut cbuf = [0u8; 128];
+        let mut iov = libc::iovec {
+            iov_base: msgs.as_mut_ptr().cast(),
+            iov_len: std::mem::size_of_val(&msgs),
+        };
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_iov = &mut iov;
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = cbuf.as_mut_ptr().cast();
+        hdr.msg_controllen = cbuf.len() as _;
+        let n = unsafe { libc::recvmsg(gctrl.as_raw_fd(), &mut hdr, libc::MSG_CMSG_CLOEXEC) };
+        assert_eq!(n as usize, 8 * std::mem::size_of::<BootMsg>());
+
+        let mut received_fds = Vec::new();
+        unsafe {
+            let mut cm = libc::CMSG_FIRSTHDR(&hdr);
+            while !cm.is_null() {
+                if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
+                    let data_len = (*cm).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    let cnt = data_len / std::mem::size_of::<RawFd>();
+                    let ptr = libc::CMSG_DATA(cm);
+                    for i in 0..cnt {
+                        let mut fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(i * std::mem::size_of::<RawFd>()),
+                            (&mut fd as *mut RawFd).cast::<u8>(),
+                            std::mem::size_of::<RawFd>(),
+                        );
+                        received_fds.push(OwnedFd::from_raw_fd(fd));
+                    }
+                }
+                cm = libc::CMSG_NXTHDR(&hdr, cm);
+            }
+        }
+        assert_eq!(received_fds.len(), 2, "5 segment FDs must deduplicate to 2");
+        assert_eq!(msgs[0].aux1, 0);
+        assert_eq!(msgs[1].aux1, 0);
+        assert_eq!(msgs[2].aux1, 1);
+        assert_eq!(msgs[3].aux1, 1);
+        assert_eq!(msgs[4].aux1, 0);
+        assert_eq!(msgs[5].aux1, BOOT_FD_NONE);
+        assert_eq!(msgs[6].cmd, BOOT_CMD_MAP_STACK);
+        assert_eq!(msgs[6].aux1, stack_payload.len() as u64);
+        assert_eq!(msgs[7].cmd, BOOT_CMD_GO);
+
+        // Verify staged inline stack bytes in slots[0].inline_in match verbatim.
+        let mut staged = vec![0u8; stack_payload.len()];
+        unsafe {
+            let src = std::ptr::addr_of!((*proc.shm.slot(0).ptr).inline_in).cast::<u8>();
+            volatile_copy_from_shm(src, &mut staged);
+        }
+        assert_eq!(staged.as_slice(), stack_payload);
+
+        // Exceeding BOOT_BATCH_MAX_MSGS auto-flushes the first chunk cleanly.
+        for i in 0..(BOOT_BATCH_MAX_MSGS + 2) {
+            batch
+                .push_seg(
+                    &proc,
+                    seg_msg(0x50_0000 + (i as u64) * 4096, BOOT_MAP_FLAG_VVAR),
+                    BootSegBacking::None,
+                )
+                .unwrap();
+        }
+        batch.flush(&proc, false).unwrap();
+
+        let mut chunk1 = vec![BootMsg::default(); BOOT_BATCH_MAX_MSGS];
+        let mut chunk2 = vec![BootMsg::default(); 4];
+        let n1 = unsafe {
+            libc::recv(
+                gctrl.as_raw_fd(),
+                chunk1.as_mut_ptr().cast(),
+                std::mem::size_of_val(chunk1.as_slice()),
+                0,
+            )
+        };
+        let n2 = unsafe {
+            libc::recv(
+                gctrl.as_raw_fd(),
+                chunk2.as_mut_ptr().cast(),
+                std::mem::size_of_val(chunk2.as_slice()),
+                0,
+            )
+        };
+        assert_eq!(
+            n1 as usize,
+            BOOT_BATCH_MAX_MSGS * std::mem::size_of::<BootMsg>()
+        );
+        assert_eq!(n2 as usize, 2 * std::mem::size_of::<BootMsg>());
+    }
+
+    #[test]
+    fn zygote_premap_vdso_protocol_roundtrip_and_validation() {
+        let (host_sock, z_sock) = create_ctrl_socketpair().unwrap();
+        let zpid = unsafe { libc::fork() };
+        assert!(zpid >= 0);
+        if zpid == 0 {
+            drop(host_sock);
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            }
+            let fd = z_sock.as_raw_fd();
+            let mut req = ZygotePremapReq::default();
+            let req_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (&mut req as *mut ZygotePremapReq).cast::<u8>(),
+                    std::mem::size_of::<ZygotePremapReq>(),
+                )
+            };
+            if let Ok(Some(vdso_fd)) = recv_ctrl_exact_with_optional_fd(fd, req_bytes) {
+                drop(vdso_fd);
+                let ok = req.magic == ZYGOTE_MAGIC
+                    && req.cmd == ZYGOTE_CMD_PREMAP_VDSO
+                    && req.vdso_len > 0
+                    && req.vdso_base < GUEST_VA_LIMIT;
+                let resp = ZygotePremapResp {
+                    err: if ok { 0 } else { libc::EINVAL },
+                    memfd_exec_blocked: 0,
+                    hello: BootHello {
+                        magic: NATIVE_SHM_MAGIC,
+                        version: NATIVE_SHM_VERSION,
+                        host_pid: 0,
+                        host_tid: 0,
+                        hwcap: 0x1234,
+                        hwcap2: 0x5678,
+                        host_vdso: GUEST_VA_LIMIT + 0x10000,
+                        helper_base: GUEST_VA_LIMIT + 0x20000,
+                    },
+                };
+                let resp_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        (&resp as *const ZygotePremapResp).cast::<u8>(),
+                        std::mem::size_of::<ZygotePremapResp>(),
+                    )
+                };
+                let _ = send_ctrl_fds(fd, resp_bytes, &[]);
+            }
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        drop(z_sock);
+
+        let helper = HelperLaunch::Direct {
+            exe: CString::new("/usr/libexec/appine/fake-zygote-premap").unwrap(),
+        };
+        let mut client = ZygoteClient::from_parts(helper, zpid, host_sock);
+        let hello = client
+            .premap_vdso(host_page_size())
+            .expect("premap_vdso roundtrip");
+        assert_eq!(hello.hwcap, 0x1234);
+        assert_eq!(hello.hwcap2, 0x5678);
+        assert!(client.premap_hello.is_some());
+        // Second call is an idempotent cached hit (no second socket message sent).
+        let hello2 = client.premap_vdso(host_page_size()).unwrap();
+        assert_eq!(hello2.helper_base, hello.helper_base);
+        drop(client);
+
+        // validate_boot_hello rejects helper_base < GUEST_VA_LIMIT and bad magic/version.
+        let mut bad = hello;
+        bad.helper_base = GUEST_VA_LIMIT - 4096;
+        assert!(validate_boot_hello(&bad).is_err());
+        bad = hello;
+        bad.magic ^= 1;
+        assert!(validate_boot_hello(&bad).is_err());
+        bad = hello;
+        bad.version = NATIVE_SHM_VERSION + 1;
+        assert!(validate_boot_hello(&bad).is_err());
     }
 }

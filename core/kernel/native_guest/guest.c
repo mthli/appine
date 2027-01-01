@@ -258,6 +258,7 @@
 #define EFAULT              14
 #define EEXIST              17
 #define EINVAL              22
+#define EMFILE              24
 #define EDEADLK             35
 #define ENOSYS              38
 #define ETIMEDOUT           110
@@ -619,6 +620,9 @@ __attribute__((visibility("hidden"))) uint32_t g_has_dit;
 static uint64_t g_spin_active_ticks;
 static uint64_t g_spin_mt_ticks;
 static uint64_t g_spin_short_ticks;
+static uint32_t g_sigret_mapped;
+static uint32_t g_zygote_prewarmed;
+static uint32_t g_zygote_vdso_premapped;
 
 static inline uint64_t read_cntvct(void) {
     uint64_t v;
@@ -1408,16 +1412,22 @@ static long recv_ctrl(void *buf, size_t len, int *fds_out, int max_fds, int *nfd
     iov.iov_base = buf;
     iov.iov_len = len;
 
-    _Alignas(size_t) uint8_t cbuf[64];
-    memset(cbuf, 0, sizeof(cbuf));
+    _Alignas(size_t) uint8_t cbuf[320];
+    _Static_assert(sizeof(cbuf) >= sizeof(struct k_cmsghdr) + BOOT_BATCH_MAX_FDS * sizeof(int),
+                   "recv_ctrl cbuf must fit BOOT_BATCH_MAX_FDS");
 
     struct k_msghdr msg;
     memset(&msg, 0, sizeof(msg));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
+    size_t cbuf_used = 0;
     if (fds_out && max_fds > 0) {
+        size_t need = sizeof(struct k_cmsghdr) + (size_t)max_fds * sizeof(int);
+        cbuf_used = (need + sizeof(size_t) - 1u) & ~(sizeof(size_t) - 1u);
+        if (cbuf_used > sizeof(cbuf)) cbuf_used = sizeof(cbuf);
+        memset(cbuf, 0, cbuf_used);
         msg.msg_control = cbuf;
-        msg.msg_controllen = sizeof(cbuf);
+        msg.msg_controllen = cbuf_used;
     }
 
     long r;
@@ -1429,7 +1439,7 @@ static long recv_ctrl(void *buf, size_t len, int *fds_out, int max_fds, int *nfd
 
     if (fds_out && max_fds > 0) {
         size_t clen = msg.msg_controllen;
-        if (clen > sizeof(cbuf)) clen = sizeof(cbuf);
+        if (clen > cbuf_used) clen = cbuf_used;
         int truncated = (msg.msg_flags & MSG_CTRUNC) != 0;
         if (clen >= sizeof(struct k_cmsghdr)) {
             struct k_cmsghdr *cm = (struct k_cmsghdr *)cbuf;
@@ -2142,7 +2152,9 @@ static long map_fd_anon_exec_locked(int recv_fd, uint64_t addr, uint64_t mlen,
 }
 
 static void latch_memfd_exec_blocked(void) {
-    __atomic_store_n(&g_shm->hdr.memfd_exec_blocked, 1u, __ATOMIC_RELEASE);
+    if (g_shm) {
+        __atomic_store_n(&g_shm->hdr.memfd_exec_blocked, 1u, __ATOMIC_RELEASE);
+    }
     if (__atomic_exchange_n(&g_memfd_exec_blocked, 1u, __ATOMIC_RELAXED) == 0) {
         debug_err("appine_native_guest: memfd PROT_EXEC denied by SELinux, using anon fallback\n");
     }
@@ -4579,10 +4591,107 @@ static __attribute__((noreturn)) void boot_fail(int32_t st, int exit_code) {
     host_exit_group(exit_code);
 }
 
-static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfds,
+static int32_t map_sigret_stub(void) {
+    if (!in_guest_va(g_sigret_va, g_page_size) || !is_page_aligned(g_sigret_va)) {
+        return -EINVAL;
+    }
+    long stub = sc6(SYS_mmap, (long)g_sigret_va, (long)g_page_size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (stub != (long)g_sigret_va) {
+        return (stub < 0) ? (int32_t)stub : -ENOMEM;
+    }
+    size_t stub_len = (size_t)(guest_sigret_stub_end - guest_sigret_stub_start);
+    memcpy((void *)(uintptr_t)g_sigret_va, guest_sigret_stub_start, stub_len);
+    clear_icache(g_sigret_va, g_page_size);
+    long mp = sc3(SYS_mprotect, (long)g_sigret_va, (long)g_page_size, PROT_READ | PROT_EXEC);
+    if (mp < 0) {
+        return (int32_t)mp;
+    }
+    g_sigret_mapped = 1u;
+    return 0;
+}
+
+static int32_t map_vvar_region(uint64_t base, uint64_t len) {
+    if (!in_guest_va(base, len) || !is_page_aligned(base) || !is_page_aligned(len)) {
+        return -EINVAL;
+    }
+    long m = sc6(SYS_mmap, (long)base, (long)len, PROT_READ,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (m != (long)base) {
+        return (m < 0) ? (int32_t)m : -ENOMEM;
+    }
+    tracked_va_add_locked(base, len,
+                          VA_FLAG_NO_WRITE | VA_FLAG_NO_EXEC | VA_FLAG_DONTEXPAND, 0);
+    return 0;
+}
+
+static void fill_boot_hello(struct BootHello *hello, int32_t host_pid, int32_t host_tid,
+                            uint64_t hwcap, uint64_t hwcap2, uint64_t host_vdso) {
+    memset(hello, 0, sizeof(*hello));
+    hello->magic = NATIVE_SHM_MAGIC;
+    hello->version = NATIVE_SHM_VERSION;
+    hello->host_pid = host_pid;
+    hello->host_tid = host_tid;
+    hello->hwcap = hwcap;
+    hello->hwcap2 = hwcap2;
+    hello->host_vdso = host_vdso;
+    hello->helper_base = (uint64_t)(uintptr_t)&_start;
+}
+
+static int32_t premap_guest_vdso(const struct ZygotePremapReq *req, int vdso_fd) {
+    if (g_zygote_vdso_premapped) {
+        return 0;
+    }
+    if (req->vvar_len > 0) {
+        int32_t vr = map_vvar_region(req->vvar_base, req->vvar_len);
+        if (vr < 0) {
+            return vr;
+        }
+    }
+    if (req->vdso_len == 0 || req->vdso_filesz > req->vdso_len ||
+        !in_guest_va(req->vdso_base, req->vdso_len) ||
+        !is_page_aligned(req->vdso_base) || !is_page_aligned(req->vdso_len)) {
+        return -EINVAL;
+    }
+    if (!__atomic_load_n(&g_memfd_exec_blocked, __ATOMIC_RELAXED)) {
+        long dm = sc6(SYS_mmap, (long)req->vdso_base, (long)req->vdso_len,
+                      PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, vdso_fd, 0);
+        if (dm == (long)req->vdso_base) {
+            tracked_va_add_locked(req->vdso_base, req->vdso_len, VA_FLAG_VDSO, 0);
+            g_zygote_vdso_premapped = 1u;
+            return 0;
+        }
+        if (dm == -EACCES || dm == -EPERM) {
+            latch_memfd_exec_blocked();
+        }
+    }
+    long am = sc6(SYS_mmap, (long)req->vdso_base, (long)req->vdso_len,
+                  PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (am != (long)req->vdso_base) {
+        return (am < 0) ? (int32_t)am : -ENOMEM;
+    }
+    if (req->vdso_filesz > 0) {
+        long pr = pread_all(vdso_fd, (uint8_t *)(uintptr_t)req->vdso_base, req->vdso_filesz, 0);
+        if (pr < 0) {
+            return (int32_t)pr;
+        }
+    }
+    clear_icache(req->vdso_base, req->vdso_len);
+    long mp = sc3(SYS_mprotect, (long)req->vdso_base, (long)req->vdso_len, PROT_READ | PROT_EXEC);
+    if (mp < 0) {
+        return (int32_t)mp;
+    }
+    tracked_va_add_locked(req->vdso_base, req->vdso_len, VA_FLAG_FILE_ANON | VA_FLAG_VDSO, 0);
+    g_zygote_vdso_premapped = 1u;
+    return 0;
+}
+
+static int32_t boot_map_seg(const struct BootMsg *msg, int seg_fd, int *need_keep_fd_out,
                             uint64_t *prev_seg_end, uint32_t *prev_seg_prot,
                             struct PendingBootSeg *boot_segs, uint32_t *boot_seg_cnt) {
-    int recv_fd = *recv_fd_ptr;
+    *need_keep_fd_out = 0;
     if ((msg->aux0 & BOOT_GO_FLAG_FAST_SVC) != 0) {
         g_fast_svc_enabled = 1u;
     }
@@ -4601,11 +4710,8 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
     }
 
     if ((msg->aux0 & BOOT_MAP_FLAG_VVAR) != 0) {
-        long m = sc6(SYS_mmap, (long)seg_start, (long)seg_len, PROT_READ,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (m != (long)seg_start) return (m < 0) ? (int32_t)m : -ENOMEM;
-        tracked_va_add_locked(seg_start, seg_len,
-                              VA_FLAG_NO_WRITE | VA_FLAG_NO_EXEC | VA_FLAG_DONTEXPAND, 0);
+        int32_t vr = map_vvar_region(seg_start, seg_len);
+        if (vr < 0) return vr;
         *prev_seg_prot = PROT_READ;
         *prev_seg_end = seg_end;
         return 0;
@@ -4618,14 +4724,14 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
      * shares physical RAM across multi-process binaries (Chromium/VS Code/Firefox) instead of
      * duplicating 200+ MiB of anonymous RAM per process. Falls back cleanly to anonymous pread
      * if SELinux denies memfd PROT_EXEC. */
-    if ((msg->aux0 & BOOT_MAP_FLAG_DIRECT) != 0 && !shares_first && nfds == 1 && recv_fd >= 0 &&
+    if ((msg->aux0 & BOOT_MAP_FLAG_DIRECT) != 0 && !shares_first && seg_fd >= 0 &&
         is_page_aligned(msg->vaddr) && is_page_aligned(msg->file_off)) {
         uint32_t dprot = msg->prot & 7u;
         int is_exec_mfd = (msg->aux0 & BOOT_MAP_FLAG_EXEC_MEMFD) != 0;
         int try_direct = !is_exec_mfd || !__atomic_load_n(&g_memfd_exec_blocked, __ATOMIC_RELAXED);
         if (try_direct) {
             long m = sc6(SYS_mmap, (long)seg_start, (long)seg_len, (long)dprot,
-                         MAP_PRIVATE | MAP_FIXED, recv_fd, (long)msg->file_off);
+                         MAP_PRIVATE | MAP_FIXED, seg_fd, (long)msg->file_off);
             if (m == (long)seg_start) {
                 if ((msg->aux0 & BOOT_MAP_FLAG_VDSO) != 0) {
                     tracked_va_add_locked(seg_start, seg_len, VA_FLAG_VDSO, 0);
@@ -4657,10 +4763,10 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
         if (m != (long)seg_start) st = (m < 0) ? (int32_t)m : -ENOMEM;
     }
     if (st == 0 && msg->filesz > 0) {
-        if (nfds != 1 || recv_fd < 0) {
+        if (seg_fd < 0) {
             st = -EINVAL;
         } else {
-            long pr = pread_all(recv_fd, (uint8_t *)msg->vaddr, msg->filesz, msg->file_off);
+            long pr = pread_all(seg_fd, (uint8_t *)msg->vaddr, msg->filesz, msg->file_off);
             if (pr < 0) st = (int32_t)pr;
         }
     }
@@ -4686,11 +4792,12 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
         bs->filesz = msg->filesz;
         bs->prot = prot;
         bs->patch_fd = -1;
-        if ((prot & PROT_EXEC) != 0 && msg->filesz > 0 && recv_fd >= 0 &&
+        if ((prot & PROT_EXEC) != 0 && msg->filesz > 0 && seg_fd >= 0 &&
             (msg->aux0 & BOOT_GO_FLAG_FAST_SVC) != 0) {
-            /* Keep segment FD open until BOOT_CMD_GO runs deferred Fast-SVC patching. */
-            bs->patch_fd = recv_fd;
-            *recv_fd_ptr = -1;
+            /* Keep segment FD open (owned by guest_bootstrap_and_run's keep_fds[]) until
+             * BOOT_CMD_GO runs deferred Fast-SVC patching. */
+            bs->patch_fd = seg_fd;
+            *need_keep_fd_out = 1;
         }
     } else {
         /* Fallback if an ELF somehow exceeds MAX_BOOT_SEGS: finalize immediately. */
@@ -4717,7 +4824,8 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
 
 static void boot_finalize_segments(struct PendingBootSeg *boot_segs, uint32_t boot_seg_cnt) {
     /* Run deferred Fast-SVC patching on all queued executable PT_LOAD segments now that every
-     * segment, stack, g_sigret_va, and [g_brk_start, g_brk_limit) is mapped/known. */
+     * segment, stack, g_sigret_va, and [g_brk_start, g_brk_limit) is mapped/known.
+     * Callers close deduplicated FDs in keep_fds[] after this function returns. */
     for (uint32_t i = 0; i < boot_seg_cnt; i++) {
         if (boot_segs[i].patch_fd >= 0) {
             if (g_fast_svc_enabled) {
@@ -4728,7 +4836,6 @@ static void boot_finalize_segments(struct PendingBootSeg *boot_segs, uint32_t bo
                                        boot_segs[i].file_off,
                                        boot_segs[i].filesz);
             }
-            sc1(SYS_close, boot_segs[i].patch_fd);
             boot_segs[i].patch_fd = -1;
         }
     }
@@ -4772,6 +4879,33 @@ static void boot_finalize_segments(struct PendingBootSeg *boot_segs, uint32_t bo
     }
 }
 
+static int32_t boot_map_stack(const struct BootMsg *m) {
+    if (!in_guest_va(m->vaddr, m->memsz)) {
+        return -ENOMEM;
+    }
+    long map_rc = sc6(SYS_mmap, (long)m->vaddr, (long)m->memsz,
+                      PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    if (map_rc != (long)m->vaddr) {
+        return (map_rc < 0) ? (int32_t)map_rc : -ENOMEM;
+    }
+    if (m->aux1 > 0) {
+        /* Inline stack staged by host in g_shm->slots[0].inline_in..inline_out. */
+        if (m->aux1 > BOOT_INLINE_STACK_MAX ||
+            m->aux0 < m->vaddr ||
+            m->aux0 >= m->vaddr + m->memsz ||
+            m->aux1 > (m->vaddr + m->memsz) - m->aux0) {
+            return -EINVAL;
+        }
+        memcpy((void *)(uintptr_t)m->aux0, g_shm->slots[0].inline_in, (size_t)m->aux1);
+    } else {
+        /* Large stack fallback: ACK so host can vm_write before sending BOOT_CMD_GO. */
+        int32_t ok = 0;
+        send_ctrl(&ok, sizeof(ok));
+    }
+    return 0;
+}
+
 static int str_eq(const char *a, const char *b) {
     if (!a || !b) return 0;
     while (*a && *b) {
@@ -4784,7 +4918,8 @@ static int str_eq(const char *a, const char *b) {
 
 static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, uint64_t hwcap2,
                                                               uint64_t host_vdso,
-                                                              int32_t expected_ppid) {
+                                                              int32_t expected_ppid,
+                                                              uint32_t skip_hello) {
     /* Die immediately if parent (Appine or Zygote) dies unexpectedly (cleared in forked children). */
     sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
     if (expected_ppid > 0 && (int32_t)sc1(SYS_getppid, 0) != expected_ppid) {
@@ -4802,23 +4937,18 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
     }
     g_shm = (struct NativeShm *)shm_map;
 
-    /* Send BootHello to Appine core/kernel */
-    struct BootHello hello;
-    memset(&hello, 0, sizeof(hello));
-    hello.magic = NATIVE_SHM_MAGIC;
-    hello.version = NATIVE_SHM_VERSION;
-    hello.host_pid = (int32_t)sc1(SYS_getpid, 0);
-    hello.host_tid = (int32_t)sc1(SYS_gettid, 0);
-    hello.hwcap = hwcap;
-    hello.hwcap2 = hwcap2;
-    hello.host_vdso = host_vdso;
-    hello.helper_base = (uint64_t)(uintptr_t)&_start;
-
-    if (send_ctrl(&hello, sizeof(hello)) != (long)sizeof(hello)) {
-        host_exit_group(121);
+    int32_t host_tid = (int32_t)sc1(SYS_gettid, 0);
+    if (!skip_hello) {
+        /* Direct-spawn path: send BootHello to Appine core/kernel. Prewarmed Zygote children
+         * skip this round-trip because Zygote already reported HWCAP/vDSO/helper_base once. */
+        struct BootHello hello;
+        fill_boot_hello(&hello, (int32_t)sc1(SYS_getpid, 0), host_tid, hwcap, hwcap2, host_vdso);
+        if (send_ctrl(&hello, sizeof(hello)) != (long)sizeof(hello)) {
+            host_exit_group(121);
+        }
     }
 
-    /* Process bootstrap commands until BOOT_CMD_GO.
+    /* Process batched bootstrap commands until BOOT_CMD_GO.
      * Defer Fast-SVC patching and final mprotect until BOOT_CMD_GO so all PT_LOAD segments,
      * stack, g_sigret_va, and g_brk_start..g_brk_limit are established before island placement. */
     uint64_t entry = 0, guest_sp = 0;
@@ -4827,95 +4957,122 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
     uint32_t prev_seg_prot = 0;
     struct PendingBootSeg boot_segs[MAX_BOOT_SEGS];
     uint32_t boot_seg_cnt = 0;
+    int keep_fds[BOOT_BATCH_MAX_FDS];
+    uint32_t keep_fd_cnt = 0;
 
     for (;;) {
-        struct BootMsg msg;
-        int recv_fd = -1;
+        struct BootMsg batch[BOOT_BATCH_MAX_MSGS];
+        int rfds[BOOT_BATCH_MAX_FDS];
+        uint8_t rfds_kept[BOOT_BATCH_MAX_FDS];
         int nfds = 0;
-        long rr = recv_ctrl(&msg, sizeof(msg), &recv_fd, 1, &nfds);
-        if (rr != (long)sizeof(msg)) {
-            if (recv_fd >= 0) sc1(SYS_close, recv_fd);
+        long rr = recv_ctrl(batch, sizeof(batch), rfds, (int)BOOT_BATCH_MAX_FDS, &nfds);
+        if (rr <= 0 || (rr % (long)sizeof(struct BootMsg)) != 0) {
+            for (int k = 0; k < nfds; k++) {
+                if (rfds[k] >= 0) sc1(SYS_close, rfds[k]);
+            }
             host_exit_group(122);
         }
-
-        if (msg.cmd == BOOT_CMD_MAP_SEG) {
-            int32_t st = boot_map_seg(&msg, &recv_fd, nfds, &prev_seg_end, &prev_seg_prot,
-                                      boot_segs, &boot_seg_cnt);
-            if (recv_fd >= 0) sc1(SYS_close, recv_fd);
-            if (st < 0) boot_fail(st, 123);
-            send_ctrl(&st, sizeof(st));
-            continue;
+        uint32_t nmsgs = (uint32_t)(rr / (long)sizeof(struct BootMsg));
+        for (int k = 0; k < nfds; k++) {
+            rfds_kept[k] = 0u;
         }
 
-        if (msg.cmd == BOOT_CMD_MAP_STACK) {
-            if (recv_fd >= 0) sc1(SYS_close, recv_fd);
-            int32_t st = 0;
-            if (!in_guest_va(msg.vaddr, msg.memsz)) {
-                st = -ENOMEM;
-            } else {
-                long m = sc6(SYS_mmap, (long)msg.vaddr, (long)msg.memsz,
-                             PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-                if (m != (long)msg.vaddr) st = (m < 0) ? (int32_t)m : -ENOMEM;
+        int got_go = 0;
+        for (uint32_t mi = 0; mi < nmsgs; mi++) {
+            const struct BootMsg *m = &batch[mi];
+            if (m->cmd == BOOT_CMD_MAP_SEG) {
+                int seg_fd = -1;
+                if (m->aux1 != BOOT_FD_NONE) {
+                    if (m->aux1 >= (uint64_t)nfds || rfds[m->aux1] < 0) {
+                        boot_fail(-EINVAL, 123);
+                    }
+                    seg_fd = rfds[m->aux1];
+                }
+                int need_keep = 0;
+                int32_t st = boot_map_seg(m, seg_fd, &need_keep, &prev_seg_end, &prev_seg_prot,
+                                          boot_segs, &boot_seg_cnt);
+                if (st < 0) boot_fail(st, 123);
+                if (need_keep && m->aux1 != BOOT_FD_NONE && !rfds_kept[m->aux1]) {
+                    if (keep_fd_cnt >= BOOT_BATCH_MAX_FDS) {
+                        boot_fail(-EMFILE, 123);
+                    }
+                    rfds_kept[m->aux1] = 1u;
+                    keep_fds[keep_fd_cnt++] = seg_fd;
+                }
+                continue;
             }
-            if (st < 0) boot_fail(st, 123);
-            send_ctrl(&st, sizeof(st));
-            continue;
+
+            if (m->cmd == BOOT_CMD_MAP_STACK) {
+                int32_t st = boot_map_stack(m);
+                if (st < 0) boot_fail(st, 123);
+                continue;
+            }
+
+            if (m->cmd == BOOT_CMD_GO) {
+                entry = m->vaddr;
+                guest_sp = m->memsz;
+                g_brk_start = page_up(m->file_off);
+                g_brk_cur = g_brk_start;
+                g_brk_limit = NATIVE_MMAP_FLOOR;
+                g_mmap_cursor = (m->filesz != 0) ? m->filesz : NATIVE_MMAP_TOP;
+                g_large_mmap_cursor = (g_mmap_cursor < NATIVE_LARGE_CAGE_TOP)
+                                          ? g_mmap_cursor
+                                          : NATIVE_LARGE_CAGE_TOP;
+                guest_tid = (int32_t)m->aux0;
+                if (m->aux1 != 0 && m->aux1 != g_sigret_va) {
+                    g_sigret_va = m->aux1;
+                    g_sigret_mapped = 0u;
+                }
+                g_fast_svc_enabled = (m->prot & BOOT_GO_FLAG_FAST_SVC) ? 1u : 0u;
+                got_go = 1;
+                break;
+            }
+
+            host_exit_group(124);
         }
 
-        if (msg.cmd == BOOT_CMD_GO) {
-            if (recv_fd >= 0) sc1(SYS_close, recv_fd);
-            entry = msg.vaddr;
-            guest_sp = msg.memsz;
-            g_brk_start = page_up(msg.file_off);
-            g_brk_cur = g_brk_start;
-            g_brk_limit = NATIVE_MMAP_FLOOR;
-            g_mmap_cursor = (msg.filesz != 0) ? msg.filesz : NATIVE_MMAP_TOP;
-            g_large_mmap_cursor = (g_mmap_cursor < NATIVE_LARGE_CAGE_TOP)
-                                      ? g_mmap_cursor
-                                      : NATIVE_LARGE_CAGE_TOP;
-            guest_tid = (int32_t)msg.aux0;
-            if (msg.aux1 != 0) g_sigret_va = msg.aux1;
-            g_fast_svc_enabled = (msg.prot & BOOT_GO_FLAG_FAST_SVC) ? 1u : 0u;
+        for (int k = 0; k < nfds; k++) {
+            if (!rfds_kept[k] && rfds[k] >= 0) {
+                sc1(SYS_close, rfds[k]);
+            }
+        }
+        if (got_go) {
             break;
         }
-
-        if (recv_fd >= 0) sc1(SYS_close, recv_fd);
-        host_exit_group(124);
     }
 
     /* Map one host-page guest rt_sigreturn stub (< 256 GiB) BEFORE deferred Fast-SVC island
-     * placement so map_near_locked sees g_sigret_va both logically and in the kernel VMA map. */
-    if (!in_guest_va(g_sigret_va, g_page_size) || !is_page_aligned(g_sigret_va)) {
-        boot_fail(-EINVAL, 125);
+     * placement (already pre-mapped and inherited when forked from --zygote). */
+    if (!g_sigret_mapped) {
+        int32_t stub_st = map_sigret_stub();
+        if (stub_st < 0) {
+            boot_fail(stub_st, 125);
+        }
     }
-    long stub = sc6(SYS_mmap, (long)g_sigret_va, (long)g_page_size,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    if (stub != (long)g_sigret_va) {
-        boot_fail(-ENOMEM, 125);
-    }
-    size_t stub_len = (size_t)(guest_sigret_stub_end - guest_sigret_stub_start);
-    memcpy((void *)(uintptr_t)g_sigret_va, guest_sigret_stub_start, stub_len);
-    clear_icache(g_sigret_va, g_page_size);
-    sc3(SYS_mprotect, (long)g_sigret_va, (long)g_page_size, PROT_READ | PROT_EXEC);
 
     boot_finalize_segments(boot_segs, boot_seg_cnt);
+    for (uint32_t i = 0; i < keep_fd_cnt; i++) {
+        sc1(SYS_close, keep_fds[i]);
+    }
 
-    /* Allocate 256 KiB aligned sigaltstack for thread 0 */
+    /* Allocate 256 KiB aligned sigaltstack for thread 0 (already pre-mapped in --zygote). */
     struct ThreadCtx *t0 = alloc_altstack_for_slot(0);
     if (!t0) {
         boot_fail(-ENOMEM, 125);
     }
     t0->guest_tid = guest_tid;
-    register_thread_tid(t0, hello.host_tid);
-    register_altstack(t0);
+    register_thread_tid(t0, host_tid);
+    if (!g_zygote_prewarmed) {
+        register_altstack(t0);
+    }
 
-    g_shm->slots[0].host_tid = hello.host_tid;
+    g_shm->slots[0].host_tid = host_tid;
     g_shm->slots[0].guest_tid = guest_tid;
     __atomic_store_n(&g_shm->slots[0].state, SLOT_IDLE, __ATOMIC_RELEASE);
 
-    install_signal_handlers();
+    if (!g_zygote_prewarmed) {
+        install_signal_handlers();
+    }
 
     long sec_rc = install_seccomp_ip_filter();
     int32_t go_st = (int32_t)sec_rc;
@@ -4928,34 +5085,64 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
     enter_guest_initial(entry, guest_sp);
 }
 
-/* Single-threaded pre-forked Zygote loop: forks fresh helpers without paying execve() + linker64. */
+/* Single-threaded pre-forked Zygote loop: pre-maps immutable guest infrastructure once and
+ * forks fresh helpers without paying execve(), linker64, or repeated static setup. */
 static __attribute__((noreturn)) void zygote_loop(uint64_t hwcap, uint64_t hwcap2,
                                                   uint64_t host_vdso) {
     /* Close fd 3 in case /system/bin/linker64 opened its APK ZipArchiveCache fd there. */
     sc1(SYS_close, NATIVE_FD_SHM);
     sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
 
-    /* Clear any signal mask inherited from /system/bin/linker64 and auto-reap spawned children. */
-    uint64_t zero_mask = 0;
-    sc4(SYS_rt_sigprocmask, SIG_SETMASK, (long)&zero_mask, 0, 8);
-    struct k_sigaction chld;
-    memset(&chld, 0, sizeof(chld));
-    chld.handler = (void (*)(int, void *, void *))1; /* SIG_IGN */
-    chld.flags = SA_NOCLDWAIT;
-    sc4(SYS_rt_sigaction, SIGCHLD, (long)&chld, 0, 8);
+    /* Pre-map SIGRET_STUB_VA, slot 0's 256 KiB altstack, and signal handlers once so every
+     * forked helper inherits them via copy-on-write with zero syscalls or I-cache flushes.
+     * install_signal_handlers() also clears any linker64 signal mask and sets SIGCHLD=SA_NOCLDWAIT. */
+    if (map_sigret_stub() != 0) {
+        host_exit_group(125);
+    }
+    struct ThreadCtx *t0 = alloc_altstack_for_slot(0);
+    if (!t0) {
+        host_exit_group(125);
+    }
+    register_altstack(t0);
+    install_signal_handlers();
+    g_zygote_prewarmed = 1u;
 
     for (;;) {
-        struct ZygoteReq req;
+        union {
+            struct ZygoteReq req;
+            struct ZygotePremapReq premap;
+        } u;
         int rfds[2] = { -1, -1 };
         int nfds = 0;
-        long rr = recv_ctrl(&req, sizeof(req), rfds, 2, &nfds);
+        long rr = recv_ctrl(&u, sizeof(u), rfds, 2, &nfds);
         if (rr <= 0) {
             if (rfds[0] >= 0) sc1(SYS_close, rfds[0]);
             if (rfds[1] >= 0) sc1(SYS_close, rfds[1]);
             host_exit_group(0);
         }
-        if (rr != (long)sizeof(req) || req.magic != ZYGOTE_MAGIC ||
-            req.cmd != ZYGOTE_CMD_SPAWN || nfds != 2 || rfds[0] < 0 || rfds[1] < 0) {
+
+        if (rr == (long)sizeof(struct ZygotePremapReq) &&
+            u.premap.magic == ZYGOTE_MAGIC &&
+            u.premap.cmd == ZYGOTE_CMD_PREMAP_VDSO) {
+            if (rfds[1] >= 0) sc1(SYS_close, rfds[1]);
+            int32_t rc = -EINVAL;
+            if (nfds == 1 && rfds[0] >= 0) {
+                rc = premap_guest_vdso(&u.premap, rfds[0]);
+            }
+            if (rfds[0] >= 0) sc1(SYS_close, rfds[0]);
+            struct ZygotePremapResp resp;
+            memset(&resp, 0, sizeof(resp));
+            resp.err = (rc < 0) ? (int32_t)(-rc) : 0;
+            resp.memfd_exec_blocked = __atomic_load_n(&g_memfd_exec_blocked, __ATOMIC_RELAXED);
+            fill_boot_hello(&resp.hello, 0, 0, hwcap, hwcap2, host_vdso);
+            if (send_ctrl(&resp, sizeof(resp)) != (long)sizeof(resp)) {
+                host_exit_group(0);
+            }
+            continue;
+        }
+
+        if (rr != (long)sizeof(struct ZygoteReq) || u.req.magic != ZYGOTE_MAGIC ||
+            u.req.cmd != ZYGOTE_CMD_SPAWN || nfds != 2 || rfds[0] < 0 || rfds[1] < 0) {
             if (rfds[0] >= 0) sc1(SYS_close, rfds[0]);
             if (rfds[1] >= 0) sc1(SYS_close, rfds[1]);
             struct ZygoteResp err_resp = { -1, EINVAL };
@@ -4977,7 +5164,8 @@ static __attribute__((noreturn)) void zygote_loop(uint64_t hwcap, uint64_t hwcap
         if (fpid == 0) {
             /* Move shm_fd -> 3 and ctrl_fd -> 4 safely (replacing inherited zygote fd 4). */
             install_helper_fds(shm_fd, ctrl_fd, 126);
-            guest_bootstrap_and_run(hwcap, hwcap2, host_vdso, expected_ppid);
+            guest_bootstrap_and_run(hwcap, hwcap2, host_vdso, expected_ppid,
+                                    g_zygote_vdso_premapped);
         }
 
         sc1(SYS_close, shm_fd);
@@ -5062,5 +5250,5 @@ void guest_helper_main(uint64_t *init_sp) {
         }
     }
 
-    guest_bootstrap_and_run(hwcap, hwcap2, host_vdso, 0);
+    guest_bootstrap_and_run(hwcap, hwcap2, host_vdso, 0, 0u);
 }

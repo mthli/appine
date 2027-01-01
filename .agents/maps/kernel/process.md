@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-27 (full refresh: direct source inspection across task, process, cell, kernel, machine, native, vfs/store, and syscall/{mod,proc,fast,misc,sched}; 15 adversarial claims independently verified — 12 confirmed, 3 partial patched)
 >
-> Maintained: 2026-12-30 (targeted verification only since the full mapping; latest change: single-thread `Task::native` ownership, native helper CPU snapshots/accounting, `apply_host` nice forwarding, and synchronous ptrace native clone spawn)
+> Maintained: 2027-01-01 (targeted verification only since the full mapping; latest change: `Machine::trim_memory` now also drains `kernel/native`'s `SHM_POOL` via `native::clear_shm_pool()`)
 
 ## Responsibilities
 
@@ -49,7 +49,7 @@ Root: `core/kernel/src/{task,process,cell}.rs`, `kernel.rs` (except `kernel/boot
 ### Tasks and host threads
 
 - Guest threads run 1:1 on host pthreads (`<= 8` idle in `task::pool`, 5 s linger; `<= 8` spare `Cpu`s). `thread_main` wraps `run` in `catch_unwind` (`kernel::done()`; uncaught panics abort). Under BKL at start, `run` binds `CURRENT`, records `clock`/`cpu_base`/`host_tid`/`ctxt_base`, calls `sched::host_started` (applying nice, ioprio with reuse reset, cgroup-clamped affinity), resolves `SpaceAttachment { space, pending, arena_window }` via `space_of` (passing `&k.direct_arenas` only when `tier.uses_direct_arena()`, skipped if `task.native_exec.get()`), builds `Fast::new`, drops BKL, and runs `load_disk` + `Dbt::attach` (plus `Dbt::set_arena` when `space.uses_arena()`).
-- `Machine::poll` drains `changed_dirs`, optionally samples `rootfs_stats`, `live_processes`, and `guest_cpu_time_ns`, and drains `listens`/`kills`/`power` last inside `bug::host_call` so VFS panics do not drop queued events; `restore_kills` prepends drained kills back on JNI failure. `Machine::trim_memory` snapshots live `DbtSpace`s under BKL, persists them off-BKL, reclaims all sleeping Direct Arena owners under BKL via `direct_arena::reclaim_all_sleeping`, then runs `trim_dbt_pool()`, `direct_arena::trim_idle_superblocks()`, and `native::clear_exec_cache()`, clears `file_maps`/`vfs`, and syncs. `truncate_host_object` locks matching-store kernels in `RUNNING` order across scoped threads (isolating per-thread `HELD` TLS), shoots down `Mm::file_truncated`, and runs `file.set_len(0)` under `display::with_shm_shrink_lock` before unlock.
+- `Machine::poll` drains `changed_dirs`, optionally samples `rootfs_stats`, `live_processes`, and `guest_cpu_time_ns`, and drains `listens`/`kills`/`power` last inside `bug::host_call` so VFS panics do not drop queued events; `restore_kills` prepends drained kills back on JNI failure. `Machine::trim_memory` snapshots live `DbtSpace`s under BKL, persists them off-BKL, reclaims all sleeping Direct Arena owners under BKL via `direct_arena::reclaim_all_sleeping`, then runs `trim_dbt_pool()`, `direct_arena::trim_idle_superblocks()`, `native::clear_exec_cache()`, and `native::clear_shm_pool()`, clears `file_maps`/`vfs`, and syncs. `truncate_host_object` locks matching-store kernels in `RUNNING` order across scoped threads (isolating per-thread `HELD` TLS), shoots down `Mm::file_truncated`, and runs `file.set_len(0)` under `display::with_shm_shrink_lock` before unlock.
 
 ### clone and clone3
 

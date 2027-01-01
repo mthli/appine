@@ -3439,6 +3439,375 @@ void _start(void) {
 }
 
 #[test]
+fn tier3_phase2_zygote_premap_direct_fallback_large_stack_and_shm_pool() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_phase2_zygote_premap_direct_fallback_large_stack_and_shm_pool: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_phase2.so");
+    let (_, guest_src_base) = output("tier3_phase2_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_phase2_bin");
+    let (_, store_dir) = output("tier3_phase2_store");
+    let (_, empty_dir) = output("tier3_phase2_empty");
+    let (_, tar_base) = output("tier3_phase2_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+typedef uint64_t u64;
+typedef uint32_t u32;
+
+#define SYS_openat        56
+#define SYS_close         57
+#define SYS_read          63
+#define SYS_write         64
+#define SYS_exit_group    94
+#define SYS_clock_gettime 113
+#define SYS_kill          129
+#define SYS_rt_sigaction  134
+#define SYS_getpid        172
+#define SYS_clone         220
+#define SYS_execve        221
+#define SYS_wait4         260
+
+#define AT_FDCWD          (-100)
+#define O_RDONLY          0
+#define SIGUSR1           10
+#define SIGSEGV           11
+#define SIGCHLD           17
+#define SA_SIGINFO        0x00000004UL
+
+#define AT_NULL           0
+#define AT_PAGESZ         6
+#define AT_HWCAP          16
+#define AT_RANDOM         25
+#define AT_SYSINFO_EHDR   33
+
+struct k_sigaction {
+    void (*handler)(int, void *, void *);
+    unsigned long flags;
+    void (*restorer)(void);
+    unsigned long mask;
+};
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                     : "memory", "cc");
+    return x0;
+}
+
+static void write_str(const char *s) {
+    u64 n = 0;
+    while (s[n]) n++;
+    sc6(SYS_write, 1, (long)s, (long)n, 0, 0, 0);
+}
+
+__attribute__((noreturn)) static void die(const char *msg, int code) {
+    write_str(msg);
+    sc6(SYS_exit_group, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static int streq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static int starts_with(const char *s, const char *pfx) {
+    while (*pfx) {
+        if (*s != *pfx) return 0;
+        s++;
+        pfx++;
+    }
+    return 1;
+}
+
+static int buf_contains(const char *buf, u64 len, const char *needle) {
+    u64 nlen = 0;
+    while (needle[nlen]) nlen++;
+    if (nlen == 0 || nlen > len) return 0;
+    for (u64 i = 0; i + nlen <= len; i++) {
+        u64 j = 0;
+        while (j < nlen && buf[i + j] == needle[j]) j++;
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static volatile int g_usr1_seen = 0;
+static volatile int g_segv_seen = 0;
+
+static void usr1_handler(int sig, void *si, void *uc) {
+    (void)si;
+    (void)uc;
+    if (sig == SIGUSR1) g_usr1_seen++;
+}
+
+static void segv_handler(int sig, void *si, void *uc_ptr) {
+    (void)si;
+    if (sig == SIGSEGV) {
+        g_segv_seen++;
+        /* Advance ucontext->uc_mcontext.pc (offset 176 + 8 + 31*8 + 8 = 440) past 4-byte ldr. */
+        u64 *pc_ptr = (u64 *)((uint8_t *)uc_ptr + 440);
+        *pc_ptr += 4;
+    }
+}
+
+static void verify_worker(char **envp, u64 *auxv) {
+    /* 1. Verify auxv (AT_SYSINFO_EHDR with ELF header, AT_PAGESZ, AT_RANDOM). */
+    int allow_dbt = 0;
+    for (int i = 0; envp[i]; i++) {
+        if (streq(envp[i], "ALLOW_DBT=1")) allow_dbt = 1;
+    }
+    u64 vdso = 0, pagesz = 0, rnd = 0;
+    for (u64 *p = auxv; p[0] != AT_NULL; p += 2) {
+        if (p[0] == AT_SYSINFO_EHDR) vdso = p[1];
+        else if (p[0] == AT_PAGESZ) pagesz = p[1];
+        else if (p[0] == AT_RANDOM) rnd = p[1];
+    }
+    if (vdso == 0 || (!allow_dbt && vdso >= 0x4000000000ULL)) die("FAIL_VDSO_VA\n", 10);
+    const uint8_t *ehdr = (const uint8_t *)(uintptr_t)vdso;
+    if (ehdr[0] != 0x7f || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F') {
+        die("FAIL_VDSO_ELF\n", 11);
+    }
+    if (pagesz < 4096 || (pagesz & (pagesz - 1)) != 0 || rnd == 0) die("FAIL_AUXV\n", 12);
+
+    /* 2. Verify clock_gettime works. */
+    u64 ts[2] = {0, 0};
+    if (sc6(SYS_clock_gettime, 1, (long)ts, 0, 0, 0, 0) != 0) die("FAIL_CLOCK\n", 13);
+
+    /* 3. Verify SIGUSR1 delivery + SIGRET_STUB_VA return. */
+    struct k_sigaction sa;
+    sa.handler = usr1_handler;
+    sa.flags = SA_SIGINFO;
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (sc6(SYS_rt_sigaction, SIGUSR1, (long)&sa, 0, 8, 0, 0) != 0) die("FAIL_SIGACT_USR1\n", 14);
+    long pid = sc6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    if (sc6(SYS_kill, pid, SIGUSR1, 0, 0, 0, 0) != 0 || g_usr1_seen != 1) {
+        die("FAIL_SIGUSR1\n", 15);
+    }
+
+    /* 4. Verify synchronous SIGSEGV fault handler on inherited slot-0 altstack. */
+    sa.handler = segv_handler;
+    if (sc6(SYS_rt_sigaction, SIGSEGV, (long)&sa, 0, 8, 0, 0) != 0) die("FAIL_SIGACT_SEGV\n", 16);
+    __asm__ volatile(
+        "mov x9, xzr\n"
+        "ldr x9, [x9]\n"
+        ::: "x9", "memory");
+    if (g_segv_seen != 1) die("FAIL_SIGSEGV\n", 17);
+
+    /* 5. Verify /proc/self/maps shows [vdso] and hides SIGRET_STUB_VA (3ff8000000). */
+    long fd = sc6(SYS_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY, 0, 0, 0);
+    if (fd < 0) die("FAIL_OPEN_MAPS\n", 18);
+    static char maps_buf[16384];
+    u64 total = 0;
+    while (total < sizeof(maps_buf) - 1) {
+        long n = sc6(SYS_read, fd, (long)(maps_buf + total), (long)(sizeof(maps_buf) - 1 - total), 0, 0, 0);
+        if (n <= 0) break;
+        total += (u64)n;
+    }
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    if (!buf_contains(maps_buf, total, "[vdso]")) die("FAIL_MAPS_VDSO\n", 19);
+    if (buf_contains(maps_buf, total, "3ff8000000-")) die("FAIL_MAPS_SIGRET_LEAK\n", 20);
+
+    /* 6. If BIG_ENV is present, verify all 24576 payload bytes arrived verbatim (large-stack path). */
+    for (int i = 0; envp[i]; i++) {
+        if (starts_with(envp[i], "BIG_ENV=")) {
+            const char *val = envp[i] + 8;
+            for (u64 k = 0; k < 24576; k++) {
+                char want = (char)('A' + (k % 26));
+                if (val[k] != want) die("FAIL_BIG_ENV_BYTE\n", 21);
+            }
+            if (val[24576] != '\0') die("FAIL_BIG_ENV_LEN\n", 22);
+        }
+    }
+}
+
+__attribute__((used)) void guest_main(u64 *init_sp) {
+    u64 argc = init_sp[0];
+    char **argv = (char **)(init_sp + 1);
+    char **envp = (char **)(init_sp + 1 + argc + 1);
+    u64 *p = (u64 *)envp;
+    while (*p != 0) p++;
+    u64 *auxv = p + 1;
+
+    if (argc >= 2 && streq(argv[1], "worker")) {
+        verify_worker(envp, auxv);
+        sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+
+    /* Driver mode: spawn 12 sequential workers (exceeding SHM_POOL_CAP=8) to exercise
+     * --zygote pre-mapped pages, batched bootstrap, inline/large stack, and SHM pooling. */
+    for (int round = 0; round < 12; round++) {
+        long pid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+        if (pid < 0) die("FAIL_FORK\n", 30);
+        if (pid == 0) {
+            char *wargv[3];
+            wargv[0] = "/phase2_guest";
+            wargv[1] = "worker";
+            wargv[2] = 0;
+            sc6(SYS_execve, (long)wargv[0], (long)wargv, (long)envp, 0, 0, 0);
+            die("FAIL_EXEC\n", 31);
+        }
+        int status = -1;
+        long w = sc6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0);
+        if (w != pid || status != 0) die("FAIL_WAIT_WORKER\n", 32);
+    }
+    write_str("OK_PHASE2_12_EXECS\n");
+    sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+}
+
+__asm__(
+    ".global _start\n"
+    "_start:\n"
+    "  mov x0, sp\n"
+    "  b guest_main\n");
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).expect("write phase2 guest source");
+    compile_freestanding_pie(
+        &cc,
+        &["-fno-stack-protector"],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier3 phase2 guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    std::fs::create_dir_all(&empty_dir).expect("create empty tar dir");
+    std::fs::copy(&guest_bin_path, empty_dir.join("phase2_guest")).expect("copy guest into rootfs");
+    let tar_st = Command::new("tar")
+        .args([
+            "-czf",
+            tar_path.to_str().unwrap(),
+            "-C",
+            empty_dir.to_str().unwrap(),
+            "phase2_guest",
+        ])
+        .status()
+        .expect("tar phase2 rootfs");
+    assert!(tar_st.success(), "tar failed");
+
+    let import_st = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args([
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--import",
+            tar_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("import phase2 store");
+    assert!(import_st.success(), "store import failed");
+
+    let big_env: String = (0..24576)
+        .map(|k| (b'A' + (k % 26) as u8) as char)
+        .collect();
+
+    // Test 5 matrix combinations:
+    //   1) Zygote prewarm + inline stack + Fast-SVC
+    //   2) Direct fallback (APPINE_NATIVE_ZYGOTE=0) + inline stack
+    //   3) Zygote prewarm + large (> 8 KiB) stack vm_write fallback + cap=3 (stays native)
+    //   4) Direct fallback + large (> 8 KiB) stack + Fast-SVC disabled (seccomp SIGSYS path)
+    //   5) Zygote prewarm + APPINE_NATIVE_MAX_PROCS=2 (clean DBT fallback when cap saturates)
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "zygote_inline",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_FAST_SVC", "1"),
+            ],
+        ),
+        (
+            "direct_inline",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "0"),
+                ("APPINE_NATIVE_FAST_SVC", "1"),
+            ],
+        ),
+        (
+            "zygote_large_stack_cap3_native",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_MAX_PROCS", "3"),
+                ("BIG_ENV", big_env.as_str()),
+            ],
+        ),
+        (
+            "direct_large_stack_nofastsvc",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "0"),
+                ("APPINE_NATIVE_FAST_SVC", "0"),
+                ("BIG_ENV", big_env.as_str()),
+            ],
+        ),
+        (
+            "zygote_cap2_dbt_fallback",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_MAX_PROCS", "2"),
+                ("ALLOW_DBT", "1"),
+                ("BIG_ENV", big_env.as_str()),
+            ],
+        ),
+    ];
+
+    for (label, extra_env) in cases {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_appine-run"));
+        cmd.args([
+            "--tier",
+            "3",
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--native-guest",
+            helper_path.to_str().unwrap(),
+        ]);
+        for (k, v) in *extra_env {
+            cmd.args(["--env", &format!("{k}={v}")]);
+        }
+        cmd.args(["--", "/phase2_guest"])
+            .env("APPINE_NATIVE_EXEC", "1");
+        let out = cmd.output().expect("run phase2 case");
+        let out_s = stdout(&out);
+        let err_s = stderr(&out);
+        assert!(
+            out.status.success() && out_s.contains("OK_PHASE2_12_EXECS"),
+            "phase2 case '{label}' failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+            out.status
+        );
+    }
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");

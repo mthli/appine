@@ -35,8 +35,8 @@ Adding `git` to `ALWAYS_DBT_EXACT` in `core/kernel/src/native.rs` would save onl
 | ID | Direction | Target Bottleneck | Primary Files | Workloads Helped | ROI / Risk |
 |---|---|---|---|---|---|
 | **T1** | Eliminate redundant Fast-SVC anon copies & `.text` scans (**T1-a** *Completed*: `no-svc` cache + `PROT_READ` direct boot; **T1-b** *Pending*: pre-patched `memfd`) | Per-exec `pread_all` + ELF scan + island patch + `clear_icache` on `<= 4 MiB` mains, `ld-musl`, `libc.so` *(T1-a done: `git-status` `9.4 ms (3.90×)` → **`6.4 ms (2.73×)`**, `-31.9%`; `sys-spawn` `t3-all` `352.5 ms` → **`244.5 ms`**, `-30.6%`)* | `core/kernel/src/native.rs`, `core/kernel/native_guest/guest.c` | `git-status`, `node-startup`, `java-startup`, `sqlite`, `go-build`, multi-process PSS | **High / Low–Med** |
-| **T2** | Collapse bootstrap IPC round-trips & pre-map static pages in `--zygote` | 10–12 serial `SOCK_SEQPACKET` round-trips + repeated `[vvar]`/`[vdso]`/`sigret` setup per spawn | `core/kernel/src/native.rs`, `core/kernel/native_guest/{guest.c,protocol.h}` | All native `execve` (`git-status`, `sys-spawn`, `go-build`, `node`/`java`) | **High / Low–Med** |
-| **T3** | Pool `NativeShm` (`1.25 MiB` `memfd`) across short-lived helpers | Per-exec `memfd_create` + `ftruncate` + host/helper `mmap` + zero-fault + teardown shootdown | `core/kernel/src/native.rs` | `git-status`, `sys-spawn`, `go-build` | **Medium / Low** |
+| **T2** *(Completed)* | Collapse bootstrap IPC round-trips & pre-map static pages in `--zygote` | 10–12 serial `SOCK_SEQPACKET` round-trips + repeated `[vvar]`/`[vdso]`/`sigret`/altstack/signal setup per spawn *(done with T3: `sys-spawn` `t3-all` `241.9 ms (9.61×)` → **`198.4 ms (8.10×)`**, `-18.0%`; `sh-spawn-100` `t3-all` `134.5 ms` → **`126.7 ms`**, `-5.8%`; `sh-pipe-50` `t3-all` `114.5 ms` → **`108.1 ms`**, `-5.6%`; `git-status` `t3` ratio `2.63×` → **`2.46×`**)* | `core/kernel/src/native.rs`, `core/kernel/native_guest/{guest.c,protocol.h}` | All native `execve` (`git-status`, `sys-spawn`, `go-build`, `node`/`java`) | **High / Low–Med** |
+| **T3** *(Completed)* | Pool `NativeShm` (`1.25 MiB` `memfd`) across short-lived helpers | Per-exec `memfd_create` + `ftruncate` + host/helper `mmap` + zero-fault + teardown shootdown *(done with T2: 8-entry `SHM_POOL` with `pidfd` quarantine, `fstat` clean-tail guard, and `trim_memory`/OOM drain)* | `core/kernel/src/{native,machine,oom}.rs` | `git-status`, `sys-spawn`, `sh-spawn-100`, `go-build` | **Medium / Low** |
 | **T4** | Lazy NEON save/restore in Fast-SVC (**T4-a** *Completed*: `-mgeneral-regs-only` + lazy NEON) & local clock assembly fast path (**T4-b** *Pending*) | Unconditional 512 B `q0..q31` + `fpcr`/`fpsr`/`tpidr_el0` spill/reload on every Fast-SVC call *(T4-a done: `sys-clock` `40.4 ms` → **`37.9 ms (1.25×)`**, `sys-stat` `18.6 ms` → **`17.4 ms (1.05×)`**, `sys-open-close` `49.0 ms` → **`47.0 ms (3.10×)`**)* | `core/kernel/native_guest/{guest_asm.S,guest.c,protocol.h}`, `core/kernel/src/{native,signal,ptrace}.rs`, build scripts | `sys-clock`, `sys-stat`, `sys-open-close`, `sys-pipe-rw`, `git-status`, `git-grep` | **High / Medium** |
 | **T5** *(Completed)* | Wire BKL-free anonymous pipe I/O (`Fast::pipe_io`) into `try_fast_native_rpc` | Global BKL acquisition + `process_vm_{readv,writev}` on every pipe `read`/`write` RPC *(done: `sys-pipe-rw` `55.8 ms (3.25×)` → **`25.4 ms (1.48×)`**, `-54.5%`)* | `core/kernel/src/{native.rs,pipe.rs,syscall/fast.rs}` | `sys-pipe-rw`, `git-grep`, `go-build`, shell/native pipelines | **Med–High / Low** |
 
@@ -69,39 +69,45 @@ In `core/kernel/src/native.rs` (`try_direct_boot_segment`, `map_plan_segments`) 
 
 ---
 
-### T2. Collapse Bootstrap IPC Round-Trips and Pre-Map Static Pages in `--zygote`
+### T2. Collapse Bootstrap IPC Round-Trips and Pre-Map Static Pages in `--zygote` *(Completed — 2027-01-01)*
 
-#### Current Cost
+#### Current Cost *(Pre-T2 Baseline)*
 
 In `spawn_and_load` (`core/kernel/src/native.rs`) and `guest_bootstrap_and_run` (`core/kernel/native_guest/guest.c`):
 
 - Each spawn performs a long chain of synchronous `SOCK_SEQPACKET` round-trips: `ZygoteReq`/`ZygoteResp` → `BootHello` → one `BOOT_CMD_MAP_SEG` + ACK per `PT_LOAD` segment (typically 6–8 across main + interpreter) → `[vvar]` + ACK → `[vdso]` + ACK → `BOOT_CMD_MAP_STACK` + ACK → `process_vm_writev` for initial stack → `BOOT_CMD_GO` + ACK.
-- That totals **10–12 serial cross-process round-trips** before guest instruction 0 executes, plus redundant `mmap` and `clear_icache` calls for pages (`SIGRET_STUB_VA`, `[vvar]`, `[vdso]`) that never change across processes.
+- That totals **10–12 serial cross-process round-trips** before guest instruction 0 executes, plus redundant `mmap`, `clear_icache`, and 71× `rt_sigaction`/`sigaltstack` syscalls for pages (`SIGRET_STUB_VA`, `[vvar]`, `[vdso]`, slot 0 altstack) that never change across processes.
 
-#### Proposed Changes
+#### Implemented Design & A/B Results *(T2 + T3)*
 
 1. **Pre-map immutable guest infrastructure once in `--zygote`**
-   - Map `SIGRET_STUB_VA` (including `memcpy` + `clear_icache` + `mprotect(RX)`), guest `[vvar]`, and guest `[vdso]` (`vdso_svc_memfd`) once during `--zygote` initialization, together with slot 0's `256 KiB` altstack and signal handlers (keeping `install_seccomp_ip_filter()` in the child after segment mapping).
-   - Every forked helper inherits these mappings via copy-on-write with zero bootstrap IPC, zero `mmap`, and zero I-cache maintenance.
-   - Ensure direct-spawn fallback (`APPINE_NATIVE_ZYGOTE=0` or wedged zygote) retains the explicit setup path.
-2. **Batch segment descriptors and deduplicate transferred FDs**
-   - Multiple `PT_LOAD` segments of the same ELF share one underlying FD. Send a deduplicated FD list plus a packed array of `BootMsg` entries in a single `sendmsg(SCM_RIGHTS)` (or pipeline without per-segment ACKs, returning a single status at `BOOT_CMD_GO`).
-   - For typical initial stacks (`<= 4 KiB`–`16 KiB`), copy the initial stack image into `NativeShm` before `BOOT_CMD_GO` so the helper maps the stack and `memcpy`s locally instead of requiring a separate `BOOT_CMD_MAP_STACK` round-trip plus `process_vm_writev`.
+   - `zygote_loop` (`core/kernel/native_guest/guest.c`) now maps `SIGRET_STUB_VA` (`map_sigret_stub` + `clear_icache` + `mprotect(RX)`), allocates and registers slot 0's `256 KiB` altstack (`alloc_altstack_for_slot(0)` + `register_altstack`), and runs `install_signal_handlers()` (eliminating 71 per-exec signal syscalls) once before entering its spawn loop (`g_zygote_prewarmed = 1`), while keeping `PR_SET_PDEATHSIG`, `PR_SET_PTRACER_ANY`, `register_thread_tid`, and `install_seccomp_ip_filter()` in each forked child.
+   - Added `ZYGOTE_CMD_PREMAP_VDSO` (`ZygotePremapReq` 48 B / `ZygotePremapResp` 56 B in `protocol.h` and `ZygoteClient::premap_vdso` in `native.rs`): sent once on a freshly started `--zygote` to pre-map `[vvar]` and guest `[vdso]` (`vdso_svc_memfd`, with null-safe `latch_memfd_exec_blocked()` SELinux anon fallback synced back to host `MEMFD_EXEC_BLOCKED`) and return the template `BootHello` (`hwcap`/`hwcap2`/`host_vdso`/`helper_base`). Subsequent Zygote-spawned children skip `BootHello`, `[vvar]`/`[vdso]` IPC, `SIGRET_STUB_VA`, altstack, and signal-handler setup, while direct-spawn fallback (`APPINE_NATIVE_ZYGOTE=0` or wedged/crashed zygote) retains the explicit setup path.
+2. **Batch segment descriptors, deduplicate transferred FDs, and inline initial stacks (`<= 8 KiB`)**
+   - Added `BootBatchBuilder` (`core/kernel/src/native.rs`) packing up to `BOOT_BATCH_MAX_MSGS = 68` `BootMsg`s and up to `BOOT_BATCH_MAX_FDS = 64` deduplicated `SCM_RIGHTS` FDs (indexed via `BootMsg.aux1` or `BOOT_FD_NONE`, with `320 B` `CmsgBuf` / `recv_ctrl` control buffers and deduplicated `keep_fds[]` closed once after `boot_finalize_segments`) into a single `SOCK_SEQPACKET` datagram + single `go_st` ACK (collapsing bootstrap from ~13–14 serial round-trips to **2**: `ZygoteReq`/`ZygoteResp` + 1 batched bootstrap/`go_st` round-trip).
+   - Staged initial stacks `<= BOOT_INLINE_STACK_MAX` (`8192 B`, verified contiguous across `slots[0].inline_in` + `slots[0].inline_out`) via `SlotRef::write_boot_inline_stack` before `BOOT_CMD_MAP_STACK` so the helper copies locally without a stack ACK or `process_vm_writev`; stacks `> 8192 B` retain the explicit `BOOT_CMD_MAP_STACK (aux1 == 0)` ACK + `vm_write` fallback.
+3. **Same-machine A/B (ARM64 Linux VM, Phase 2 T2 + T3 vs. post-Phase-1 baseline)**:
+   - `sys-spawn` (`appine-t3-all`, 200× `posix_spawn` `/bin/true`): `241.9 ms (9.61×)` → **`198.4 ms (8.10×)`** (**`-18.0%`**, saving `~218 µs`/exec; `appine-t3`: `50.8 ms (2.02×)` → **`49.3 ms (2.01×)`**).
+   - `sh-spawn-100` (`appine-t3-all`): `134.5 ms (8.48×)` → **`126.7 ms (7.94×)`** (**`-5.8%`**).
+   - `sh-pipe-50` (`appine-t3-all`): `114.5 ms (6.43×)` → **`108.1 ms (6.10×)`** (**`-5.6%`**).
+   - `find-usr` (`appine-t3-all`): `28.0 ms (1.44×)` → **`24.3 ms (1.25×)`** (**`-13.2%`**); `git-status` (`appine-t3`): ratio `2.63×` → **`2.46×`** (narrowing gap vs. Tier 1 from `1.61×` to `1.33×`).
+   - `node-startup` (`appine-t3-all`): `42.3 ms (1.47×)` → **`38.8 ms (1.30×)`** (**`-8.3%`**); `sqlite-file` (`appine-t3-all`): `34.2 ms (1.62×)` → **`29.8 ms (1.56×)`** (**`-12.9%`**).
+   - `syscalls_spawn` category geomean (`appine-t3-all`): `1.87×` → **`1.76–1.82×`**; remaining `~990 µs`/exec floor in `sys-spawn` (`t3-all`) and `git-status` is now dominated by per-exec `ld-musl` anon copy + Fast-SVC scanning/patching targeted by **T1-b**.
+4. **Verification (T2 + T3)**: `cargo fmt --check`, `cargo clippy -p appine-kernel -p appine-run --all-targets -- -D warnings`, `cargo test -p appine-kernel --lib` (1,143/1,143 incl. 45/45 `native::` with new `shm_pool_*`, `boot_batch_builder_*`, `zygote_premap_vdso_*`, and `trim_memory_clears_*`), all 13/13 `tier3_*` CLI tests (incl. new `tier3_phase2_zygote_premap_direct_fallback_large_stack_and_shm_pool` covering Zygote inline, `APPINE_NATIVE_ZYGOTE=0`, `24 KiB` large-stack `vm_write` fallback, `APPINE_NATIVE_FAST_SVC=0`, and `APPINE_NATIVE_MAX_PROCS=2` DBT fallback), GCC 14 + Clang 19 + Android NDK `:app:buildNativeGuestDebug` (`verifyNativeGuestElf` + zero FP/SIMD outside `save_live_fp_state`), `difftest -t 3` (21/21 runnable cases), and `ltp -t 3` (46 PASS, 2 CONF, 0 new failures across `execve*`/`fork0*`/`clone0*`/`rt_sig*`/`sigaltstack*`/`munmap0*`/`mprotect0*`/`brk0*`/`clock_gettime0*`).
 
 ---
 
-### T3. Pool `NativeShm` Across Short-Lived Helpers
+### T3. Pool `NativeShm` Across Short-Lived Helpers *(Completed — 2027-01-01)*
 
-#### Current Cost
+#### Current Cost *(Pre-T3 Baseline)*
 
 `ShmMapping::create` (`core/kernel/src/native.rs`) creates a fresh `1,245,248 B` (`NativeShm`) `memfd`, runs `ftruncate`, and `mmap`s it in both host and helper on every `execve`, then unmaps and destroys it on process exit.
 
-#### Proposed Changes
+#### Implemented Design
 
-- Keep a small bounded host-side recycle pool (e.g., 4–8 `ShmMapping` instances, drained on `Machine::trim_memory` / OOM reclaim).
-- Only return a `ShmMapping` to the pool once `NativeProc` confirms the helper process has exited/been reaped (never while a helper or fork child could still hold a mapping).
-- Reset `NativeShmHeader`, `slots[0]` (`SLOT_IDLE`), and any slots touched beyond index 0 (`max_used_slot`) before reuse.
-- Preserves the `ShmMapping::create` invariant that `slots[0] == SLOT_IDLE` before the FD is exposed to any child.
+- Added an 8-entry host-side `SHM_POOL` (`SHM_POOL_CAP = 8`, `SHM_POOL_MAX_SLOT_TO_RETAIN = 8`) in `core/kernel/src/native.rs` with `ShmMapping::acquire()` (used by `alloc_helper_channels` and `execute_fork`) and `clear_shm_pool()` wired into `Machine::trim_memory` (`core/kernel/src/machine.rs`) and `oom::reclaim_dbt_memory` (`core/kernel/src/oom.rs`).
+- `NativeProc` tracks `has_forked: AtomicBool` and `max_used_slot: AtomicUsize` (and acquires a race-free `SYS_pidfd_open` in `execute_fork` while the forked child is blocked in `RPC_FORK_DONE`). In `Drop for NativeProc`, `ManuallyDrop<ShmMapping>` is recycled only when `!has_forked`, `max_used_slot <= 8`, and exit is confirmed (`waitpid` for direct children, `pidfd_is_exited` or `owner_pidfd` non-blocking quarantine for Zygote/forked children, or `kill(pid, 0) == ESRCH` when `pidfd` is unavailable).
+- On pop, `acquire_shm_from` confirms `owner_pidfd` has exited (`POLLIN`), verifies via `fstat` `st_blocks` (`ShmMapping::has_clean_tail`) that no unexpected pages beyond `slot_watermark` were materialized, and zeroes `NativeShmHeader` + `slots[0..=clear_up_to]` (`reset_for_reuse`) before re-establishing `slots[0].state == SLOT_IDLE` (`Release`).
 
 ---
 
@@ -171,7 +177,7 @@ In `core/kernel/src/native.rs` (`is_fast_inline_syscall`, `try_fast_native_rpc`)
 | Phase | Items | Expected Effect | Key Regression Checks |
 |---|---|---|---|
 | **Phase 1 (Quick Wins)** *(Completed)* | **T1-a** *(Done)* (`no-svc` cache for mains), **T4-a** *(Done)* (`-mgeneral-regs-only` + lazy NEON), **T5** *(Done)* (`Fast::pipe_io` in `try_fast_native_pipe_rpc`) | Cuts `sys-pipe-rw` (`3.25×` → `1.48×`), `git-status` (`3.90×` → `2.73×`), `sys-spawn` (`t3-all` `13.96×` → `9.56×`), `sys-clock` (`1.34×` → `1.25×`), `sys-stat` (`1.09×` → `1.05×`), `sys-open-close` (`3.14×` → `3.10×`) | `cargo test -p appine-kernel --lib native::`, `difftest -t 3` (`signals`, `pipe`, `fork`), `ltp -t 3`, GCC + Clang + NDK helper `-Werror` build |
-| **Phase 2 (Startup Redesign)** | **T2** (`--zygote` pre-map + batched bootstrap + inline stack), **T3** (`NativeShm` pool) | Cuts per-exec helper startup floor by removing ~8–10 IPC round-trips, `memfd_create`, and `[vdso]`/`sigret` setup | `tier3_*` CLI tests (incl. `APPINE_NATIVE_ZYGOTE=0`, wedged zygote, `APPINE_NATIVE_MAX_PROCS=2`), Android 4 KiB & 16 KiB + Android 17 SELinux `Enforcing` |
+| **Phase 2 (Startup Redesign)** *(Completed)* | **T2** *(Done)* (`--zygote` pre-map + batched bootstrap + 8 KiB inline stack), **T3** *(Done)* (`NativeShm` pool + `pidfd` quarantine) | Cuts `sys-spawn` (`t3-all` `9.61×` → `8.10×`, `-18.0%`), `sh-spawn-100` (`t3-all` `-5.8%`), `sh-pipe-50` (`t3-all` `-5.6%`), `find-usr` (`t3-all` `-13.2%`), `node-startup` (`t3-all` `-8.3%`), `sqlite-file` (`t3-all` `-12.9%`), and `git-status` ratio (`2.63×` → `2.46×`) | `tier3_*` CLI tests (incl. `APPINE_NATIVE_ZYGOTE=0`, `24 KiB` large stack, wedged zygote, `APPINE_NATIVE_MAX_PROCS=2`), `difftest -t 3`, `ltp -t 3`, Android NDK `:app:buildNativeGuestDebug` |
 | **Phase 3 (Advanced)** | **T1-b** (pre-patched sealed `memfd` for `ld-musl`/`libc`), **T4-b** (assembly/vDSO clock fast path) | Eliminates remaining dynamic-linker patch/copy overhead and brings `sys-clock` `<= 1.0×` | `tier3_cache_coherence_*`, time-ns offset tests (`HDR_FLAG_TIME_NS_OFFSETS`), `APPINE_NATIVE_FAST_SVC=0`, physical-device A/B |
 
 Measure every phase A/B with:

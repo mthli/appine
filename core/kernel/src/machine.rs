@@ -867,6 +867,7 @@ impl Machine {
         appine_engine::trim_dbt_pool();
         crate::direct_arena::trim_idle_superblocks();
         crate::native::clear_exec_cache();
+        crate::native::clear_shm_pool();
         crate::bug::host_call("Machine::trim_memory", || {
             let k = self.shared.lock();
             k.file_maps.clear();

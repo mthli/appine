@@ -106,9 +106,16 @@
 #define BOOT_CMD_MAP_STACK      2u
 #define BOOT_CMD_GO             3u
 
+/* Batched bootstrap limits & inline stack staging in slots[0] (inline_in + inline_out = 8 KiB) */
+#define BOOT_BATCH_MAX_MSGS     68u /* up to 64 PT_LOAD + vvar + vdso + stack + go */
+#define BOOT_BATCH_MAX_FDS      64u
+#define BOOT_FD_NONE            0xffffffffULL
+#define BOOT_INLINE_STACK_MAX   (NATIVE_INLINE_IN_MAX + NATIVE_INLINE_OUT_MAX)
+
 /* Pre-forked Zygote spawner protocol (`libappine_native_guest.so --zygote`) */
 #define ZYGOTE_MAGIC            0x41505A47u /* "APZG" */
 #define ZYGOTE_CMD_SPAWN        1u
+#define ZYGOTE_CMD_PREMAP_VDSO  2u
 
 struct ZygoteReq {
     uint32_t magic;
@@ -129,6 +136,22 @@ struct BootHello {
     uint64_t hwcap2;
     uint64_t host_vdso;
     uint64_t helper_base;
+};
+
+struct ZygotePremapReq {
+    uint32_t magic;
+    uint32_t cmd;
+    uint64_t vvar_base;
+    uint64_t vvar_len;
+    uint64_t vdso_base;
+    uint64_t vdso_len;
+    uint64_t vdso_filesz;
+};
+
+struct ZygotePremapResp {
+    int32_t  err;
+    uint32_t memfd_exec_blocked;
+    struct BootHello hello;
 };
 
 struct BootMsg {
@@ -252,10 +275,16 @@ _Static_assert(offsetof(struct NativeSlot, inline_out_slices) == 1168, "inline_o
 _Static_assert(offsetof(struct NativeSlot, inline_path) == 1280, "inline_path offset");
 _Static_assert(offsetof(struct NativeSlot, inline_in) == 1536, "inline_in offset");
 _Static_assert(offsetof(struct NativeSlot, inline_out) == 5632, "inline_out offset");
+_Static_assert(offsetof(struct NativeSlot, inline_out) ==
+                   offsetof(struct NativeSlot, inline_in) + NATIVE_INLINE_IN_MAX,
+               "inline_in and inline_out must be contiguous for BOOT_INLINE_STACK_MAX");
+_Static_assert(BOOT_INLINE_STACK_MAX == 8192u, "BOOT_INLINE_STACK_MAX must be 8 KiB");
 _Static_assert(sizeof(struct NativeSlot) == 9728, "NativeSlot must be 9728B");
 _Static_assert(sizeof(struct BootHello) == 48, "BootHello must be 48B");
 _Static_assert(sizeof(struct BootMsg) == 56, "BootMsg must be 56B");
 _Static_assert(sizeof(struct ZygoteReq) == 8, "ZygoteReq must be 8B");
 _Static_assert(sizeof(struct ZygoteResp) == 8, "ZygoteResp must be 8B");
+_Static_assert(sizeof(struct ZygotePremapReq) == 48, "ZygotePremapReq must be 48B");
+_Static_assert(sizeof(struct ZygotePremapResp) == 56, "ZygotePremapResp must be 56B");
 
 #endif /* APPINE_NATIVE_GUEST_PROTOCOL_H */
