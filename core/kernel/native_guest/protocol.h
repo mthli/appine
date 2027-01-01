@@ -24,6 +24,7 @@
 #define NATIVE_STACK_TOP        0x3ff0000000ULL /* ~255.75 GiB */
 #define NATIVE_STACK_SIZE       0x0000800000ULL /* 8 MiB */
 #define NATIVE_SIGRET_STUB_VA   0x3ff8000000ULL /* 1 host page RX: mov x8,#139; svc #0 */
+#define NATIVE_FAST_SVC_PTR_OFF 64u             /* +0x40 in SIGRET_STUB_VA: &native_fast_svc_entry */
 
 /* Per-thread sigaltstack size & alignment (256 KiB; ThreadCtx lives at sp & ~(ALTSTACK_SIZE-1)). */
 #define NATIVE_ALTSTACK_SIZE    0x40000ULL
@@ -87,8 +88,9 @@
 #define MAP_FD_FLAG_ACK_VA      (1u << 9)
 #define MAP_FD_FLAG_NO_REWRITE  (1u << 10)
 #define MAP_FD_FLAG_EXEC_MEMFD  (1u << 11)
-#define MAP_FD_FLAG_NO_WRITE    (1u << 12)
-#define MAP_FD_FLAG_NO_EXEC     (1u << 13)
+#define MAP_FD_FLAG_NO_WRITE     (1u << 12)
+#define MAP_FD_FLAG_NO_EXEC      (1u << 13)
+#define MAP_FD_FLAG_PATCHED_EXEC (1u << 14)
 
 /* ACT_RESUME aux_u32 flag bits for RPC_FORK_DONE child (clone without CLONE_VM) */
 #define FORK_RESUME_SET_SP      (1u << 0)
@@ -98,8 +100,27 @@
 #define BOOT_GO_FLAG_FAST_SVC    (1u << 0)
 #define BOOT_MAP_FLAG_DIRECT     (1u << 1)
 #define BOOT_MAP_FLAG_EXEC_MEMFD (1u << 2)
-#define BOOT_MAP_FLAG_VVAR       (1u << 3)
-#define BOOT_MAP_FLAG_VDSO       (1u << 4)
+#define BOOT_MAP_FLAG_VVAR         (1u << 3)
+#define BOOT_MAP_FLAG_VDSO         (1u << 4)
+#define BOOT_MAP_FLAG_PATCHED_EXEC (1u << 5)
+
+/* Position-independent pre-patched Fast-SVC island appended at file offset `seg_len` inside a
+ * sealed ExecMemfdCache memfd (mapped read-only at `seg_start + FAST_SVC_PIC_ISLAND_DELTA`). */
+#define FAST_SVC_PIC_ISLAND_MAGIC   0x49534c4450494331ULL /* "1CIPLDSI" */
+#define FAST_SVC_PIC_ISLAND_DELTA   (-(32LL << 20))       /* -32 MiB (-0x0200_0000) */
+#define FAST_SVC_PIC_MAX_SEG_BYTES  (60ULL << 20)         /* guarantees +/-128 MiB b/bl range */
+#define FAST_SVC_PIC_DISPATCH_OFF   64u
+#define FAST_SVC_PIC_STUBS_OFF      128u
+
+struct FastSvcPicIslandHdr {
+    uint64_t magic;        /* +0x00: FAST_SVC_PIC_ISLAND_MAGIC */
+    uint64_t table_off;    /* +0x08: FAST_SVC_PIC_STUBS_OFF + count * 32 */
+    uint64_t count;        /* +0x10: number of patched svc #0 sites (1..=2048) */
+    int64_t  island_delta; /* +0x18: island_va - seg_start (FAST_SVC_PIC_ISLAND_DELTA) */
+    uint64_t seg_len;      /* +0x20: aligned segment bytes [0..seg_len) in memfd */
+    uint64_t island_len;   /* +0x28: aligned island bytes [seg_len..seg_len+island_len) in memfd */
+    uint64_t _pad[2];      /* +0x30..+0x40 */
+};
 
 /* Bootstrap commands over ctrl_sock (before seccomp is armed) */
 #define BOOT_CMD_MAP_SEG        1u
@@ -291,5 +312,9 @@ _Static_assert(sizeof(struct ZygoteReq) == 8, "ZygoteReq must be 8B");
 _Static_assert(sizeof(struct ZygoteResp) == 8, "ZygoteResp must be 8B");
 _Static_assert(sizeof(struct ZygotePremapReq) == 48, "ZygotePremapReq must be 48B");
 _Static_assert(sizeof(struct ZygotePremapResp) == 56, "ZygotePremapResp must be 56B");
+_Static_assert(sizeof(struct FastSvcPicIslandHdr) == 64, "FastSvcPicIslandHdr must be 64B");
+_Static_assert(offsetof(struct FastSvcPicIslandHdr, table_off) == 8, "table_off offset");
+_Static_assert(NATIVE_SIGRET_STUB_VA == 0x3ff8000000ULL, "PIC island hardcodes SIGRET_STUB_VA");
+_Static_assert(NATIVE_FAST_SVC_PTR_OFF == 64u, "PIC island hardcodes NATIVE_FAST_SVC_PTR_OFF");
 
 #endif /* APPINE_NATIVE_GUEST_PROTOCOL_H */

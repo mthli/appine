@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-29 (full refresh: direct source inspection across mm.rs, direct_arena.rs, syscall/mem.rs, uaccess.rs, and task.rs; 16 adversarial claims independently verified — 13 confirmed, 2 partial patched, 1 refuted patched)
 >
-> Maintained: 2026-12-31 (targeted verification only since the full mapping; latest change: Mm::native_released flag and Mm::release_with_native routing through NativeProc::release_memory)
+> Maintained: 2027-01-01 (targeted verification only since the full mapping; latest change: `reuse_native_ro` in `syscall/mem.rs` now covers `should_scan_fast_svc_lib` non-writable `PROT_EXEC` store mappings via pre-patched `ExecMemfdCache`)
 
 ## Responsibilities
 
@@ -57,7 +57,7 @@ Loader maps RX private anon `[vdso]` (`write_kernel`) and, with host vDSO, forei
 ### `mmap` admission and Tier 3 `kernel/native` routing
 
 1. Dispatch narrows `prot`/`flags` (`fd` to `i32`), validates `prot` (`EINVAL`), applies `READ_IMPLIES_EXEC` (unless writable under MDWE or `on_noexec`), normalizes `MAP_SHARED_VALIDATE`, validates `MAP_DROPPABLE` (`MAP_ANONYMOUS` without `LOCKED | GROWSDOWN | HUGETLB`), and checks `MMAP_MIN_ADDR` (`CAP_SYS_RAWIO`). Alignment uses `native::host_page_size()` when `task.native_exec.get()`, else `PAGE_SIZE`.
-2. File fds check readable/`shared_write`, `noexec`, overlay copy-up, `FS_APPEND_FL`, and `IMMUTABLE`/`F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE`. Regular files obtain `Store::mapping_object` (skipped on `reuse_native_ro` for clean private `PROT_EXEC` store mappings when `!memfd_exec_blocked()` and `!should_scan_fast_svc_lib()`), returning `PinnedStore` / `Tmpfs`; `FuseSnapshot` forbids `shared_write`; `Device::Zero` maps anon (RO shared drops `may_write`); `Fuse` maps `Fill`; `Render`/`DmaBuf`/`AlsaPcm` require `shared`, `!X`, `!growsdown` and map via `mmap_gpu`; `HostOwned` checks `fstat` `S_IFREG`; `Path` -> `EBADF`, others -> `ENODEV`.
+2. File fds check readable/`shared_write`, `noexec`, overlay copy-up, `FS_APPEND_FL`, and `IMMUTABLE`/`F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE`. Regular files obtain `Store::mapping_object` (skipped on `reuse_native_ro` for non-writable clean private `PROT_EXEC` store mappings when `!memfd_exec_blocked()`, including `should_scan_fast_svc_lib` libraries cached via pre-patched `ExecMemfdCache`), returning `PinnedStore` / `Tmpfs`; `FuseSnapshot` forbids `shared_write`; `Device::Zero` maps anon (RO shared drops `may_write`); `Fuse` maps `Fill`; `Render`/`DmaBuf`/`AlsaPcm` require `shared`, `!X`, `!growsdown` and map via `mmap_gpu`; `HostOwned` checks `fstat` `S_IFREG`; `Path` -> `EBADF`, others -> `ENODEV`.
 3. Positive aligned lengths check MDWE, `MAP_LOCKED`, and `lock_future && !MAP_DROPPABLE`. Writable `MAP_SHARED` non-pseudo regular/tmpfs files allocate an `OvlWritableMapHold::for_regular` (attached via `native_alloc_ovl_hold` -> `MapFdArgs::ovl_hold_id` or `set_ovl_writable`). Native tasks reject FUSE `Fill` (`ENODEV`), check `native_has_pinned_overlap` for `MAP_FIXED`, stage `PendingAction::{MapFd, MapAnon}` on `NativeThread` (returning `Ok(0)` for `native::run_loop` RPC handshake, with sparse `memfd` for RO shared `/dev/zero`), while soft-MMU tasks insert VMAs via `BundledLibc` / 128-entry `FileMaps` LRU / anon / `insert_vma`.
 
 ### Anonymous writes and `brk`

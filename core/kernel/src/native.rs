@@ -102,6 +102,7 @@ const MAP_FD_FLAG_NO_REWRITE: u32 = 1 << 10;
 const MAP_FD_FLAG_EXEC_MEMFD: u32 = 1 << 11;
 const MAP_FD_FLAG_NO_WRITE: u32 = 1 << 12;
 const MAP_FD_FLAG_NO_EXEC: u32 = 1 << 13;
+const MAP_FD_FLAG_PATCHED_EXEC: u32 = 1 << 14;
 
 const FORK_RESUME_SET_SP: u32 = 1 << 0;
 const FORK_RESUME_SET_TLS: u32 = 1 << 1;
@@ -303,6 +304,67 @@ const BOOT_MAP_FLAG_DIRECT: u32 = 1 << 1;
 const BOOT_MAP_FLAG_EXEC_MEMFD: u32 = 1 << 2;
 const BOOT_MAP_FLAG_VVAR: u32 = 1 << 3;
 const BOOT_MAP_FLAG_VDSO: u32 = 1 << 4;
+const BOOT_MAP_FLAG_PATCHED_EXEC: u32 = 1 << 5;
+
+const NATIVE_FAST_SVC_PTR_OFF: u64 = 64;
+const FAST_SVC_PIC_ISLAND_MAGIC: u64 = 0x4953_4c44_5049_4331;
+const FAST_SVC_PIC_ISLAND_DELTA: i64 = -(32 << 20);
+const FAST_SVC_PIC_MAX_SEG_BYTES: u64 = 60 << 20;
+const FAST_SVC_PIC_MAX_TAIL_SLACK_BYTES: u64 = 16 << 20;
+const FAST_SVC_PIC_DISPATCH_OFF: u64 = 64;
+const FAST_SVC_PIC_STUBS_OFF: u64 = 128;
+const FAST_SVC_MAX_PATCH_SITES: usize = 2048;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FastSvcPicIslandHdr {
+    magic: u64,
+    table_off: u64,
+    count: u64,
+    island_delta: i64,
+    seg_len: u64,
+    island_len: u64,
+    _pad: [u64; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<FastSvcPicIslandHdr>() == 64);
+const _: () = assert!(std::mem::offset_of!(FastSvcPicIslandHdr, table_off) == 8);
+const _: () = assert!(SIGRET_STUB_VA == 0x3f_f800_0000);
+const _: () = assert!(NATIVE_FAST_SVC_PTR_OFF == 64);
+
+/// 14-instruction (56 B <= 64 B) position-independent Fast-SVC island dispatch placed at
+/// `island_va + 0x40`. Computes `ret_pc = island_va + rel_ret_table[i]` without touching `NZCV`
+/// or any GPR other than `x16`/`x17`, then branches to `*(SIGRET_STUB_VA + 64)`
+/// (`&native_fast_svc_entry`).
+const FAST_SVC_PIC_DISPATCH_INSNS: [u32; 14] = [
+    0x10ff_fe10, // +0x40: adr  x16, -0x40              (x16 = island_va)
+    0xcb10_03d1, // +0x44: sub  x17, x30, x16           (x17 = 0x80 + i * 32 + 16)
+    0xd102_0231, // +0x48: sub  x17, x17, #0x80         (x17 = i * 32 + 16)
+    0xd345_fe31, // +0x4c: lsr  x17, x17, #5            (x17 = i)
+    0xf940_0610, // +0x50: ldr  x16, [x16, #8]          (x16 = hdr.table_off)
+    0x8b11_0e11, // +0x54: add  x17, x16, x17, lsl #3   (x17 = table_off + i * 8)
+    0x10ff_fd50, // +0x58: adr  x16, -0x58              (x16 = island_va)
+    0xf871_6a11, // +0x5c: ldr  x17, [x16, x17]         (x17 = rel_ret_table[i])
+    0x8b11_0211, // +0x60: add  x17, x16, x17           (x17 = site_va + 4)
+    0xf900_0ff1, // +0x64: str  x17, [sp, #24]          ([sp + 24] = ret_pc)
+    0xd2c0_07f0, // +0x68: movz x16, #0x3f, lsl #32     (x16 = 0x3f_0000_0000)
+    0xf2bf_0010, // +0x6c: movk x16, #0xf800, lsl #16   (x16 = SIGRET_STUB_VA)
+    0xf940_2210, // +0x70: ldr  x16, [x16, #64]         (x16 = &native_fast_svc_entry)
+    0xd61f_0200, // +0x74: br   x16
+];
+
+/// 32-byte per-site Fast-SVC stub template (mirrors `fast_svc_stub_template_start` in
+/// `guest_asm.S`, preserving a 128-byte stack red zone via `sub sp, sp, #160`).
+const FAST_SVC_STUB_TEMPLATE_INSNS: [u32; 8] = [
+    0xd102_83ff, // +0:  sub  sp, sp, #160
+    0xa900_7bf0, // +4:  stp  x16, x30, [sp]
+    0xf900_0bf1, // +8:  str  x17, [sp, #16]
+    0xd503_201f, // +12: nop  (patched -> bl dispatch)
+    0xf940_0bf1, // +16: ldr  x17, [sp, #16]
+    0xa940_7bf0, // +20: ldp  x16, x30, [sp]
+    0x9102_83ff, // +24: add  sp, sp, #160
+    0xd503_201f, // +28: nop  (patched -> b site_va + 4)
+];
 
 const BOOT_CMD_MAP_SEG: u32 = 1;
 const BOOT_CMD_MAP_STACK: u32 = 2;
@@ -602,15 +664,30 @@ impl FileIdentity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ExecCacheMode {
+    Unpatched,
+    Patched { scan_off: u64, scan_len: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ExecCacheKey {
     file: FileIdentity,
     seg_off: u64,
     seg_len: u64,
     copy_len: u64,
+    mode: ExecCacheMode,
+}
+
+#[derive(Debug, Clone)]
+struct ExecMemfd {
+    fd: Arc<OwnedFd>,
+    /// Page-aligned PIC Fast-SVC island length appended at `[seg_len..seg_len + island_len)`,
+    /// or `0` when the sealed memfd carries no island (unpatched or 0 patchable `svc #0` sites).
+    island_len: u64,
 }
 
 struct ExecCacheEntry {
-    fd: Arc<OwnedFd>,
+    entry: ExecMemfd,
     bytes: u64,
     last_use: u64,
 }
@@ -676,6 +753,7 @@ impl ExecMemfdCache {
             seg_off,
             seg_len: aligned,
             copy_len,
+            mode: ExecCacheMode::Unpatched,
         };
         Ok((key, copy_len))
     }
@@ -684,7 +762,77 @@ impl ExecMemfdCache {
         Self::key_for_with_page_size(host_fd, seg_off, seg_len, host_page_size())
     }
 
-    fn get_locked(&mut self, key: &ExecCacheKey) -> Option<Arc<OwnedFd>> {
+    fn key_for_patched_with_page_size(
+        host_fd: RawFd,
+        seg_off: u64,
+        seg_len: u64,
+        scan_off: u64,
+        scan_len: u64,
+        page_size: u64,
+    ) -> Result<(ExecCacheKey, u64), Errno> {
+        if page_size < PAGE_SIZE
+            || !page_size.is_power_of_two()
+            || !seg_off.is_multiple_of(page_size)
+            || scan_off < seg_off
+            || (scan_off - seg_off) & 3 != 0
+        {
+            return Err(Errno::EINVAL);
+        }
+        let aligned = seg_len
+            .checked_next_multiple_of(page_size)
+            .filter(|&l| l > 0 && l <= FAST_SVC_PIC_MAX_SEG_BYTES)
+            .ok_or(Errno::EINVAL)?;
+        let file = FileIdentity::from_fd(host_fd)?;
+        if seg_off >= file.file_size {
+            return Err(Errno::EINVAL);
+        }
+        let file_pages_end = file
+            .file_size
+            .checked_next_multiple_of(page_size)
+            .ok_or(Errno::EINVAL)?;
+        // Dynamic linkers (`ld-linux`/`ld-musl`) reserve the full `.text`+gap+`.data`/`.bss`
+        // span in their initial `PROT_READ|PROT_EXEC` mmap before overlaying `.data` via
+        // `MAP_FIXED`, so allow bounded sparse zero tail up to `FAST_SVC_PIC_MAX_TAIL_SLACK_BYTES`.
+        let max_span = file_pages_end
+            .saturating_sub(seg_off)
+            .saturating_add(FAST_SVC_PIC_MAX_TAIL_SLACK_BYTES);
+        if aligned > max_span {
+            return Err(Errno::EINVAL);
+        }
+        let copy_len = aligned.min(file.file_size - seg_off);
+        let max_scan = seg_off.saturating_add(copy_len).saturating_sub(scan_off);
+        let clamped_scan_len = scan_len.min(max_scan);
+        let key = ExecCacheKey {
+            file,
+            seg_off,
+            seg_len: aligned,
+            copy_len,
+            mode: ExecCacheMode::Patched {
+                scan_off,
+                scan_len: clamped_scan_len,
+            },
+        };
+        Ok((key, copy_len))
+    }
+
+    fn key_for_patched(
+        host_fd: RawFd,
+        seg_off: u64,
+        seg_len: u64,
+        scan_off: u64,
+        scan_len: u64,
+    ) -> Result<(ExecCacheKey, u64), Errno> {
+        Self::key_for_patched_with_page_size(
+            host_fd,
+            seg_off,
+            seg_len,
+            scan_off,
+            scan_len,
+            host_page_size(),
+        )
+    }
+
+    fn get_locked(&mut self, key: &ExecCacheKey) -> Option<ExecMemfd> {
         if let Some(entry) = self.entries.get_mut(key) {
             self.clock += 1;
             entry.last_use = self.clock;
@@ -692,16 +840,16 @@ impl ExecMemfdCache {
             {
                 self.hits += 1;
             }
-            return Some(Arc::clone(&entry.fd));
+            return Some(entry.entry.clone());
         }
         None
     }
 
-    fn insert_locked(&mut self, key: ExecCacheKey, fd: Arc<OwnedFd>, bytes: u64) -> Arc<OwnedFd> {
+    fn insert_locked(&mut self, key: ExecCacheKey, item: ExecMemfd, bytes: u64) -> ExecMemfd {
         if let Some(existing) = self.entries.get_mut(&key) {
             self.clock += 1;
             existing.last_use = self.clock;
-            return Arc::clone(&existing.fd);
+            return existing.entry.clone();
         }
         #[cfg(test)]
         {
@@ -729,13 +877,13 @@ impl ExecMemfdCache {
             self.entries.insert(
                 key,
                 ExecCacheEntry {
-                    fd: Arc::clone(&fd),
+                    entry: item.clone(),
                     bytes,
                     last_use: self.clock,
                 },
             );
         }
-        fd
+        item
     }
 
     #[cfg(test)]
@@ -748,15 +896,54 @@ impl ExecMemfdCache {
     ) -> Result<Arc<OwnedFd>, Errno> {
         let (key, copy_len) = Self::key_for_with_page_size(host_fd, seg_off, seg_len, page_size)?;
         if let Some(hit) = self.get_locked(&key) {
+            return Ok(hit.fd);
+        }
+        let mfd = ExecMemfd {
+            fd: Arc::new(build_sealed_exec_memfd(
+                host_fd,
+                seg_off,
+                copy_len,
+                key.seg_len,
+            )?),
+            island_len: 0,
+        };
+        Ok(self.insert_locked(key, mfd, key.seg_len).fd)
+    }
+
+    #[cfg(test)]
+    fn get_or_create_patched_with_page_size(
+        &mut self,
+        host_fd: RawFd,
+        seg_off: u64,
+        seg_len: u64,
+        scan_off: u64,
+        scan_len: u64,
+        page_size: u64,
+    ) -> Result<ExecMemfd, Errno> {
+        let (key, copy_len) = Self::key_for_patched_with_page_size(
+            host_fd, seg_off, seg_len, scan_off, scan_len, page_size,
+        )?;
+        if let Some(hit) = self.get_locked(&key) {
             return Ok(hit);
         }
-        let mfd = Arc::new(build_sealed_exec_memfd(
+        let ExecCacheMode::Patched {
+            scan_off: eff_scan_off,
+            scan_len: eff_scan_len,
+        } = key.mode
+        else {
+            unreachable!();
+        };
+        let item = build_sealed_patched_exec_memfd(
             host_fd,
             seg_off,
             copy_len,
             key.seg_len,
-        )?);
-        Ok(self.insert_locked(key, mfd, key.seg_len))
+            eff_scan_off,
+            eff_scan_len,
+            page_size,
+        )?;
+        let total = key.seg_len.saturating_add(item.island_len);
+        Ok(self.insert_locked(key, item, total))
     }
 
     fn clear(&mut self) {
@@ -770,12 +957,7 @@ impl ExecMemfdCache {
     }
 }
 
-fn build_sealed_exec_memfd(
-    host_fd: RawFd,
-    seg_off: u64,
-    copy_len: u64,
-    aligned_len: u64,
-) -> Result<OwnedFd, Errno> {
+fn create_sized_memfd(total_len: u64) -> Result<OwnedFd, Errno> {
     let raw = unsafe {
         libc::syscall(
             libc::SYS_memfd_create,
@@ -787,7 +969,7 @@ fn build_sealed_exec_memfd(
         return Err(last_errno(libc::ENOMEM));
     }
     let mfd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
-    let size = libc::off_t::try_from(aligned_len).map_err(|_| Errno::ENOMEM)?;
+    let size = libc::off_t::try_from(total_len).map_err(|_| Errno::ENOMEM)?;
     loop {
         if unsafe { libc::ftruncate(mfd.as_raw_fd(), size) } == 0 {
             break;
@@ -797,6 +979,54 @@ fn build_sealed_exec_memfd(
             return Err(err);
         }
     }
+    Ok(mfd)
+}
+
+fn pwrite_all_fd(fd: RawFd, off: u64, data: &[u8]) -> Result<(), Errno> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let write_off = off
+            .checked_add(written as u64)
+            .and_then(|o| libc::off_t::try_from(o).ok())
+            .ok_or(Errno::EIO)?;
+        let nw = unsafe {
+            libc::pwrite(
+                fd,
+                data[written..].as_ptr().cast(),
+                data.len() - written,
+                write_off,
+            )
+        };
+        if nw < 0 {
+            let err = last_errno(libc::EIO);
+            if err == Errno::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+        if nw == 0 {
+            return Err(Errno::EIO);
+        }
+        written += nw as usize;
+    }
+    Ok(())
+}
+
+fn seal_exec_memfd(mfd: &OwnedFd) -> Result<(), Errno> {
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(mfd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(last_errno(libc::EIO));
+    }
+    Ok(())
+}
+
+fn build_sealed_exec_memfd(
+    host_fd: RawFd,
+    seg_off: u64,
+    copy_len: u64,
+    aligned_len: u64,
+) -> Result<OwnedFd, Errno> {
+    let mfd = create_sized_memfd(aligned_len)?;
     let mut buf = [0u8; 64 * 1024];
     let mut done = 0u64;
     while done < copy_len {
@@ -818,39 +1048,252 @@ fn build_sealed_exec_memfd(
             return Err(Errno::EAGAIN);
         }
         let n = nr as usize;
-        let mut written = 0usize;
-        while written < n {
-            let write_off = done
-                .checked_add(written as u64)
-                .and_then(|o| libc::off_t::try_from(o).ok())
-                .ok_or(Errno::EIO)?;
-            let nw = unsafe {
-                libc::pwrite(
-                    mfd.as_raw_fd(),
-                    buf[written..n].as_ptr().cast(),
-                    n - written,
-                    write_off,
-                )
-            };
-            if nw < 0 {
-                let err = last_errno(libc::EIO);
-                if err == Errno::EINTR {
-                    continue;
-                }
-                return Err(err);
-            }
-            if nw == 0 {
-                return Err(Errno::EIO);
-            }
-            written += nw as usize;
-        }
+        pwrite_all_fd(mfd.as_raw_fd(), done, &buf[..n])?;
         done += n as u64;
     }
-    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-    if unsafe { libc::fcntl(mfd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
-        return Err(last_errno(libc::EIO));
-    }
+    seal_exec_memfd(&mfd)?;
     Ok(mfd)
+}
+
+#[inline]
+fn in_arm64_branch_range(pc: i64, target: i64) -> bool {
+    let Some(diff) = target.checked_sub(pc) else {
+        return false;
+    };
+    (diff & 3) == 0 && (-(1i64 << 27)..(1i64 << 27)).contains(&diff)
+}
+
+#[inline]
+fn encode_arm64_branch(is_bl: bool, pc: i64, target: i64) -> u32 {
+    let diff = target.wrapping_sub(pc);
+    let imm26 = ((diff >> 2) as u32) & 0x03ff_ffff;
+    (if is_bl { 0x9400_0000 } else { 0x1400_0000 }) | imm26
+}
+
+/// Parses verified ELF64 LE AArch64 `SHT_PROGBITS | SHF_EXECINSTR` section headers and returns
+/// 4-byte-aligned `[rel_lo, rel_hi)` byte offsets relative to `scan_off` intersecting
+/// `[scan_off, scan_end)` (mirroring `guest.c::patch_elf_exec_segment_locked`).
+fn read_aarch64_elf_exec_sections(
+    host_fd: RawFd,
+    eh_hint: Option<&[u8]>,
+    scan_off: u64,
+    scan_end: u64,
+) -> Result<Vec<(u64, u64)>, Errno> {
+    let mut eh = [0u8; 64];
+    if let Some(hint) = eh_hint
+        && hint.len() >= 64
+    {
+        eh.copy_from_slice(&hint[..64]);
+    } else if pread_full_or_eof(host_fd, 0, &mut eh)? != eh.len() {
+        return Ok(Vec::new());
+    }
+    if &eh[0..4] != b"\x7fELF" || eh[4] != 2 || eh[5] != 1 {
+        return Ok(Vec::new());
+    }
+    let e_machine = u16::from_le_bytes([eh[18], eh[19]]);
+    let e_shoff = u64::from_le_bytes(eh[40..48].try_into().unwrap());
+    let e_shentsize = u16::from_le_bytes([eh[58], eh[59]]);
+    let e_shnum = u16::from_le_bytes([eh[60], eh[61]]);
+    if e_machine != ELF_EM_AARCH64
+        || e_shoff == 0
+        || e_shentsize != 64
+        || e_shnum == 0
+        || e_shnum > ELF_MAX_SHNUM
+    {
+        return Ok(Vec::new());
+    }
+
+    let sh_bytes = usize::from(e_shnum) * 64;
+    let mut shdrs = vec![0u8; sh_bytes];
+    if pread_full_or_eof(host_fd, e_shoff, &mut shdrs)? != sh_bytes {
+        return Ok(Vec::new());
+    }
+
+    let mut ranges = Vec::new();
+    for sh in shdrs.chunks_exact(64) {
+        let sh_type = u32::from_le_bytes(sh[4..8].try_into().unwrap());
+        let sh_flags = u64::from_le_bytes(sh[8..16].try_into().unwrap());
+        let sh_offset = u64::from_le_bytes(sh[24..32].try_into().unwrap());
+        let sh_size = u64::from_le_bytes(sh[32..40].try_into().unwrap());
+        if sh_type != ELF_SHT_PROGBITS || (sh_flags & ELF_SHF_EXECINSTR) == 0 || sh_size < 4 {
+            continue;
+        }
+        let Some(sh_end) = sh_offset.checked_add(sh_size) else {
+            continue;
+        };
+        let s_lo = sh_offset.max(scan_off);
+        let s_hi = sh_end.min(scan_end);
+        if s_lo >= s_hi {
+            continue;
+        }
+        let Some(rel_lo) = (s_lo - scan_off).checked_add(3).map(|v| v & !3) else {
+            continue;
+        };
+        let rel_hi = ((s_hi - scan_off) & !3).min(1u64 << 32);
+        if rel_lo < rel_hi {
+            ranges.push((rel_lo, rel_hi));
+        }
+    }
+    Ok(ranges)
+}
+
+/// Scans in-memory segment bytes `[seg_off..seg_off + seg_bytes.len())` across verified ELF64 LE
+/// AArch64 `SHT_PROGBITS | SHF_EXECINSTR` sections intersecting `[scan_off..scan_off + scan_len)`,
+/// returning patchable `svc #0` byte offsets relative to `seg_off` (mirroring
+/// `guest.c::patch_elf_exec_segment_locked`).
+fn elf_collect_patchable_svc_sites(
+    host_fd: RawFd,
+    seg_off: u64,
+    seg_bytes: &[u8],
+    scan_off: u64,
+    scan_len: u64,
+) -> Result<Vec<u32>, Errno> {
+    if scan_len < 4 || scan_off < seg_off || (scan_off - seg_off) & 3 != 0 {
+        return Ok(Vec::new());
+    }
+    let Some(scan_end) = scan_off.checked_add(scan_len) else {
+        return Ok(Vec::new());
+    };
+    let eh_hint = (seg_off == 0).then_some(seg_bytes);
+    let ranges = read_aarch64_elf_exec_sections(host_fd, eh_hint, scan_off, scan_end)?;
+    let scan_rel_base = scan_off - seg_off;
+    let seg_bytes_len = seg_bytes.len() as u64;
+    let mut sites = Vec::new();
+    for (rel_lo, rel_hi) in ranges {
+        let mut off = rel_lo;
+        while off + 4 <= rel_hi && sites.len() < FAST_SVC_MAX_PATCH_SITES {
+            let buf_off = scan_rel_base + off;
+            if buf_off + 4 > seg_bytes_len {
+                break;
+            }
+            let bi = buf_off as usize;
+            let w = u32::from_le_bytes(seg_bytes[bi..bi + 4].try_into().unwrap());
+            if w == INSN_SVC0 {
+                let skip = off >= 4 && {
+                    let prev = u32::from_le_bytes(seg_bytes[bi - 4..bi].try_into().unwrap());
+                    is_skip_fast_svc_prev(prev)
+                };
+                if !skip {
+                    sites.push(buf_off as u32);
+                }
+            }
+            off += 4;
+        }
+        if sites.len() >= FAST_SVC_MAX_PATCH_SITES {
+            break;
+        }
+    }
+    Ok(sites)
+}
+
+/// Builds a sealed executable `memfd` containing `[0..aligned_len)` (with eligible `svc #0`
+/// instructions pre-patched to PC-relative branches targeting `FAST_SVC_PIC_ISLAND_DELTA`) and
+/// `[aligned_len..aligned_len + island_len)` (a position-independent Fast-SVC island). If no
+/// patchable `svc #0` sites exist, returns an unpatched sealed `memfd` with `island_len == 0`.
+fn build_sealed_patched_exec_memfd(
+    host_fd: RawFd,
+    seg_off: u64,
+    copy_len: u64,
+    aligned_len: u64,
+    scan_off: u64,
+    scan_len: u64,
+    page_size: u64,
+) -> Result<ExecMemfd, Errno> {
+    let copy_usize = usize::try_from(copy_len).map_err(|_| Errno::ENOMEM)?;
+    let mut seg_bytes = vec![0u8; copy_usize];
+    let got = pread_full_or_eof(host_fd, seg_off, &mut seg_bytes)?;
+    if got != copy_usize {
+        // Backing file was concurrently truncated below `copy_len`: do not poison the cache.
+        return Err(Errno::EAGAIN);
+    }
+
+    let sites = elf_collect_patchable_svc_sites(host_fd, seg_off, &seg_bytes, scan_off, scan_len)?;
+    if sites.is_empty() {
+        let mfd = create_sized_memfd(aligned_len)?;
+        pwrite_all_fd(mfd.as_raw_fd(), 0, &seg_bytes)?;
+        seal_exec_memfd(&mfd)?;
+        return Ok(ExecMemfd {
+            fd: Arc::new(mfd),
+            island_len: 0,
+        });
+    }
+
+    let site_cnt = sites.len() as u64;
+    let table_off = FAST_SVC_PIC_STUBS_OFF + site_cnt * 32;
+    let island_len = (table_off + site_cnt * 8)
+        .checked_next_multiple_of(page_size)
+        .ok_or(Errno::ENOMEM)?;
+    let delta = FAST_SVC_PIC_ISLAND_DELTA;
+
+    for (i, &site_off) in sites.iter().enumerate() {
+        let site_rel = i64::from(site_off);
+        let stub_rel = delta + (FAST_SVC_PIC_STUBS_OFF + (i as u64) * 32) as i64;
+        let disp_rel = delta + FAST_SVC_PIC_DISPATCH_OFF as i64;
+        if !in_arm64_branch_range(site_rel, stub_rel)
+            || !in_arm64_branch_range(stub_rel + 12, disp_rel)
+            || !in_arm64_branch_range(stub_rel + 28, site_rel + 4)
+        {
+            return Err(Errno::ERANGE);
+        }
+    }
+
+    let island_usize = usize::try_from(island_len).map_err(|_| Errno::ENOMEM)?;
+    let mut island_bytes = vec![0u8; island_usize];
+
+    let hdr = FastSvcPicIslandHdr {
+        magic: FAST_SVC_PIC_ISLAND_MAGIC,
+        table_off,
+        count: site_cnt,
+        island_delta: delta,
+        seg_len: aligned_len,
+        island_len,
+        _pad: [0; 2],
+    };
+    let hdr_bytes = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(&hdr).cast::<u8>(),
+            std::mem::size_of::<FastSvcPicIslandHdr>(),
+        )
+    };
+    island_bytes[..hdr_bytes.len()].copy_from_slice(hdr_bytes);
+
+    let disp_base = FAST_SVC_PIC_DISPATCH_OFF as usize;
+    for (idx, &insn) in FAST_SVC_PIC_DISPATCH_INSNS.iter().enumerate() {
+        let off = disp_base + idx * 4;
+        island_bytes[off..off + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
+    let disp_rel = delta + FAST_SVC_PIC_DISPATCH_OFF as i64;
+    for (i, &site_off) in sites.iter().enumerate() {
+        let site_rel = i64::from(site_off);
+        let stub_off = (FAST_SVC_PIC_STUBS_OFF + (i as u64) * 32) as usize;
+        let stub_rel = delta + stub_off as i64;
+        let mut stub = FAST_SVC_STUB_TEMPLATE_INSNS;
+        stub[3] = encode_arm64_branch(true, stub_rel + 12, disp_rel);
+        stub[7] = encode_arm64_branch(false, stub_rel + 28, site_rel + 4);
+        for (idx, &insn) in stub.iter().enumerate() {
+            let off = stub_off + idx * 4;
+            island_bytes[off..off + 4].copy_from_slice(&insn.to_le_bytes());
+        }
+
+        let rel_ret = (site_rel + 4) - delta;
+        let tbl_pos = (table_off + (i as u64) * 8) as usize;
+        island_bytes[tbl_pos..tbl_pos + 8].copy_from_slice(&rel_ret.to_le_bytes());
+
+        let branch_to_stub = encode_arm64_branch(false, site_rel, stub_rel);
+        let so = site_off as usize;
+        seg_bytes[so..so + 4].copy_from_slice(&branch_to_stub.to_le_bytes());
+    }
+
+    let total_len = aligned_len.checked_add(island_len).ok_or(Errno::ENOMEM)?;
+    let mfd = create_sized_memfd(total_len)?;
+    pwrite_all_fd(mfd.as_raw_fd(), 0, &seg_bytes)?;
+    pwrite_all_fd(mfd.as_raw_fd(), aligned_len, &island_bytes)?;
+    seal_exec_memfd(&mfd)?;
+    Ok(ExecMemfd {
+        fd: Arc::new(mfd),
+        island_len,
+    })
 }
 
 static EXEC_CACHE: OnceLock<Mutex<ExecMemfdCache>> = OnceLock::new();
@@ -1054,58 +1497,9 @@ fn elf_exec_seg_has_patchable_svc(
     let Some(seg_file_end) = file_off.checked_add(filesz) else {
         return Ok(false);
     };
-
-    let mut eh = [0u8; 64];
-    if pread_full_or_eof(host_fd, 0, &mut eh)? != eh.len() {
-        return Ok(false);
-    }
-    if &eh[0..4] != b"\x7fELF" || eh[4] != 2 || eh[5] != 1 {
-        return Ok(false);
-    }
-    let e_machine = u16::from_le_bytes([eh[18], eh[19]]);
-    let e_shoff = u64::from_le_bytes(eh[40..48].try_into().unwrap());
-    let e_shentsize = u16::from_le_bytes([eh[58], eh[59]]);
-    let e_shnum = u16::from_le_bytes([eh[60], eh[61]]);
-    if e_machine != ELF_EM_AARCH64
-        || e_shoff == 0
-        || e_shentsize != 64
-        || e_shnum == 0
-        || e_shnum > ELF_MAX_SHNUM
-    {
-        return Ok(false);
-    }
-
-    let sh_bytes = usize::from(e_shnum) * 64;
-    let mut shdrs = vec![0u8; sh_bytes];
-    if pread_full_or_eof(host_fd, e_shoff, &mut shdrs)? != sh_bytes {
-        return Ok(false);
-    }
-
+    let ranges = read_aarch64_elf_exec_sections(host_fd, None, file_off, seg_file_end)?;
     let mut buf = [0u8; 64 * 1024];
-    for sh in shdrs.chunks_exact(64) {
-        let sh_type = u32::from_le_bytes(sh[4..8].try_into().unwrap());
-        let sh_flags = u64::from_le_bytes(sh[8..16].try_into().unwrap());
-        let sh_offset = u64::from_le_bytes(sh[24..32].try_into().unwrap());
-        let sh_size = u64::from_le_bytes(sh[32..40].try_into().unwrap());
-        if sh_type != ELF_SHT_PROGBITS || (sh_flags & ELF_SHF_EXECINSTR) == 0 || sh_size < 4 {
-            continue;
-        }
-        let Some(sh_end) = sh_offset.checked_add(sh_size) else {
-            continue;
-        };
-        let s_lo = sh_offset.max(file_off);
-        let s_hi = sh_end.min(seg_file_end);
-        if s_lo >= s_hi {
-            continue;
-        }
-        let Some(rel_lo) = (s_lo - file_off).checked_add(3).map(|v| v & !3) else {
-            continue;
-        };
-        let rel_hi = ((s_hi - file_off) & !3).min(1u64 << 32);
-        if rel_lo >= rel_hi {
-            continue;
-        }
-
+    for (rel_lo, rel_hi) in ranges {
         let mut prev_word = if rel_lo >= 4 {
             let mut prev_bytes = [0u8; 4];
             if pread_full_or_eof(host_fd, file_off + rel_lo - 4, &mut prev_bytes)? == 4 {
@@ -1196,31 +1590,65 @@ fn exec_memfd_try_get_in(
     host_fd: RawFd,
     seg_off: u64,
     seg_len: u64,
-) -> Option<Arc<OwnedFd>> {
+) -> Option<ExecMemfd> {
     let (key, _) = ExecMemfdCache::key_for(host_fd, seg_off, seg_len).ok()?;
     let mut cache = lock_unpoison(cache_lock);
     cache.get_locked(&key)
 }
 
-fn exec_memfd_try_get(host_fd: RawFd, seg_off: u64, seg_len: u64) -> Option<Arc<OwnedFd>> {
+fn exec_memfd_try_get(host_fd: RawFd, seg_off: u64, seg_len: u64) -> Option<ExecMemfd> {
     exec_memfd_try_get_in(global_exec_cache(), host_fd, seg_off, seg_len)
+}
+
+fn exec_memfd_try_get_patched_in(
+    cache_lock: &Mutex<ExecMemfdCache>,
+    host_fd: RawFd,
+    seg_off: u64,
+    seg_len: u64,
+    scan_off: u64,
+    scan_len: u64,
+) -> Option<ExecMemfd> {
+    let (key, _) =
+        ExecMemfdCache::key_for_patched(host_fd, seg_off, seg_len, scan_off, scan_len).ok()?;
+    let mut cache = lock_unpoison(cache_lock);
+    cache.get_locked(&key)
+}
+
+fn exec_memfd_try_get_patched(
+    host_fd: RawFd,
+    seg_off: u64,
+    seg_len: u64,
+    scan_off: u64,
+    scan_len: u64,
+) -> Option<ExecMemfd> {
+    exec_memfd_try_get_patched_in(
+        global_exec_cache(),
+        host_fd,
+        seg_off,
+        seg_len,
+        scan_off,
+        scan_len,
+    )
 }
 
 /// Populates or fetches a sealed executable `memfd` strictly outside the kernel BKL.
 /// Aborts without caching if `epoch` advanced since `expected_epoch` (captured under the BKL when
-/// verifying store cleanliness), preventing torn bytes from concurrent writes.
-fn exec_memfd_get_or_create_in(
+/// verifying store cleanliness) or if `fstat` changes across `pread`, preventing torn bytes.
+fn exec_memfd_populate_in<K, B>(
     cache_lock: &Mutex<ExecMemfdCache>,
     epoch: &AtomicU64,
-    host_fd: RawFd,
-    seg_off: u64,
-    seg_len: u64,
     expected_epoch: u64,
-) -> Result<Arc<OwnedFd>, Errno> {
+    key_fn: K,
+    build_fn: B,
+) -> Result<ExecMemfd, Errno>
+where
+    K: Fn() -> Result<(ExecCacheKey, u64), Errno>,
+    B: FnOnce(&ExecCacheKey, u64) -> Result<ExecMemfd, Errno>,
+{
     if epoch.load(Ordering::Acquire) != expected_epoch {
         return Err(Errno::EAGAIN);
     }
-    let (key, copy_len) = ExecMemfdCache::key_for(host_fd, seg_off, seg_len)?;
+    let (key, copy_len) = key_fn()?;
     {
         let mut cache = lock_unpoison(cache_lock);
         if let Some(hit) = cache.get_locked(&key) {
@@ -1228,18 +1656,13 @@ fn exec_memfd_get_or_create_in(
         }
     }
     // Build and seal the memfd outside the cache lock so concurrent threads do not stall.
-    let mfd = Arc::new(build_sealed_exec_memfd(
-        host_fd,
-        seg_off,
-        copy_len,
-        key.seg_len,
-    )?);
+    let item = build_fn(&key, copy_len)?;
     // Re-check epoch and re-stat after pread so a concurrent modification (even within the same
     // coarse filesystem timestamp tick) never caches or maps torn bytes.
     if epoch.load(Ordering::Acquire) != expected_epoch {
         return Err(Errno::EAGAIN);
     }
-    let (key_after, copy_len_after) = ExecMemfdCache::key_for(host_fd, seg_off, seg_len)?;
+    let (key_after, copy_len_after) = key_fn()?;
     if key_after != key || copy_len_after != copy_len {
         return Err(Errno::EAGAIN);
     }
@@ -1247,7 +1670,35 @@ fn exec_memfd_get_or_create_in(
     if epoch.load(Ordering::Acquire) != expected_epoch {
         return Err(Errno::EAGAIN);
     }
-    Ok(cache.insert_locked(key, mfd, key.seg_len))
+    let total = key.seg_len.saturating_add(item.island_len);
+    Ok(cache.insert_locked(key, item, total))
+}
+
+fn exec_memfd_get_or_create_in(
+    cache_lock: &Mutex<ExecMemfdCache>,
+    epoch: &AtomicU64,
+    host_fd: RawFd,
+    seg_off: u64,
+    seg_len: u64,
+    expected_epoch: u64,
+) -> Result<ExecMemfd, Errno> {
+    exec_memfd_populate_in(
+        cache_lock,
+        epoch,
+        expected_epoch,
+        || ExecMemfdCache::key_for(host_fd, seg_off, seg_len),
+        |key, copy_len| {
+            Ok(ExecMemfd {
+                fd: Arc::new(build_sealed_exec_memfd(
+                    host_fd,
+                    seg_off,
+                    copy_len,
+                    key.seg_len,
+                )?),
+                island_len: 0,
+            })
+        },
+    )
 }
 
 fn exec_memfd_get_or_create(
@@ -1255,13 +1706,77 @@ fn exec_memfd_get_or_create(
     seg_off: u64,
     seg_len: u64,
     expected_epoch: u64,
-) -> Result<Arc<OwnedFd>, Errno> {
+) -> Result<ExecMemfd, Errno> {
     exec_memfd_get_or_create_in(
         global_exec_cache(),
         &EXEC_CACHE_EPOCH,
         host_fd,
         seg_off,
         seg_len,
+        expected_epoch,
+    )
+}
+
+/// Populates or fetches a pre-patched sealed executable `memfd` (with appended PIC Fast-SVC
+/// island) strictly outside the kernel BKL, guarded by `EXEC_CACHE_EPOCH` and post-read `fstat`.
+#[allow(clippy::too_many_arguments)]
+fn exec_memfd_get_or_create_patched_in(
+    cache_lock: &Mutex<ExecMemfdCache>,
+    epoch: &AtomicU64,
+    host_fd: RawFd,
+    seg_off: u64,
+    seg_len: u64,
+    scan_off: u64,
+    scan_len: u64,
+    expected_epoch: u64,
+) -> Result<ExecMemfd, Errno> {
+    let page = host_page_size();
+    exec_memfd_populate_in(
+        cache_lock,
+        epoch,
+        expected_epoch,
+        || {
+            ExecMemfdCache::key_for_patched_with_page_size(
+                host_fd, seg_off, seg_len, scan_off, scan_len, page,
+            )
+        },
+        |key, copy_len| {
+            let ExecCacheMode::Patched {
+                scan_off: eff_scan_off,
+                scan_len: eff_scan_len,
+            } = key.mode
+            else {
+                unreachable!();
+            };
+            build_sealed_patched_exec_memfd(
+                host_fd,
+                seg_off,
+                copy_len,
+                key.seg_len,
+                eff_scan_off,
+                eff_scan_len,
+                page,
+            )
+        },
+    )
+}
+
+fn exec_memfd_get_or_create_patched(
+    host_fd: RawFd,
+    seg_off: u64,
+    seg_len: u64,
+    scan_off: u64,
+    scan_len: u64,
+    expected_epoch: u64,
+) -> Result<ExecMemfd, Errno> {
+    exec_memfd_get_or_create_patched_in(
+        global_exec_cache(),
+        &EXEC_CACHE_EPOCH,
+        host_fd,
+        seg_off,
+        seg_len,
+        scan_off,
+        scan_len,
         expected_epoch,
     )
 }
@@ -3251,10 +3766,12 @@ impl<'a> SlotRef<'a> {
         offset: u64,
         flags: u64,
         map_seq: u64,
+        pic_island_len: u64,
     ) {
         self.write_reply(ACT_MAP_FD, ovl_hold_id, aux_u32, addr, len, offset, flags);
         unsafe {
             std::ptr::addr_of_mut!((*self.ptr).aux4).write(map_seq);
+            std::ptr::addr_of_mut!((*self.ptr).aux5).write(pic_island_len);
         }
     }
 
@@ -3538,6 +4055,7 @@ pub(crate) struct NativeProc {
     /// checks and `SIGKILL` on teardown can never target a reused host PID.
     pidfd: Option<OwnedFd>,
     explicit_max_procs: Option<usize>,
+    fast_svc: bool,
     reaped: AtomicBool,
     slot_released: AtomicBool,
     clean_exit: AtomicBool,
@@ -3576,6 +4094,7 @@ impl NativeProc {
         pidfd: Option<OwnedFd>,
         shm: ShmMapping,
         ctrl: OwnedFd,
+        fast_svc: bool,
         reservation: ProcReservation,
     ) -> Arc<Self> {
         let explicit_max_procs = reservation.explicit_cap();
@@ -3588,6 +4107,7 @@ impl NativeProc {
             direct_child,
             pidfd,
             explicit_max_procs,
+            fast_svc,
             reaped: AtomicBool::new(false),
             slot_released: AtomicBool::new(false),
             clean_exit: AtomicBool::new(false),
@@ -4192,8 +4712,12 @@ pub(crate) struct MapFdArgs {
 }
 
 enum MapFdSource {
-    CachedExec(Arc<OwnedFd>),
-    DeferredExec { fd: OwnedFd, epoch: u64 },
+    CachedExec(ExecMemfd),
+    DeferredExec {
+        fd: OwnedFd,
+        epoch: u64,
+        patched: bool,
+    },
     Direct(OwnedFd),
 }
 
@@ -4382,21 +4906,41 @@ impl NativeThread {
             ovl_hold_id != 0,
             label.is_some() || shared_file_id.is_some() || mnt.is_some(),
         );
+        let scan_fast_svc = scan_fast_svc && self.proc.fast_svc;
         let page = host_page_size();
         let aligned = len.checked_next_multiple_of(page).unwrap_or(0);
-        let want_exec_memfd = allow_exec_cache
+        let base_exec_cache_ok = allow_exec_cache
             && !MEMFD_EXEC_BLOCKED.load(Ordering::Acquire)
             && pinned.is_none()
             && !readonly_only
             && !no_exec
-            && !scan_fast_svc
             && (prot & appine_engine::prot::EXEC) != 0
             && (flags & crate::mm::flags::MAP_PRIVATE) != 0
             && offset.is_multiple_of(page)
-            && aligned > 0
-            && aligned <= EXEC_CACHE_MAX_SEG_BYTES;
+            && aligned > 0;
+        let want_patched_exec = base_exec_cache_ok
+            && scan_fast_svc
+            && (prot & appine_engine::prot::WRITE) == 0
+            && aligned <= FAST_SVC_PIC_MAX_SEG_BYTES;
+        let want_unpatched_exec =
+            base_exec_cache_ok && !scan_fast_svc && aligned <= EXEC_CACHE_MAX_SEG_BYTES;
 
-        let (source, no_write) = if want_exec_memfd {
+        let (source, no_write) = if want_patched_exec {
+            if let Some(cached) = exec_memfd_try_get_patched(host_fd, offset, len, offset, len) {
+                (MapFdSource::CachedExec(cached), false)
+            } else {
+                let epoch = exec_cache_epoch();
+                let (fd, _) = dup_for_map(host_fd, false)?;
+                (
+                    MapFdSource::DeferredExec {
+                        fd,
+                        epoch,
+                        patched: true,
+                    },
+                    false,
+                )
+            }
+        } else if want_unpatched_exec {
             if let Some(cached) = exec_memfd_try_get(host_fd, offset, len) {
                 (MapFdSource::CachedExec(cached), false)
             } else {
@@ -4404,7 +4948,14 @@ impl NativeThread {
                 // population aborts if any clean store inode becomes dirty during pread.
                 let epoch = exec_cache_epoch();
                 let (fd, _) = dup_for_map(host_fd, false)?;
-                (MapFdSource::DeferredExec { fd, epoch }, false)
+                (
+                    MapFdSource::DeferredExec {
+                        fd,
+                        epoch,
+                        patched: false,
+                    },
+                    false,
+                )
             }
         } else {
             let (fd, no_write) = dup_for_map(host_fd, readonly_only)?;
@@ -4830,6 +5381,7 @@ pub(crate) fn execute_fork(
         child_pidfd,
         child_shm,
         child_host_ctrl,
+        proc.fast_svc,
         reservation,
     );
     if inherited_flags != 0 {
@@ -5897,7 +6449,7 @@ fn try_direct_boot_segment<'a>(
         (
             u64::from(BOOT_MAP_FLAG_DIRECT | BOOT_MAP_FLAG_EXEC_MEMFD),
             0,
-            BootSegBacking::CachedExec(mfd),
+            BootSegBacking::CachedExec(mfd.fd),
         )
     } else {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -5929,10 +6481,112 @@ fn try_direct_boot_segment<'a>(
     Some((msg, backing))
 }
 
+/// Attempts to map an isolated, non-writable, Fast-SVC-eligible executable `PT_LOAD` segment
+/// (such as `ld-musl`, `ld-linux`, static PIE binaries, or `<= 4 MiB` mains containing `svc #0`)
+/// directly from a pre-patched sealed `ExecMemfdCache` entry with an appended PIC island at
+/// `seg_start + FAST_SVC_PIC_ISLAND_DELTA`.
+#[allow(clippy::too_many_arguments)]
+fn try_direct_patched_boot_segment<'a>(
+    plan: &NativeElfPlan,
+    spans: &[(u64, u64)],
+    placed_islands: &mut Vec<(u64, u64)>,
+    vdso_layout: &GuestVdsoLayout,
+    seg: &'a loader::NativeLoadSeg,
+    seg_start: u64,
+    seg_len: u64,
+    host_page: u64,
+) -> Option<(BootMsg, BootSegBacking<'a>)> {
+    let f = seg.host_file.as_ref()?;
+    let page_mask = host_page - 1;
+    let vaddr_off = seg.vaddr & page_mask;
+    if memfd_exec_blocked()
+        || seg_len == 0
+        || seg_len > FAST_SVC_PIC_MAX_SEG_BYTES
+        || seg.filesz == 0
+        || seg.filesz != seg.memsz
+        || (seg.file_off & page_mask) != vaddr_off
+        || (seg.prot & libc::PROT_WRITE as u32) != 0
+        || (seg.prot & libc::PROT_EXEC as u32) == 0
+    {
+        return None;
+    }
+    let abs_delta = FAST_SVC_PIC_ISLAND_DELTA.unsigned_abs();
+    let island_va = if FAST_SVC_PIC_ISLAND_DELTA < 0 {
+        if seg_start < GUEST_VA_MIN.saturating_add(abs_delta) {
+            return None;
+        }
+        seg_start - abs_delta
+    } else {
+        let va = seg_start.checked_add(abs_delta)?;
+        if va >= GUEST_VA_LIMIT {
+            return None;
+        }
+        va
+    };
+    let map_off = seg.file_off - vaddr_off;
+    let mfd = exec_memfd_get_or_create_patched(
+        f.as_raw_fd(),
+        map_off,
+        seg_len,
+        seg.file_off,
+        seg.filesz,
+        exec_cache_epoch(),
+    )
+    .ok()?;
+    let flags = if mfd.island_len == 0 {
+        u64::from(BOOT_MAP_FLAG_DIRECT | BOOT_MAP_FLAG_EXEC_MEMFD)
+    } else {
+        let island_end = island_va.checked_add(mfd.island_len)?;
+        if island_end > GUEST_VA_LIMIT {
+            return None;
+        }
+        let overlaps = |a0: u64, a1: u64| a0 < island_end && island_va < a1;
+        if spans.iter().any(|&(s, e)| overlaps(s, e))
+            || placed_islands.iter().any(|&(s, e)| overlaps(s, e))
+        {
+            return None;
+        }
+        let brk_start = plan
+            .main_end
+            .checked_next_multiple_of(host_page)
+            .unwrap_or(MMAP_FLOOR);
+        if brk_start < MMAP_FLOOR && overlaps(brk_start, MMAP_FLOOR) {
+            return None;
+        }
+        if overlaps(STACK_TOP - STACK_SIZE, STACK_TOP) {
+            return None;
+        }
+        let vdso_lo = if vdso_layout.vvar_len > 0 {
+            vdso_layout.vvar_base.min(vdso_layout.vdso_base)
+        } else {
+            vdso_layout.vdso_base
+        };
+        if overlaps(vdso_lo, SIGRET_STUB_VA.saturating_add(host_page)) {
+            return None;
+        }
+        let island_len_u32 = u32::try_from(mfd.island_len).ok()?;
+        placed_islands.push((island_va, island_end));
+        u64::from(BOOT_MAP_FLAG_DIRECT | BOOT_MAP_FLAG_EXEC_MEMFD | BOOT_MAP_FLAG_PATCHED_EXEC)
+            | (u64::from(island_len_u32) << 32)
+    };
+    let msg = BootMsg {
+        cmd: BOOT_CMD_MAP_SEG,
+        prot: seg.prot,
+        vaddr: seg_start,
+        memsz: seg_len,
+        file_off: 0,
+        filesz: seg_len,
+        aux0: flags,
+        aux1: BOOT_FD_NONE,
+    };
+    Some((msg, BootSegBacking::CachedExec(mfd.fd)))
+}
+
 fn enqueue_plan_segments<'a>(
     proc: &NativeProc,
     batch: &mut BootBatchBuilder<'a>,
     plan: &'a NativeElfPlan,
+    vdso_layout: &GuestVdsoLayout,
     fast_flag: u64,
     host_page: u64,
 ) -> Result<(), LoadError> {
@@ -5954,6 +6608,7 @@ fn enqueue_plan_segments<'a>(
             (start, end)
         })
         .collect();
+    let mut placed_islands: Vec<(u64, u64)> = Vec::new();
 
     for (idx, seg) in plan.segments.iter().enumerate() {
         let (seg_start, seg_end) = spans[idx];
@@ -5978,10 +6633,26 @@ fn enqueue_plan_segments<'a>(
             false
         };
 
-        let (msg, backing) = if isolated_pages
-            && !scan_seg
-            && let Some(direct) = try_direct_boot_segment(seg, seg_start, seg_len, host_page)
-        {
+        let direct_opt = if isolated_pages {
+            if scan_seg {
+                try_direct_patched_boot_segment(
+                    plan,
+                    &spans,
+                    &mut placed_islands,
+                    vdso_layout,
+                    seg,
+                    seg_start,
+                    seg_len,
+                    host_page,
+                )
+            } else {
+                try_direct_boot_segment(seg, seg_start, seg_len, host_page)
+            }
+        } else {
+            None
+        };
+
+        let (msg, backing) = if let Some(direct) = direct_opt {
             direct
         } else {
             let (file_off, backing) = if seg.filesz == 0 {
@@ -6210,8 +6881,15 @@ pub(crate) fn spawn_and_load(
     } = spawn_helper_process(helper, use_zygote, host_page).map_err(LoadError::Memory)?;
 
     // Wrap immediately in NativeProc so any early error kills/reaps `pid` and releases the reservation!
-    let proc =
-        NativeProc::new_with_reservation(pid, direct_child, pidfd, shm, host_ctrl, reservation);
+    let proc = NativeProc::new_with_reservation(
+        pid,
+        direct_child,
+        pidfd,
+        shm,
+        host_ctrl,
+        fast_svc,
+        reservation,
+    );
     proc.set_ids(initial_ids);
     let fast_flag = if fast_svc {
         u64::from(BOOT_GO_FLAG_FAST_SVC)
@@ -6243,7 +6921,7 @@ pub(crate) fn spawn_and_load(
     // 3. Batch PT_LOAD segments (+ [vvar]/[vdso] on direct spawn) + stack + BOOT_CMD_GO into a
     //    single deduplicated SCM_RIGHTS round-trip (staging <= 8 KiB stacks inline in NativeShm).
     let mut batch = BootBatchBuilder::new();
-    enqueue_plan_segments(&proc, &mut batch, &plan, fast_flag, host_page)?;
+    enqueue_plan_segments(&proc, &mut batch, &plan, &vdso_layout, fast_flag, host_page)?;
     if !vdso_premapped {
         enqueue_guest_vdso(&proc, &mut batch, &vdso_layout)?;
     }
@@ -6746,7 +7424,7 @@ fn complete_fork_child_handshake(
 }
 
 enum MapFdLease {
-    Cached(Arc<OwnedFd>),
+    Cached(ExecMemfd),
     Direct(OwnedFd),
 }
 
@@ -6754,17 +7432,31 @@ impl MapFdLease {
     fn resolve(source: MapFdSource, offset: u64, len: u64) -> Self {
         match source {
             MapFdSource::CachedExec(cached) => Self::Cached(cached),
-            MapFdSource::DeferredExec { fd: src_fd, epoch } => {
+            MapFdSource::DeferredExec {
+                fd: src_fd,
+                epoch,
+                patched,
+            } => {
                 // Re-check MEMFD_EXEC_BLOCKED in case another helper latched it since stage_map_fd,
                 // then populate sealed memfd strictly outside the kernel BKL.
-                if !MEMFD_EXEC_BLOCKED.load(Ordering::Acquire)
-                    && let Ok(cached) =
+                if !MEMFD_EXEC_BLOCKED.load(Ordering::Acquire) {
+                    let res = if patched {
+                        exec_memfd_get_or_create_patched(
+                            src_fd.as_raw_fd(),
+                            offset,
+                            len,
+                            offset,
+                            len,
+                            epoch,
+                        )
+                    } else {
                         exec_memfd_get_or_create(src_fd.as_raw_fd(), offset, len, epoch)
-                {
-                    Self::Cached(cached)
-                } else {
-                    Self::Direct(src_fd)
+                    };
+                    if let Ok(cached) = res {
+                        return Self::Cached(cached);
+                    }
                 }
+                Self::Direct(src_fd)
             }
             MapFdSource::Direct(src_fd) => Self::Direct(src_fd),
         }
@@ -6772,13 +7464,20 @@ impl MapFdLease {
 
     fn as_raw_fd(&self) -> RawFd {
         match self {
-            Self::Cached(fd) => fd.as_raw_fd(),
+            Self::Cached(mfd) => mfd.fd.as_raw_fd(),
             Self::Direct(fd) => fd.as_raw_fd(),
         }
     }
 
     fn is_exec_memfd(&self) -> bool {
         matches!(self, Self::Cached(_))
+    }
+
+    fn pic_island_len(&self) -> u64 {
+        match self {
+            Self::Cached(mfd) => mfd.island_len,
+            Self::Direct(_) => 0,
+        }
     }
 }
 
@@ -6815,17 +7514,21 @@ fn handle_pending_map_fd(
     } = req;
     let fd_lease = MapFdLease::resolve(source, offset, len);
     let exec_memfd = fd_lease.is_exec_memfd();
+    let pic_island_len = fd_lease.pic_island_len();
     let helper_offset = if exec_memfd { 0 } else { offset };
 
     let mut aux_flags = prot & 7;
     if pinned.is_some() {
         aux_flags |= MAP_FD_FLAG_PINNED | MAP_FD_FLAG_NO_REWRITE;
     } else {
-        if !scan_fast_svc {
+        if !scan_fast_svc || (exec_memfd && pic_island_len == 0) {
             aux_flags |= MAP_FD_FLAG_NO_REWRITE;
         }
         if exec_memfd {
             aux_flags |= MAP_FD_FLAG_EXEC_MEMFD;
+            if pic_island_len > 0 {
+                aux_flags |= MAP_FD_FLAG_PATCHED_EXEC;
+            }
         }
     }
     if no_write {
@@ -6905,6 +7608,7 @@ fn handle_pending_map_fd(
             helper_offset,
             flags as u64,
             record_seq,
+            pic_island_len,
         );
         wake_guest_slot(slot);
         if ack_mode == MapAckMode::SyncRpc {
@@ -9264,7 +9968,7 @@ mod tests {
         shm.slot(0).state().store(SLOT_REQ_READY, Ordering::Release);
         let pair = create_ctrl_socketpair().unwrap();
         let res = ProcReservation::try_acquire(Some(0)).unwrap();
-        let proc = NativeProc::new_with_reservation(0, false, None, shm, pair.0, res);
+        let proc = NativeProc::new_with_reservation(0, false, None, shm, pair.0, true, res);
         assert_eq!(
             proc.shm.slot(0).state().load(Ordering::Acquire),
             SLOT_REQ_READY
@@ -9871,7 +10575,7 @@ VmFlags: rd wr mr mw me ac\n";
         let shm = ShmMapping::create().unwrap();
         let (hctrl, gctrl) = create_ctrl_socketpair().unwrap();
         let res = ProcReservation::try_acquire(Some(0)).unwrap();
-        let proc = NativeProc::new_with_reservation(host_pid, false, None, shm, hctrl, res);
+        let proc = NativeProc::new_with_reservation(host_pid, false, None, shm, hctrl, true, res);
         (proc, gctrl)
     }
 
@@ -10020,7 +10724,7 @@ VmFlags: rd wr mr mw me ac\n";
             })
             .collect();
 
-        let fds: Vec<Arc<OwnedFd>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let fds: Vec<Arc<OwnedFd>> = handles.into_iter().map(|h| h.join().unwrap().fd).collect();
         for fd in &fds {
             assert_exec_seals(fd.as_raw_fd());
             assert_eq!(pread_exact(fd.as_raw_fd(), page), payload);
@@ -10028,7 +10732,7 @@ VmFlags: rd wr mr mw me ac\n";
         // All threads must converge on the cached entry after insert_locked deduplication.
         let cached =
             exec_memfd_try_get_in(&cache, file.as_raw_fd(), 0, page as u64).expect("cached hit");
-        assert!(fds.iter().any(|fd| Arc::ptr_eq(fd, &cached)));
+        assert!(fds.iter().any(|fd| Arc::ptr_eq(fd, &cached.fd)));
 
         // Advancing the epoch (simulating a concurrent Store::mark_dirty_object) must abort
         // exec_memfd_get_or_create_in with EAGAIN so torn bytes are never cached.
@@ -10168,6 +10872,220 @@ VmFlags: rd wr mr mw me ac\n";
             0,
             img_svc.len() as u64
         ));
+    }
+
+    #[test]
+    fn exec_memfd_cache_patched_builds_pic_island_handles_zero_svc_16k_tail_slack_and_epoch() {
+        const INSN_NOP: u32 = 0xd503_201f;
+        const INSN_RET: u32 = 0xd65f_03c0;
+        const MOV_X8_GETPID: u32 = 0xd280_0008 | (172 << 5);
+        const MOV_X8_CLOCK: u32 = 0xd280_0008 | (113 << 5);
+        const MOV_X8_EXIT_GROUP: u32 = 0xd280_0008 | (94 << 5);
+        const MOV_W8_MUNMAP: u32 = 0x5280_0008 | (215 << 5);
+
+        fn decode_branch_diff(insn: u32) -> (bool, i64) {
+            let is_bl = (insn & 0xfc00_0000) == 0x9400_0000;
+            assert!(
+                is_bl || (insn & 0xfc00_0000) == 0x1400_0000,
+                "expected b/bl, got {insn:#010x}"
+            );
+            let imm26 = (insn & 0x03ff_ffff) as i32;
+            let sext = ((imm26 << 6) >> 6) as i64;
+            (is_bl, sext << 2)
+        }
+
+        let dir = TempDir::new("appine-patched-exec-cache");
+        let mut cache = ExecMemfdCache::new(4, 256 * 1024);
+
+        // 1. ELF with 2 patchable svc #0 sites and 2 skipped sites (exit_group, munmap).
+        let insns = [
+            INSN_NOP,
+            MOV_X8_GETPID,
+            INSN_SVC0, // site 0 (at 0x100 + 8 = 0x108)
+            MOV_X8_EXIT_GROUP,
+            INSN_SVC0, // skipped
+            MOV_W8_MUNMAP,
+            INSN_SVC0, // skipped
+            MOV_X8_CLOCK,
+            INSN_SVC0, // site 1 (at 0x100 + 32 = 0x120)
+            INSN_RET,
+        ];
+        let img = build_minimal_aarch64_elf(&insns);
+        let p_patched = dir.join("libc.so.6");
+        std::fs::write(&p_patched, &img).unwrap();
+        let f_patched = std::fs::File::open(&p_patched).unwrap();
+
+        // Include a 4 KiB past-EOF tail slack (mirroring ld-linux/ld-musl full-span mmap).
+        let seg_len = 8192u64;
+        let item = cache
+            .get_or_create_patched_with_page_size(
+                f_patched.as_raw_fd(),
+                0,
+                seg_len,
+                0,
+                img.len() as u64,
+                4096,
+            )
+            .unwrap();
+        assert_eq!(item.island_len, 4096);
+        assert_exec_seals(item.fd.as_raw_fd());
+        assert_eq!(cache.stats(), (0, 1, 1, seg_len + 4096));
+
+        // Cache hit returns identical Arc<OwnedFd>.
+        let item_hit = cache
+            .get_or_create_patched_with_page_size(
+                f_patched.as_raw_fd(),
+                0,
+                seg_len,
+                0,
+                img.len() as u64,
+                4096,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&item.fd, &item_hit.fd));
+        assert_eq!(item_hit.island_len, 4096);
+        assert_eq!(cache.stats().0, 1);
+
+        // Verify sealed memfd contents: patched branches, preserved skipped svc #0s, header,
+        // dispatch instructions, stubs, and rel_ret_table round-trip.
+        let raw = pread_exact(item.fd.as_raw_fd(), (seg_len + item.island_len) as usize);
+        let expected_sites = [0x108u32, 0x120u32];
+        let skipped_sites = [0x110u32, 0x118u32];
+        for &skip_off in &skipped_sites {
+            let w = u32::from_le_bytes(
+                raw[skip_off as usize..skip_off as usize + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(
+                w, INSN_SVC0,
+                "skipped svc #0 at {skip_off:#x} must stay intact"
+            );
+        }
+
+        let isl = &raw[seg_len as usize..];
+        let hdr: FastSvcPicIslandHdr =
+            unsafe { std::ptr::read_unaligned(isl.as_ptr().cast::<FastSvcPicIslandHdr>()) };
+        assert_eq!(hdr.magic, FAST_SVC_PIC_ISLAND_MAGIC);
+        assert_eq!(hdr.count, 2);
+        assert_eq!(hdr.table_off, FAST_SVC_PIC_STUBS_OFF + 2 * 32);
+        assert_eq!(hdr.island_delta, FAST_SVC_PIC_ISLAND_DELTA);
+        assert_eq!(hdr.seg_len, seg_len);
+        assert_eq!(hdr.island_len, 4096);
+
+        for (idx, &expected_insn) in FAST_SVC_PIC_DISPATCH_INSNS.iter().enumerate() {
+            let p = FAST_SVC_PIC_DISPATCH_OFF as usize + idx * 4;
+            let got = u32::from_le_bytes(isl[p..p + 4].try_into().unwrap());
+            assert_eq!(got, expected_insn);
+        }
+
+        for (i, &site_off) in expected_sites.iter().enumerate() {
+            let stub_off = (FAST_SVC_PIC_STUBS_OFF + (i as u64) * 32) as i64;
+            let site_insn = u32::from_le_bytes(
+                raw[site_off as usize..site_off as usize + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let (is_bl, diff) = decode_branch_diff(site_insn);
+            assert!(!is_bl);
+            assert_eq!(
+                i64::from(site_off) + diff,
+                FAST_SVC_PIC_ISLAND_DELTA + stub_off
+            );
+
+            let bl_off = stub_off as usize + 12;
+            let (is_bl, bl_diff) = decode_branch_diff(u32::from_le_bytes(
+                isl[bl_off..bl_off + 4].try_into().unwrap(),
+            ));
+            assert!(is_bl);
+            assert_eq!(stub_off + 12 + bl_diff, FAST_SVC_PIC_DISPATCH_OFF as i64);
+
+            let ret_b_off = stub_off as usize + 28;
+            let (is_bl, ret_diff) = decode_branch_diff(u32::from_le_bytes(
+                isl[ret_b_off..ret_b_off + 4].try_into().unwrap(),
+            ));
+            assert!(!is_bl);
+            assert_eq!(
+                FAST_SVC_PIC_ISLAND_DELTA + stub_off + 28 + ret_diff,
+                i64::from(site_off) + 4
+            );
+
+            let tbl_pos = (hdr.table_off + (i as u64) * 8) as usize;
+            let rel_ret = i64::from_le_bytes(isl[tbl_pos..tbl_pos + 8].try_into().unwrap());
+            assert_eq!(rel_ret + hdr.island_delta - 4, i64::from(site_off));
+        }
+
+        // 2. ELF with 0 patchable svc #0 sites returns island_len == 0 (unpatched memfd).
+        let img_clean = build_minimal_aarch64_elf(&[MOV_X8_EXIT_GROUP, INSN_SVC0, INSN_RET]);
+        let p_clean = dir.join("clean.so");
+        std::fs::write(&p_clean, &img_clean).unwrap();
+        let f_clean = std::fs::File::open(&p_clean).unwrap();
+        let clean_item = cache
+            .get_or_create_patched_with_page_size(
+                f_clean.as_raw_fd(),
+                0,
+                4096,
+                0,
+                img_clean.len() as u64,
+                4096,
+            )
+            .unwrap();
+        assert_eq!(clean_item.island_len, 0);
+        assert_exec_seals(clean_item.fd.as_raw_fd());
+        let mut st_clean: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::fstat(clean_item.fd.as_raw_fd(), &mut st_clean) },
+            0
+        );
+        assert_eq!(st_clean.st_size, 4096);
+
+        // 3. 16 KiB page size rounds both seg_len and island_len to 16 KiB, and rejects
+        //    excessive tail slack beyond FAST_SVC_PIC_MAX_TAIL_SLACK_BYTES.
+        let item16 = cache
+            .get_or_create_patched_with_page_size(
+                f_patched.as_raw_fd(),
+                0,
+                16384,
+                0,
+                img.len() as u64,
+                16384,
+            )
+            .unwrap();
+        assert_eq!(item16.island_len, 16384);
+        let mut st16: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(item16.fd.as_raw_fd(), &mut st16) }, 0);
+        assert_eq!(st16.st_size, 32768);
+        assert_eq!(
+            cache
+                .get_or_create_patched_with_page_size(
+                    f_patched.as_raw_fd(),
+                    0,
+                    FAST_SVC_PIC_MAX_TAIL_SLACK_BYTES + 32768,
+                    0,
+                    img.len() as u64,
+                    16384,
+                )
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+
+        // 4. Epoch bump aborts exec_memfd_get_or_create_patched_in with EAGAIN.
+        let shared_cache = Mutex::new(ExecMemfdCache::new(4, 256 * 1024));
+        let epoch = AtomicU64::new(7);
+        assert_eq!(
+            exec_memfd_get_or_create_patched_in(
+                &shared_cache,
+                &epoch,
+                f_patched.as_raw_fd(),
+                0,
+                host_page_size(),
+                0,
+                img.len() as u64,
+                6,
+            )
+            .unwrap_err(),
+            Errno::EAGAIN
+        );
     }
 
     #[test]
@@ -10605,7 +11523,7 @@ VmFlags: rd wr mr mw me ac\n";
             assert_eq!(b[0], 0x5A);
 
             let res = ProcReservation::try_acquire(Some(0)).unwrap();
-            let proc = NativeProc::new_with_reservation(cpid, false, pidfd, shm, hctrl, res);
+            let proc = NativeProc::new_with_reservation(cpid, false, pidfd, shm, hctrl, true, res);
             assert!(!helper_exited(&proc));
             child_pids.push(cpid);
             drop(proc); // Kills child via pidfd_send_signal; Zygote's SA_NOCLDWAIT auto-reaps!
@@ -10881,8 +11799,12 @@ VmFlags: rd wr mr mw me ac\n";
         let file = std::fs::File::open(&path).unwrap();
 
         let (key, copy_len) = ExecMemfdCache::key_for(file.as_raw_fd(), 0, page).unwrap();
-        let mfd =
-            Arc::new(build_sealed_exec_memfd(file.as_raw_fd(), 0, copy_len, key.seg_len).unwrap());
+        let mfd = ExecMemfd {
+            fd: Arc::new(
+                build_sealed_exec_memfd(file.as_raw_fd(), 0, copy_len, key.seg_len).unwrap(),
+            ),
+            island_len: 0,
+        };
         {
             let mut cache = lock_unpoison(global_exec_cache());
             cache.insert_locked(key, mfd, key.seg_len);

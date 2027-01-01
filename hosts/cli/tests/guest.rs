@@ -4469,6 +4469,509 @@ void _start(void) {
     }
 }
 
+/// Exercises T1-b pre-patched sealed `ExecMemfdCache` PIC islands end-to-end across boot
+/// segments (`ET_DYN` at `0x04_0000_0000`), runtime `ACT_MAP_FD` libraries matching
+/// `should_scan_fast_svc_lib` (`libc.so.*`, including past-EOF `.bss` slack tail), `munmap`
+/// island cleanup, hostile `MAP_FIXED_NOREPLACE` island-VA collision fallback (verifying
+/// `map_fd_anon_unpatch_exec_locked` restores `svc #0` without clobbering existing pages),
+/// async `SIGALRM` kicks inside PIC islands, `fork()` inheritance, library overwrite cache
+/// coherence (`EXEC_CACHE_EPOCH`), repeated `execve` reuse, and `APPINE_NATIVE_FAST_SVC=0`.
+#[test]
+fn tier3_prepatched_exec_memfd_pic_island_and_fallbacks() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_prepatched_exec_memfd_pic_island_and_fallbacks: no C compiler found"
+        );
+        return;
+    };
+
+    let mut temps = Vec::new();
+    let (_, helper_path) = output("libappine_native_guest_t1b.so");
+    temps.push(helper_path.clone());
+    build_native_guest_helper(&cc, &helper_path);
+
+    let lib_src = |magic: u64| {
+        format!(
+            r#"
+#include <stdint.h>
+
+static __attribute__((noinline)) long fast_sc2(long nr, long a0, long a1, uint64_t *nzcv_out) {{
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x9 __asm__("x9") = 0x1122334455667788L;
+    register long x10 __asm__("x10") = 0x2233445566778899L;
+    register long x18 __asm__("x18") = 0x33445566778899aaL;
+    uint64_t nzcv_after = 0;
+    uint64_t nzcv_set = 0xa0000000ULL; /* N=1, Z=0, C=1, V=0 */
+    __asm__ volatile(
+        "msr nzcv, %[nz_in]\n"
+        "svc #0\n"
+        "mrs %[nz_out], nzcv\n"
+        : "+r"(x0), "+r"(x1), "+r"(x9), "+r"(x10), "+r"(x18), [nz_out] "=r"(nzcv_after)
+        : "r"(x8), [nz_in] "r"(nzcv_set)
+        : "memory", "cc");
+    if (x9 != 0x1122334455667788L || x10 != 0x2233445566778899L || x18 != 0x33445566778899aaL) {{
+        return -777;
+    }}
+    if (nzcv_out) *nzcv_out = nzcv_after;
+    return x0;
+}}
+
+/* Intentionally preceded by `mov x8, #215` (SYS_munmap) so Fast-SVC skips it and leaves
+ * raw `svc #0` handled by seccomp SIGSYS. */
+static __attribute__((noinline)) long skipped_munmap_einval(void) {{
+    register long x0 __asm__("x0") = 0x123L;
+    register long x1 __asm__("x1") = 4096L;
+    __asm__ volatile(
+        "mov x8, #215\n"
+        "svc #0\n"
+        : "+r"(x0)
+        : "r"(x1)
+        : "x8", "memory", "cc");
+    return x0;
+}}
+
+long _start(long arg) {{
+    uint64_t nz1 = 0, nz2 = 0, nz3 = 0;
+    long pid = fast_sc2(172 /* SYS_getpid */, 0, 0, &nz1);
+    if (pid <= 0 || nz1 != 0xa0000000ULL) return -101;
+    long ts[2] = {{0, 0}};
+    long rc = fast_sc2(113 /* SYS_clock_gettime */, 1 /* CLOCK_MONOTONIC */, (long)ts, &nz2);
+    if (rc != 0 || nz2 != 0xa0000000ULL) return -102;
+    long ppid = fast_sc2(173 /* SYS_getppid */, 0, 0, &nz3);
+    if (ppid < 0 || nz3 != 0xa0000000ULL) return -103;
+    long u = skipped_munmap_einval();
+    if (u != -22 /* -EINVAL */) return -104;
+    return (long)((uint64_t)pid ^ (uint64_t)arg ^ {magic}ULL);
+}}
+"#
+        )
+    };
+
+    let lib_v1_path = compile_guest_c(
+        &cc,
+        "tier3_t1b_libc_v1",
+        &[],
+        &lib_src(0x1111_2222_3333_4444),
+        &mut temps,
+    );
+    let lib_v2_path = compile_guest_c(
+        &cc,
+        "tier3_t1b_libc_v2",
+        &[],
+        &lib_src(0x5555_6666_7777_8888),
+        &mut temps,
+    );
+
+    const COMMON_SC_AND_MAPS_C: &str = r#"
+#include <stdint.h>
+
+static __attribute__((noinline)) long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static int maps_has_rx_at(uint64_t target_va) {
+    long fd = sc6(56 /* SYS_openat */, -100, (long)"/proc/self/maps", 0, 0, 0, 0);
+    if (fd < 0) return -1;
+    static char buf[65536];
+    long total = 0;
+    for (;;) {
+        if (total >= (long)sizeof(buf) - 1) break;
+        long n = sc6(63 /* SYS_read */, fd, (long)(buf + total), (long)sizeof(buf) - 1 - total, 0, 0, 0);
+        if (n <= 0) break;
+        total += n;
+    }
+    sc6(57 /* SYS_close */, fd, 0, 0, 0, 0, 0);
+    buf[total] = '\0';
+
+    long pos = 0;
+    while (pos < total) {
+        long line_start = pos;
+        while (pos < total && buf[pos] != '\n') pos++;
+        long line_end = pos;
+        if (pos < total) pos++;
+
+        uint64_t start = 0;
+        long p = line_start;
+        while (p < line_end && buf[p] != '-') {
+            char c = buf[p++];
+            uint64_t d = (c >= '0' && c <= '9') ? (uint64_t)(c - '0')
+                       : (c >= 'a' && c <= 'f') ? (uint64_t)(c - 'a' + 10)
+                       : (c >= 'A' && c <= 'F') ? (uint64_t)(c - 'A' + 10) : 16;
+            if (d >= 16) { start = 0; break; }
+            start = (start << 4) | d;
+        }
+        if (start != target_va) continue;
+        while (p < line_end && buf[p] != ' ') p++;
+        while (p < line_end && buf[p] == ' ') p++;
+        if (p + 3 <= line_end && buf[p] == 'r' && buf[p + 2] == 'x') {
+            return 1;
+        }
+    }
+    return 0;
+}
+"#;
+
+    let probe_src = format!(
+        r#"{COMMON_SC_AND_MAPS_C}
+__attribute__((noreturn)) void _start(void) {{
+    /* Main static PIE loads at NATIVE_ET_DYN_BASE = 0x04_0000_0000 -> PIC island at 0x03_fe00_0000. */
+    long pid = sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0);
+    if (pid <= 0) sc6(94, 41, 0, 0, 0, 0, 0);
+    int has_isl = maps_has_rx_at(0x03fe000000ULL);
+    if (has_isl < 0) sc6(94, 42, 0, 0, 0, 0, 0);
+    sc6(94 /* SYS_exit_group */, has_isl ? 10 : 20, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}}
+"#
+    );
+    let probe_path = compile_guest_c(&cc, "tier3_t1b_probe", &[], &probe_src, &mut temps);
+
+    let driver_src = format!(
+        r#"{COMMON_SC_AND_MAPS_C}
+static void write_str(const char *s) {{
+    long n = 0;
+    while (s[n]) n++;
+    sc6(64 /* SYS_write */, 1, (long)s, n, 0, 0, 0);
+}}
+
+__attribute__((noreturn)) static void fail(int code) {{
+    sc6(94 /* SYS_exit_group */, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}}
+
+static int require_maps_has_rx_at(uint64_t target_va) {{
+    int r = maps_has_rx_at(target_va);
+    if (r < 0) fail(11);
+    return r;
+}}
+"#
+    ) + r#"
+static uint64_t read_elf_entry_and_size(const char *path, uint64_t *size_out) {
+    long fd = sc6(56 /* SYS_openat */, -100, (long)path, 0, 0, 0, 0);
+    if (fd < 0) fail(12);
+    uint8_t eh[64];
+    long n = sc6(63 /* SYS_read */, fd, (long)eh, 64, 0, 0, 0);
+    if (n != 64) fail(13);
+    long sz = sc6(62 /* SYS_lseek */, fd, 0, 2 /* SEEK_END */, 0, 0, 0);
+    sc6(57 /* SYS_close */, fd, 0, 0, 0, 0, 0);
+    if (sz <= 64) fail(14);
+    *size_out = (uint64_t)sz;
+    uint64_t entry = 0;
+    for (int i = 7; i >= 0; i--) {
+        entry = (entry << 8) | eh[24 + i];
+    }
+    return entry;
+}
+
+static void copy_file(const char *src, const char *dst) {
+    long in_fd = sc6(56, -100, (long)src, 0, 0, 0, 0);
+    if (in_fd < 0) fail(15);
+    long out_fd = sc6(56, -100, (long)dst, 1 | 0x40 | 0x200 /* O_WRONLY|O_CREAT|O_TRUNC */, 0755, 0, 0);
+    if (out_fd < 0) fail(16);
+    static uint8_t buf[16384];
+    for (;;) {
+        long n = sc6(63, in_fd, (long)buf, sizeof(buf), 0, 0, 0);
+        if (n < 0) fail(17);
+        if (n == 0) break;
+        long off = 0;
+        while (off < n) {
+            long w = sc6(64, out_fd, (long)(buf + off), n - off, 0, 0, 0);
+            if (w <= 0) fail(18);
+            off += w;
+        }
+    }
+    sc6(57, in_fd, 0, 0, 0, 0, 0);
+    sc6(57, out_fd, 0, 0, 0, 0, 0);
+}
+
+static volatile int g_alrm_cnt = 0;
+
+static void sigalrm_handler(int sig) {
+    (void)sig;
+    g_alrm_cnt++;
+}
+
+struct k_sigaction {
+    void (*sa_handler)(int);
+    uint64_t sa_flags;
+    void (*sa_restorer)(void);
+    uint64_t sa_mask;
+};
+
+struct k_itimerval {
+    long it_interval_sec;
+    long it_interval_usec;
+    long it_value_sec;
+    long it_value_usec;
+};
+
+static int run_probe_child(int expect_fast_svc) {
+    long pid = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+    if (pid < 0) fail(70);
+    if (pid == 0) {
+        char *argv[2] = { "/t1b_probe", 0 };
+        char *envp_fast[1] = { 0 };
+        char *envp_nofast[2] = { "APPINE_NATIVE_FAST_SVC=0", 0 };
+        sc6(221 /* SYS_execve */, (long)"/t1b_probe", (long)argv,
+            (long)(expect_fast_svc ? envp_fast : envp_nofast), 0, 0, 0);
+        fail(71);
+    }
+    int status = 0;
+    long wr = sc6(260 /* SYS_wait4 */, pid, (long)&status, 0, 0, 0, 0);
+    if (wr != pid) fail(72);
+    if ((status & 0x7f) != 0) fail(73);
+    return (status >> 8) & 0xff;
+}
+
+__attribute__((noreturn)) void _start(void) {
+    /* Determine whether Fast-SVC is expected from our own boot PIC island at 0x03fe000000. */
+    int boot_has_isl = require_maps_has_rx_at(0x03fe000000ULL);
+    if (boot_has_isl) {
+        write_str("BOOT_PIC_YES\n");
+    } else {
+        write_str("BOOT_PIC_NO\n");
+    }
+
+    long my_pid = sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0);
+    if (my_pid <= 0) fail(20);
+
+    /* 1. Runtime ACT_MAP_FD of /lib/libc.so.99 with +32 KiB .bss slack tail. */
+    uint64_t lib_sz = 0;
+    uint64_t lib_entry = read_elf_entry_and_size("/lib/libc.so.99", &lib_sz);
+    uint64_t map_len = ((lib_sz + 0xffffULL) & ~0xffffULL) + 32768ULL;
+    long fd = sc6(56, -100, (long)"/lib/libc.so.99", 0, 0, 0, 0);
+    if (fd < 0) fail(21);
+    long base = sc6(222 /* SYS_mmap */, 0, (long)map_len, 5 /* PROT_READ|PROT_EXEC */,
+                    2 /* MAP_PRIVATE */, fd, 0);
+    if (base < 0) fail(22);
+
+    uint64_t expected_isl = (uint64_t)base - (32ULL << 20);
+    int lib_has_isl = require_maps_has_rx_at(expected_isl);
+    if (lib_has_isl != boot_has_isl) fail(23);
+
+    typedef long (*lib_fn_t)(long);
+    lib_fn_t fn = (lib_fn_t)(uintptr_t)((uint64_t)base + lib_entry);
+    long got = fn(0x1234L);
+    long want_v1 = (long)((uint64_t)my_pid ^ 0x1234ULL ^ 0x1111222233334444ULL);
+    if (got != want_v1) fail(24);
+    write_str("OK_ACT_MAP_FD_PIC\n");
+
+    /* 2. Async SIGALRM kick stress inside PIC-island calls. */
+    struct k_sigaction sa;
+    sa.sa_handler = sigalrm_handler;
+    sa.sa_flags = 0x10000000ULL /* SA_RESTART */;
+    sa.sa_restorer = 0;
+    sa.sa_mask = 0;
+    if (sc6(134 /* SYS_rt_sigaction */, 14 /* SIGALRM */, (long)&sa, 0, 8, 0, 0) != 0) fail(25);
+    struct k_itimerval it = { 0, 500, 0, 500 };
+    if (sc6(103 /* SYS_setitimer */, 0, (long)&it, 0, 0, 0, 0) != 0) fail(26);
+    for (int iter = 0; iter < 4000; iter++) {
+        if (fn((long)iter) != (long)((uint64_t)my_pid ^ (uint64_t)iter ^ 0x1111222233334444ULL)) {
+            fail(27);
+        }
+        if (g_alrm_cnt >= 5 && iter >= 500) break;
+    }
+    struct k_itimerval dis = { 0, 0, 0, 0 };
+    sc6(103, 0, (long)&dis, 0, 0, 0, 0);
+    if (g_alrm_cnt == 0) fail(28);
+    write_str("OK_PIC_SIGALRM\n");
+
+    /* 3. fork() inherits PIC-mapped library + island + SIGRET_STUB_VA+64. */
+    long cpid = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+    if (cpid < 0) fail(30);
+    if (cpid == 0) {
+        long child_pid = sc6(172, 0, 0, 0, 0, 0, 0);
+        long cgot = fn(0x5678L);
+        long cwant = (long)((uint64_t)child_pid ^ 0x5678ULL ^ 0x1111222233334444ULL);
+        sc6(94, (cgot == cwant) ? 0 : 31, 0, 0, 0, 0, 0);
+    }
+    int wst = 0;
+    if (sc6(260, cpid, (long)&wst, 0, 0, 0, 0) != cpid || wst != 0) fail(32);
+    write_str("OK_PIC_FORK\n");
+
+    /* 4. munmap cleans up the PIC island completely. */
+    if (sc6(215 /* SYS_munmap */, base, (long)map_len, 0, 0, 0, 0) != 0) fail(33);
+    if (require_maps_has_rx_at(expected_isl)) fail(34);
+    write_str("OK_PIC_MUNMAP\n");
+
+    /* 5. Hostile island-VA collision: pre-occupy target - 32 MiB with an RW sentinel page, then
+     *    MAP_FIXED /lib/libc.so.99 at target. Helper must leave sentinel intact and fall back
+     *    to unpatch + nearby anon island transparently. */
+    uint64_t target = 0x3500000000ULL;
+    uint64_t sentinel_va = target - (32ULL << 20);
+    long sent = sc6(222, (long)sentinel_va, 65536, 3 /* PROT_READ|PROT_WRITE */,
+                    0x32 /* MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED */, -1, 0);
+    if (sent != (long)sentinel_va) fail(40);
+    volatile uint64_t *sent_ptr = (volatile uint64_t *)(uintptr_t)sentinel_va;
+    *sent_ptr = 0xDEADBEEFCAFEBABEULL;
+
+    long fixed_base = sc6(222, (long)target, (long)map_len, 5 /* PROT_READ|PROT_EXEC */,
+                          0x12 /* MAP_PRIVATE|MAP_FIXED */, fd, 0);
+    if (fixed_base != (long)target) fail(41);
+    if (*sent_ptr != 0xDEADBEEFCAFEBABEULL) fail(42);
+    lib_fn_t fn_fixed = (lib_fn_t)(uintptr_t)(target + lib_entry);
+    if (fn_fixed(0x9999L) != (long)((uint64_t)my_pid ^ 0x9999ULL ^ 0x1111222233334444ULL)) {
+        fail(43);
+    }
+    if (sc6(215, (long)target, (long)map_len, 0, 0, 0, 0) != 0) fail(44);
+    if (sc6(215, (long)sentinel_va, 65536, 0, 0, 0, 0) != 0) fail(45);
+    sc6(57, fd, 0, 0, 0, 0, 0);
+    write_str("OK_COLLISION_FALLBACK\n");
+
+    /* 6. Overwrite /lib/libc.so.99 with v2 -> EXEC_CACHE_EPOCH invalidates cached pre-patched
+     *    memfd and executes v2 immediately. */
+    copy_file("/lib/libc.so.99_v2", "/lib/libc.so.99");
+    uint64_t lib2_sz = 0;
+    uint64_t lib2_entry = read_elf_entry_and_size("/lib/libc.so.99", &lib2_sz);
+    uint64_t map2_len = ((lib2_sz + 0xffffULL) & ~0xffffULL) + 32768ULL;
+    long fd2 = sc6(56, -100, (long)"/lib/libc.so.99", 0, 0, 0, 0);
+    if (fd2 < 0) fail(50);
+    long base2 = sc6(222, 0, (long)map2_len, 5, 2, fd2, 0);
+    if (base2 < 0) fail(51);
+    lib_fn_t fn2 = (lib_fn_t)(uintptr_t)((uint64_t)base2 + lib2_entry);
+    long want_v2 = (long)((uint64_t)my_pid ^ 0x4242ULL ^ 0x5555666677778888ULL);
+    if (fn2(0x4242L) != want_v2) fail(52);
+    /* Dirty store file must bypass ExecMemfdCache rather than serving stale v1 PIC memfd. */
+    if (require_maps_has_rx_at((uint64_t)base2 - (32ULL << 20))) fail(53);
+    sc6(215, base2, (long)map2_len, 0, 0, 0, 0);
+    sc6(57, fd2, 0, 0, 0, 0, 0);
+    write_str("OK_CACHE_COHERENCE\n");
+
+    /* 7. Repeated execve of /t1b_probe verifies cached pre-patched boot segment reuse. */
+    int rc1 = run_probe_child(boot_has_isl);
+    int rc2 = run_probe_child(boot_has_isl);
+    int want_rc = boot_has_isl ? 10 : 20;
+    if (rc1 != want_rc || rc2 != want_rc) fail(60);
+    write_str("OK_EXEC_REUSE\n");
+
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    let driver_path = compile_guest_c(&cc, "tier3_t1b_driver", &[], &driver_src, &mut temps);
+
+    let (_, stage_dir) = output("t1b_stage");
+    let (_, tar_base) = output("t1b_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    temps.push(stage_dir.clone());
+    temps.push(tar_path.clone());
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(stage_dir.join("lib")).unwrap();
+    for (rel, src) in [
+        ("t1b_driver", &driver_path),
+        ("t1b_probe", &probe_path),
+        ("lib/libc.so.99", &lib_v1_path),
+        ("lib/libc.so.99_v2", &lib_v2_path),
+    ] {
+        let dst = stage_dir.join(rel);
+        std::fs::copy(src, &dst).unwrap();
+        let mut perms = std::fs::metadata(&dst).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&dst, perms).unwrap();
+    }
+    let tar_st = Command::new("tar")
+        .args([
+            "-czf",
+            tar_path.to_str().unwrap(),
+            "-C",
+            stage_dir.to_str().unwrap(),
+            "t1b_driver",
+            "t1b_probe",
+            "lib",
+        ])
+        .status()
+        .expect("tar t1b rootfs");
+    assert!(tar_st.success(), "tar failed");
+
+    type T1bCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+    let cases: &[T1bCase<'_>] = &[
+        (
+            "zygote_fast_svc",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_FAST_SVC", "1"),
+            ],
+            "BOOT_PIC_YES",
+        ),
+        (
+            "direct_fast_svc",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "0"),
+                ("APPINE_NATIVE_FAST_SVC", "1"),
+            ],
+            "BOOT_PIC_YES",
+        ),
+        (
+            "zygote_nofastsvc",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_FAST_SVC", "0"),
+            ],
+            "BOOT_PIC_NO",
+        ),
+    ];
+
+    for (label, extra_env, want_boot) in cases {
+        let (_, store_dir) = output(&format!("t1b_store_{label}"));
+        temps.push(store_dir.clone());
+        let _ = std::fs::remove_dir_all(&store_dir);
+        let import_st = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args([
+                "--rootfs",
+                store_dir.to_str().unwrap(),
+                "--import",
+                tar_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("import t1b store");
+        assert!(import_st.success(), "import t1b store failed for {label}");
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_appine-run"));
+        cmd.args([
+            "--tier",
+            "3",
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--native-guest",
+            helper_path.to_str().unwrap(),
+        ]);
+        for (k, v) in *extra_env {
+            cmd.args(["--env", &format!("{k}={v}")]);
+        }
+        cmd.args(["--", "/t1b_driver"])
+            .env("APPINE_NATIVE_EXEC", "1");
+        let out = cmd.output().expect("run t1b case");
+        let out_s = stdout(&out);
+        let err_s = stderr(&out);
+        assert!(
+            out.status.success()
+                && out_s.contains(want_boot)
+                && out_s.contains("OK_ACT_MAP_FD_PIC")
+                && out_s.contains("OK_PIC_SIGALRM")
+                && out_s.contains("OK_PIC_FORK")
+                && out_s.contains("OK_PIC_MUNMAP")
+                && out_s.contains("OK_COLLISION_FALLBACK")
+                && out_s.contains("OK_CACHE_COHERENCE")
+                && out_s.contains("OK_EXEC_REUSE"),
+            "t1b case '{label}' failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+            out.status
+        );
+    }
+}
+
 #[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {

@@ -268,11 +268,11 @@ pub(super) fn mmap(
                     && !shared
                     && clean_store_ro
                     && (prot & prot::EXEC) != 0
+                    && (prot & prot::WRITE) == 0
                     && len
                         .checked_next_multiple_of(page_size)
                         .is_some_and(|a| a > 0 && a <= crate::native::EXEC_CACHE_MAX_SEG_BYTES)
-                    && !crate::native::memfd_exec_blocked()
-                    && !crate::native::should_scan_fast_svc_lib(f.path.as_deref());
+                    && !crate::native::memfd_exec_blocked();
                 if !f.pseudo && !reuse_native_ro {
                     drop(f);
                     let writable = shared && may_write;

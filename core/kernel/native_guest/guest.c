@@ -1631,56 +1631,138 @@ static long map_near_locked(uint64_t seg_start, uint64_t seg_end, uint64_t islan
     return -ENOMEM;
 }
 
-/* Safely scans verified ELF64 SHT_PROGBITS|SHF_EXECINSTR sections within [file_off, file_off+filesz)
- * and rewrites eligible `svc #0` instructions into direct branches to a nearby Fast-SVC island.
- * Caller holds `g_mem_lock` and writable memory at [seg_vaddr, seg_vaddr + filesz), and flushes
- * icache afterward. On any parse/range mismatch, leaves code untouched (seccomp-bpf stays armed). */
-static void patch_elf_exec_segment_locked(int fd, uint64_t seg_vaddr, uint64_t seg_map_start,
-                                          uint64_t seg_map_end, uint64_t file_off,
-                                          uint64_t filesz) {
-    if (!g_fast_svc_enabled || fd < 0 || filesz < 4) return;
-    if ((seg_vaddr & 3ULL) != 0) return;
-    if (filesz > UINT64_MAX - file_off) return;
-
-    struct Elf64_Ehdr_Min eh;
-    if (pread_all(fd, (uint8_t *)&eh, sizeof(eh), 0) != (long)sizeof(eh)) return;
-    if (eh.e_ident[0] != 0x7f || eh.e_ident[1] != 'E' ||
-        eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F') return;
-    if (eh.e_ident[4] != 2 /* ELFCLASS64 */ || eh.e_ident[5] != 1 /* ELFDATA2LSB */) return;
-    if (eh.e_machine != 183 /* EM_AARCH64 */) return;
-    if (eh.e_shoff == 0 || eh.e_shentsize != sizeof(struct Elf64_Shdr_Min) ||
-        eh.e_shnum == 0 || eh.e_shnum > 256) return;
-
-    uint32_t site_offs[MAX_PATCH_SITES];
-    uint32_t site_cnt = 0;
-
-    uint64_t seg_file_end = file_off + filesz;
-    for (uint16_t i = 0; i < eh.e_shnum && site_cnt < MAX_PATCH_SITES; i++) {
-        struct Elf64_Shdr_Min sh;
-        uint64_t sh_pos = eh.e_shoff + (uint64_t)i * sizeof(sh);
-        if (pread_all(fd, (uint8_t *)&sh, sizeof(sh), sh_pos) != (long)sizeof(sh)) return;
-        /* Only scan SHT_PROGBITS (1) with SHF_EXECINSTR (4) */
-        if (sh.sh_type != 1u || (sh.sh_flags & 4ULL) == 0 || sh.sh_size < 4) continue;
-        if (sh.sh_size > UINT64_MAX - sh.sh_offset) continue;
-        uint64_t s_lo = sh.sh_offset > file_off ? sh.sh_offset : file_off;
-        uint64_t s_hi = (sh.sh_offset + sh.sh_size) < seg_file_end
-                            ? (sh.sh_offset + sh.sh_size)
-                            : seg_file_end;
-        if (s_lo >= s_hi) continue;
-        uint64_t rel_lo = (s_lo - file_off + 3ULL) & ~3ULL;
-        uint64_t rel_hi = (s_hi - file_off) & ~3ULL;
-        const uint32_t *words = (const uint32_t *)(uintptr_t)seg_vaddr;
-        for (uint64_t off = rel_lo; off + 4 <= rel_hi && site_cnt < MAX_PATCH_SITES; off += 4) {
-            if (off >= (1ULL << 32)) break;
-            uint32_t w = words[off >> 2];
-            if (w != INSN_SVC0) continue;
-            if (off >= 4 && is_skip_fast_svc_prev(words[(off >> 2) - 1])) {
-                continue;
-            }
-            site_offs[site_cnt++] = (uint32_t)off;
+static int find_free_island_slot_locked(void) {
+    for (uint32_t i = 0; i < FAST_ISLAND_CAP; i++) {
+        if (g_islands[i].island_va == 0) {
+            return (int)i;
         }
     }
-    if (site_cnt == 0) return;
+    return -1;
+}
+
+static void publish_fast_island_locked(uint64_t seg_map_start, uint64_t seg_map_end,
+                                       uint64_t island_va, uint64_t island_len) {
+    int slot_i = find_free_island_slot_locked();
+    if (slot_i < 0) return;
+    island_slot_write_locked(&g_islands[slot_i], seg_map_start, seg_map_end,
+                             island_va, island_len);
+    if ((uint32_t)slot_i + 1u > g_island_hi) {
+        __atomic_store_n(&g_island_hi, (uint32_t)slot_i + 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static int pic_island_va_for_seg(uint64_t seg_start, uint64_t island_len,
+                                 uint64_t *island_va_out) {
+    if (island_len == 0 || !is_page_aligned(island_len) || island_len > (1ULL << 20)) {
+        return 0;
+    }
+    int64_t delta = FAST_SVC_PIC_ISLAND_DELTA;
+    uint64_t va;
+    if (delta < 0) {
+        uint64_t abs_d = (uint64_t)(-delta);
+        if (seg_start < NATIVE_GUEST_VA_MIN + abs_d) return 0;
+        va = seg_start - abs_d;
+    } else {
+        uint64_t pos_d = (uint64_t)delta;
+        if (seg_start > NATIVE_GUEST_VA_LIMIT - pos_d) return 0;
+        va = seg_start + pos_d;
+    }
+    if (!is_page_aligned(va) || !in_guest_va(va, island_len)) return 0;
+    *island_va_out = va;
+    return 1;
+}
+
+static void latch_memfd_exec_blocked(void);
+
+static int pic_island_va_available_locked(uint64_t island_va, uint64_t island_len) {
+    if (g_brk_limit > g_brk_start &&
+        ranges_overlap(island_va, island_va + island_len, g_brk_start, g_brk_limit)) {
+        return 0;
+    }
+    return !overlaps_protected_va_locked(island_va, island_len);
+}
+
+/* Attempts to map `[seg_len .. seg_len + pic_island_len)` from a pre-patched sealed memfd at
+ * `seg_start + FAST_SVC_PIC_ISLAND_DELTA` with `MAP_FIXED_NOREPLACE`. Caller holds `g_mem_lock`.
+ * Returns 1 on success (writing `island_va_out`), or 0 on collision/unavailability/SELinux denial
+ * (latching `g_memfd_exec_blocked` when SELinux denies `PROT_EXEC`). */
+static int try_map_pic_island_locked(int fd, uint64_t seg_start, uint64_t seg_len,
+                                     uint64_t pic_island_len, uint64_t *island_va_out) {
+    uint64_t island_va = 0;
+    if (!pic_island_va_for_seg(seg_start, pic_island_len, &island_va) ||
+        !pic_island_va_available_locked(island_va, pic_island_len)) {
+        return 0;
+    }
+    long mi = sc6(SYS_mmap, (long)island_va, (long)pic_island_len,
+                  PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+                  fd, (long)seg_len);
+    if (mi == (long)island_va) {
+        *island_va_out = island_va;
+        return 1;
+    }
+    if (mi == -EACCES || mi == -EPERM) {
+        latch_memfd_exec_blocked();
+    }
+    return 0;
+}
+
+/* Reads patched site offsets (relative to seg_start) from a pre-patched sealed memfd's
+ * FastSvcPicIslandHdr tail at file offset `seg_len`. Used only on the fallback path when
+ * direct PIC mapping cannot proceed (e.g. SELinux memfd PROT_EXEC denial or VA collision). */
+static int read_pic_exec_sites_from_memfd(int fd, uint64_t seg_len,
+                                          uint32_t *site_offs_out, uint32_t *site_cnt_out) {
+    struct FastSvcPicIslandHdr hdr;
+    if (pread_all(fd, (uint8_t *)&hdr, sizeof(hdr), seg_len) != (long)sizeof(hdr)) {
+        return -EIO;
+    }
+    if (hdr.magic != FAST_SVC_PIC_ISLAND_MAGIC || hdr.count == 0 ||
+        hdr.count > MAX_PATCH_SITES || hdr.seg_len != seg_len ||
+        hdr.island_delta != FAST_SVC_PIC_ISLAND_DELTA ||
+        hdr.table_off != FAST_SVC_PIC_STUBS_OFF + hdr.count * 32ULL ||
+        hdr.island_len < hdr.table_off + hdr.count * 8ULL) {
+        return -EIO;
+    }
+    uint32_t count = (uint32_t)hdr.count;
+    uint32_t done = 0;
+    int64_t chunk[256];
+    while (done < count) {
+        uint32_t n = count - done;
+        if (n > 256u) n = 256u;
+        size_t bytes = (size_t)n * sizeof(int64_t);
+        uint64_t off = seg_len + hdr.table_off + (uint64_t)done * sizeof(int64_t);
+        if (pread_all(fd, (uint8_t *)chunk, bytes, off) != (long)bytes) {
+            return -EIO;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            int64_t ret_off = chunk[i] + hdr.island_delta;
+            if (ret_off < 4 || (uint64_t)ret_off > seg_len) {
+                return -EIO;
+            }
+            uint64_t site_off = (uint64_t)(ret_off - 4);
+            if ((site_off & 3ULL) != 0 || site_off + 4ULL > seg_len) {
+                return -EIO;
+            }
+            site_offs_out[done + i] = (uint32_t)site_off;
+        }
+        done += n;
+    }
+    *site_cnt_out = count;
+    return 0;
+}
+
+static void restore_svc0_sites(uint64_t seg_start, const uint32_t *site_offs, uint32_t site_cnt) {
+    uint32_t *words = (uint32_t *)(uintptr_t)seg_start;
+    for (uint32_t i = 0; i < site_cnt; i++) {
+        words[site_offs[i] >> 2] = INSN_SVC0;
+    }
+}
+
+/* Allocates an anonymous nearby Fast-SVC island and patches `site_offs[0..site_cnt)` inside
+ * writable [seg_vaddr, ...). Caller holds `g_mem_lock` and flushes segment icache afterward. */
+static void install_fast_svc_island_locked(uint64_t seg_vaddr, uint64_t seg_map_start,
+                                           uint64_t seg_map_end, const uint32_t *site_offs,
+                                           uint32_t site_cnt) {
+    if (!g_fast_svc_enabled || site_cnt == 0 || find_free_island_slot_locked() < 0) return;
 
     size_t disp_len = (size_t)(fast_svc_island_dispatch_end - fast_svc_island_dispatch_start);
     size_t stub_len = (size_t)(fast_svc_stub_template_end - fast_svc_stub_template_start);
@@ -1734,23 +1816,78 @@ static void patch_elf_exec_segment_locked(int fd, uint64_t seg_vaddr, uint64_t s
 
     clear_icache(island_va, total_len);
     sc3(SYS_mprotect, (long)island_va, (long)total_len, PROT_READ | PROT_EXEC);
+    publish_fast_island_locked(seg_map_start, seg_map_end, island_va, total_len);
+}
 
-    for (uint32_t i = 0; i < FAST_ISLAND_CAP; i++) {
-        if (g_islands[i].island_va == 0) {
-            island_slot_write_locked(&g_islands[i], seg_map_start, seg_map_end,
-                                     island_va, total_len);
-            if (i + 1u > g_island_hi) {
-                __atomic_store_n(&g_island_hi, i + 1u, __ATOMIC_RELEASE);
+/* Safely scans verified ELF64 SHT_PROGBITS|SHF_EXECINSTR sections within [file_off, file_off+filesz)
+ * and rewrites eligible `svc #0` instructions into direct branches to a nearby Fast-SVC island.
+ * Caller holds `g_mem_lock` and writable memory at [seg_vaddr, seg_vaddr + filesz), and flushes
+ * icache afterward. On any parse/range mismatch, leaves code untouched (seccomp-bpf stays armed). */
+static void patch_elf_exec_segment_locked(int fd, uint64_t seg_vaddr, uint64_t seg_map_start,
+                                          uint64_t seg_map_end, uint64_t file_off,
+                                          uint64_t filesz) {
+    if (!g_fast_svc_enabled || fd < 0 || filesz < 4) return;
+    if ((seg_vaddr & 3ULL) != 0) return;
+    if (filesz > UINT64_MAX - file_off) return;
+
+    struct Elf64_Ehdr_Min eh;
+    if (pread_all(fd, (uint8_t *)&eh, sizeof(eh), 0) != (long)sizeof(eh)) return;
+    if (eh.e_ident[0] != 0x7f || eh.e_ident[1] != 'E' ||
+        eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F') return;
+    if (eh.e_ident[4] != 2 /* ELFCLASS64 */ || eh.e_ident[5] != 1 /* ELFDATA2LSB */) return;
+    if (eh.e_machine != 183 /* EM_AARCH64 */) return;
+    if (eh.e_shoff == 0 || eh.e_shentsize != sizeof(struct Elf64_Shdr_Min) ||
+        eh.e_shnum == 0 || eh.e_shnum > 256) return;
+
+    uint32_t site_offs[MAX_PATCH_SITES];
+    uint32_t site_cnt = 0;
+
+    uint64_t seg_file_end = file_off + filesz;
+    for (uint16_t i = 0; i < eh.e_shnum && site_cnt < MAX_PATCH_SITES; i++) {
+        struct Elf64_Shdr_Min sh;
+        uint64_t sh_pos = eh.e_shoff + (uint64_t)i * sizeof(sh);
+        if (pread_all(fd, (uint8_t *)&sh, sizeof(sh), sh_pos) != (long)sizeof(sh)) return;
+        /* Only scan SHT_PROGBITS (1) with SHF_EXECINSTR (4) */
+        if (sh.sh_type != 1u || (sh.sh_flags & 4ULL) == 0 || sh.sh_size < 4) continue;
+        if (sh.sh_size > UINT64_MAX - sh.sh_offset) continue;
+        uint64_t s_lo = sh.sh_offset > file_off ? sh.sh_offset : file_off;
+        uint64_t s_hi = (sh.sh_offset + sh.sh_size) < seg_file_end
+                            ? (sh.sh_offset + sh.sh_size)
+                            : seg_file_end;
+        if (s_lo >= s_hi) continue;
+        uint64_t rel_lo = (s_lo - file_off + 3ULL) & ~3ULL;
+        uint64_t rel_hi = (s_hi - file_off) & ~3ULL;
+        const uint32_t *words = (const uint32_t *)(uintptr_t)seg_vaddr;
+        for (uint64_t off = rel_lo; off + 4 <= rel_hi && site_cnt < MAX_PATCH_SITES; off += 4) {
+            if (off >= (1ULL << 32)) break;
+            uint32_t w = words[off >> 2];
+            if (w != INSN_SVC0) continue;
+            if (off >= 4 && is_skip_fast_svc_prev(words[(off >> 2) - 1])) {
+                continue;
             }
-            break;
+            site_offs[site_cnt++] = (uint32_t)off;
         }
     }
+    if (site_cnt == 0) return;
+
+    install_fast_svc_island_locked(seg_vaddr, seg_map_start, seg_map_end, site_offs, site_cnt);
 }
 
 static void patch_elf_exec_segment(int fd, uint64_t seg_vaddr, uint64_t seg_map_start,
                                    uint64_t seg_map_end, uint64_t file_off, uint64_t filesz) {
     lock_acquire(&g_mem_lock);
     patch_elf_exec_segment_locked(fd, seg_vaddr, seg_map_start, seg_map_end, file_off, filesz);
+    lock_release(&g_mem_lock);
+}
+
+static void patch_pic_exec_segment(int fd, uint64_t seg_map_start, uint64_t seg_map_end) {
+    uint32_t site_offs[MAX_PATCH_SITES];
+    uint32_t site_cnt = 0;
+    if (read_pic_exec_sites_from_memfd(fd, seg_map_end - seg_map_start, site_offs, &site_cnt) != 0) {
+        return;
+    }
+    lock_acquire(&g_mem_lock);
+    install_fast_svc_island_locked(seg_map_start, seg_map_start, seg_map_end, site_offs, site_cnt);
     lock_release(&g_mem_lock);
 }
 
@@ -2167,6 +2304,123 @@ static long map_fd_anon_exec_locked(int recv_fd, uint64_t addr, uint64_t mlen,
     return map_res;
 }
 
+/* Fallback for MAP_FD_FLAG_PATCHED_EXEC when direct PIC mapping cannot proceed (e.g. Android
+ * SELinux memfd PROT_EXEC denial, island VA collision, or g_islands full): copies segment bytes
+ * into anonymous RW memory, restores original `svc #0` instructions from the PIC island header,
+ * optionally re-patches onto a nearby anonymous island, flushes icache, and applies final prot. */
+static long map_fd_anon_unpatch_exec_locked(int recv_fd, uint64_t addr, uint64_t mlen,
+                                            uint32_t prot, uint64_t flags, uint32_t tflags,
+                                            uint32_t *overwritten_tracked_out) {
+    uint32_t site_offs[MAX_PATCH_SITES];
+    uint32_t site_cnt = 0;
+    if (read_pic_exec_sites_from_memfd(recv_fd, mlen, site_offs, &site_cnt) != 0) {
+        return -EIO;
+    }
+    uint32_t aflags = ((uint32_t)flags & (MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_LOCKED)) |
+                      MAP_PRIVATE | MAP_ANONYMOUS;
+    long map_res = map_guest_region_locked(addr, mlen, PROT_READ | PROT_WRITE, aflags, -1, 0);
+    if (map_res < 0) {
+        return map_res;
+    }
+    if ((flags & MAP_FIXED) != 0) {
+        islands_cleanup_on_munmap_locked((uint64_t)map_res, mlen);
+        *overwritten_tracked_out = tracked_va_remove_range_locked((uint64_t)map_res, mlen);
+    }
+    long pr = pread_all(recv_fd, (uint8_t *)map_res, mlen, 0);
+    if (pr != (long)mlen) {
+        sc2(SYS_munmap, map_res, (long)mlen);
+        free_va_record_locked((uint64_t)map_res, mlen);
+        return (pr < 0) ? pr : -EIO;
+    }
+    restore_svc0_sites((uint64_t)map_res, site_offs, site_cnt);
+    if (g_fast_svc_enabled) {
+        install_fast_svc_island_locked((uint64_t)map_res, (uint64_t)map_res,
+                                       (uint64_t)map_res + mlen, site_offs, site_cnt);
+    }
+    clear_icache((uint64_t)map_res, mlen);
+    long mp = 0;
+    if (prot != (PROT_READ | PROT_WRITE)) {
+        mp = sc3(SYS_mprotect, map_res, (long)mlen, (long)prot);
+    }
+    if (mp < 0) {
+        islands_cleanup_on_munmap_locked((uint64_t)map_res, mlen);
+        sc2(SYS_munmap, map_res, (long)mlen);
+        free_va_record_locked((uint64_t)map_res, mlen);
+        return mp;
+    }
+    tflags |= VA_FLAG_FILE_ANON;
+    *overwritten_tracked_out |= tracked_va_add_locked((uint64_t)map_res, mlen, tflags, 0);
+    return map_res;
+}
+
+/* Handles `MAP_FD_FLAG_PATCHED_EXEC` inside `handle_act_map_fd`. Caller holds `g_mem_lock`. */
+static long handle_act_map_fd_patched_exec_locked(int recv_fd, uint64_t addr, uint64_t mlen,
+                                                  uint64_t pic_island_len, uint32_t prot,
+                                                  uint64_t flags, uint32_t tflags,
+                                                  uint32_t *overwritten_tracked_out) {
+    if (__atomic_load_n(&g_memfd_exec_blocked, __ATOMIC_RELAXED) ||
+        g_sigret_va != NATIVE_SIGRET_STUB_VA ||
+        find_free_island_slot_locked() < 0) {
+        return map_fd_anon_unpatch_exec_locked(recv_fd, addr, mlen, prot, flags, tflags,
+                                               overwritten_tracked_out);
+    }
+
+    uint64_t island_va = 0;
+    if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0) {
+        if (is_page_aligned(addr) &&
+            try_map_pic_island_locked(recv_fd, addr, mlen, pic_island_len, &island_va)) {
+            long map_res = map_guest_region_locked(addr, mlen, prot, (uint32_t)flags, recv_fd, 0);
+            if (map_res == (long)addr) {
+                free_va_consume_locked(island_va, pic_island_len);
+                finish_direct_fd_map_locked(map_res, mlen, flags, tflags, 0,
+                                            overwritten_tracked_out);
+                publish_fast_island_locked(addr, addr + mlen, island_va, pic_island_len);
+                return map_res;
+            }
+            sc2(SYS_munmap, (long)island_va, (long)pic_island_len);
+            int selinux_denied =
+                (map_res == -EACCES || (map_res == -EPERM && (flags & MAP_LOCKED) == 0));
+            if (!selinux_denied) {
+                return map_res;
+            }
+            latch_memfd_exec_blocked();
+        }
+        return map_fd_anon_unpatch_exec_locked(recv_fd, addr, mlen, prot, flags, tflags,
+                                               overwritten_tracked_out);
+    }
+
+    long map_res = map_guest_region_locked(addr, mlen, prot, (uint32_t)flags, recv_fd, 0);
+    if (map_res < 0) {
+        int selinux_denied =
+            (map_res == -EACCES || (map_res == -EPERM && (flags & MAP_LOCKED) == 0));
+        if (!selinux_denied) {
+            return map_res;
+        }
+        latch_memfd_exec_blocked();
+        return map_fd_anon_unpatch_exec_locked(recv_fd, addr, mlen, prot, flags, tflags,
+                                               overwritten_tracked_out);
+    }
+
+    uint64_t seg_start = (uint64_t)map_res;
+    if (try_map_pic_island_locked(recv_fd, seg_start, mlen, pic_island_len, &island_va)) {
+        free_va_consume_locked(island_va, pic_island_len);
+        finish_direct_fd_map_locked(map_res, mlen, flags, tflags, 0, overwritten_tracked_out);
+        publish_fast_island_locked(seg_start, seg_start + mlen, island_va, pic_island_len);
+        return map_res;
+    }
+
+    /* Segment is already mapped at seg_start; replace in-place with unpatched anonymous copy +
+     * nearby anonymous island fallback. */
+    uint64_t rep_flags = (flags & (uint64_t)MAP_LOCKED) | MAP_PRIVATE | MAP_FIXED;
+    long rep = map_fd_anon_unpatch_exec_locked(recv_fd, seg_start, mlen, prot, rep_flags, tflags,
+                                               overwritten_tracked_out);
+    if (rep < 0) {
+        sc2(SYS_munmap, (long)seg_start, (long)mlen);
+        free_va_record_locked(seg_start, mlen);
+    }
+    return rep;
+}
+
 static void latch_memfd_exec_blocked(void) {
     if (g_shm) {
         __atomic_store_n(&g_shm->hdr.memfd_exec_blocked, 1u, __ATOMIC_RELEASE);
@@ -2213,6 +2467,8 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
 
     uint32_t prot = aux_u32 & 7u;
     int is_exec_memfd = (aux_u32 & MAP_FD_FLAG_EXEC_MEMFD) != 0;
+    int is_patched_exec = (aux_u32 & MAP_FD_FLAG_PATCHED_EXEC) != 0;
+    uint64_t pic_island_len = is_patched_exec ? slot->aux5 : 0ULL;
     uint32_t tflags = 0;
     if ((aux_u32 & MAP_FD_FLAG_PINNED) != 0) {
         tflags |= VA_FLAG_TRACKED | VA_FLAG_PINNED;
@@ -2245,7 +2501,11 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
     }
 
     lock_acquire(&g_mem_lock);
-    if (is_exec_memfd && (prot & PROT_EXEC) != 0 && (flags & MAP_PRIVATE) != 0) {
+    if (is_exec_memfd && is_patched_exec && (prot & PROT_EXEC) != 0 &&
+        (flags & MAP_PRIVATE) != 0) {
+        map_res = handle_act_map_fd_patched_exec_locked(recv_fd, addr, mlen, pic_island_len, prot,
+                                                        flags, tflags, overwritten_tracked_out);
+    } else if (is_exec_memfd && (prot & PROT_EXEC) != 0 && (flags & MAP_PRIVATE) != 0) {
         /* Fast zero-copy path: sealed memfd already holds segment bytes at offset 0.
          * Attempt direct PROT_EXEC mmap; if Android SELinux denies it, fall back cleanly
          * to anonymous pread_all from the memfd and latch g_memfd_exec_blocked. */
@@ -4606,6 +4866,7 @@ struct PendingBootSeg {
     uint64_t file_off;
     uint64_t filesz;
     uint32_t prot;
+    uint32_t patch_from_pic_hdr;
     int      patch_fd;
 };
 
@@ -4626,6 +4887,8 @@ static int32_t map_sigret_stub(void) {
     }
     size_t stub_len = (size_t)(guest_sigret_stub_end - guest_sigret_stub_start);
     memcpy((void *)(uintptr_t)g_sigret_va, guest_sigret_stub_start, stub_len);
+    *(uint64_t *)(uintptr_t)(g_sigret_va + NATIVE_FAST_SVC_PTR_OFF) =
+        (uint64_t)(uintptr_t)&native_fast_svc_entry;
     clear_icache(g_sigret_va, g_page_size);
     long mp = sc3(SYS_mprotect, (long)g_sigret_va, (long)g_page_size, PROT_READ | PROT_EXEC);
     if (mp < 0) {
@@ -4711,11 +4974,38 @@ static int32_t premap_guest_vdso(const struct ZygotePremapReq *req, int vdso_fd)
     return 0;
 }
 
+static int try_boot_map_patched_exec(int seg_fd, uint64_t seg_start, uint64_t seg_end,
+                                     uint64_t seg_len, uint64_t pic_island_len, uint32_t dprot) {
+    if (g_sigret_va != NATIVE_SIGRET_STUB_VA) {
+        return 0;
+    }
+    int mapped = 0;
+    uint64_t island_va = 0;
+    lock_acquire(&g_mem_lock);
+    if (find_free_island_slot_locked() >= 0 &&
+        try_map_pic_island_locked(seg_fd, seg_start, seg_len, pic_island_len, &island_va)) {
+        long m = sc6(SYS_mmap, (long)seg_start, (long)seg_len, (long)dprot,
+                     MAP_PRIVATE | MAP_FIXED, seg_fd, 0);
+        if (m == (long)seg_start) {
+            publish_fast_island_locked(seg_start, seg_end, island_va, pic_island_len);
+            mapped = 1;
+        } else {
+            sc2(SYS_munmap, (long)island_va, (long)pic_island_len);
+            if (m == -EACCES || m == -EPERM) {
+                latch_memfd_exec_blocked();
+            }
+        }
+    }
+    lock_release(&g_mem_lock);
+    return mapped;
+}
+
 static int32_t boot_map_seg(const struct BootMsg *msg, int seg_fd, int *need_keep_fd_out,
                             uint64_t *prev_seg_end, uint32_t *prev_seg_prot,
                             struct PendingBootSeg *boot_segs, uint32_t *boot_seg_cnt) {
     *need_keep_fd_out = 0;
-    if ((msg->aux0 & BOOT_GO_FLAG_FAST_SVC) != 0) {
+    int is_patched_exec = (msg->aux0 & BOOT_MAP_FLAG_PATCHED_EXEC) != 0;
+    if ((msg->aux0 & BOOT_GO_FLAG_FAST_SVC) != 0 || is_patched_exec) {
         g_fast_svc_enabled = 1u;
     }
     if (msg->memsz == 0 || msg->memsz >= NATIVE_GUEST_VA_LIMIT ||
@@ -4744,15 +5034,25 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int seg_fd, int *need_kee
     int shares_first = (seg_start < *prev_seg_end && seg_start + g_page_size == *prev_seg_end);
 
     /* Fast zero-copy direct mmap for isolated read-only / sealed-exec-memfd PT_LOAD segments:
-     * shares physical RAM across multi-process binaries (Chromium/VS Code/Firefox) instead of
-     * duplicating 200+ MiB of anonymous RAM per process. Falls back cleanly to anonymous pread
-     * if SELinux denies memfd PROT_EXEC. */
+     * shares physical RAM across multi-process binaries (Chromium/VS Code/Firefox) and caches
+     * pre-patched ld-musl/ld-linux/static segments instead of duplicating anonymous RAM per
+     * process. Falls back cleanly to anonymous pread (+ unpatching for PATCHED_EXEC) if SELinux
+     * denies memfd PROT_EXEC or the fixed PIC island offset collides. */
     if ((msg->aux0 & BOOT_MAP_FLAG_DIRECT) != 0 && !shares_first && seg_fd >= 0 &&
         is_page_aligned(msg->vaddr) && is_page_aligned(msg->file_off)) {
         uint32_t dprot = msg->prot & 7u;
         int is_exec_mfd = (msg->aux0 & BOOT_MAP_FLAG_EXEC_MEMFD) != 0;
         int try_direct = !is_exec_mfd || !__atomic_load_n(&g_memfd_exec_blocked, __ATOMIC_RELAXED);
-        if (try_direct) {
+        if (is_patched_exec) {
+            uint64_t pic_island_len = msg->aux0 >> 32;
+            if (try_direct && is_exec_mfd && msg->file_off == 0 && msg->filesz == seg_len &&
+                try_boot_map_patched_exec(seg_fd, seg_start, seg_end, seg_len, pic_island_len,
+                                          dprot)) {
+                *prev_seg_prot = dprot;
+                *prev_seg_end = seg_end;
+                return 0;
+            }
+        } else if (try_direct) {
             long m = sc6(SYS_mmap, (long)seg_start, (long)seg_len, (long)dprot,
                          MAP_PRIVATE | MAP_FIXED, seg_fd, (long)msg->file_off);
             if (m == (long)seg_start) {
@@ -4796,6 +5096,18 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int seg_fd, int *need_kee
     if (st != 0) {
         return st;
     }
+    if (is_patched_exec) {
+        if (shares_first || seg_fd < 0 || msg->vaddr != seg_start ||
+            msg->file_off != 0 || msg->filesz != seg_len) {
+            return -EINVAL;
+        }
+        uint32_t site_offs[MAX_PATCH_SITES];
+        uint32_t site_cnt = 0;
+        if (read_pic_exec_sites_from_memfd(seg_fd, seg_len, site_offs, &site_cnt) != 0) {
+            return -EIO;
+        }
+        restore_svc0_sites(seg_start, site_offs, site_cnt);
+    }
     if (msg->filesz > 0) {
         uint32_t bflags = VA_FLAG_FILE_ANON;
         if ((msg->aux0 & BOOT_MAP_FLAG_VDSO) != 0) {
@@ -4814,12 +5126,14 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int seg_fd, int *need_kee
         bs->file_off = msg->file_off;
         bs->filesz = msg->filesz;
         bs->prot = prot;
+        bs->patch_from_pic_hdr = 0u;
         bs->patch_fd = -1;
         if ((prot & PROT_EXEC) != 0 && msg->filesz > 0 && seg_fd >= 0 &&
-            (msg->aux0 & BOOT_GO_FLAG_FAST_SVC) != 0) {
+            ((msg->aux0 & BOOT_GO_FLAG_FAST_SVC) != 0 || is_patched_exec)) {
             /* Keep segment FD open (owned by guest_bootstrap_and_run's keep_fds[]) until
              * BOOT_CMD_GO runs deferred Fast-SVC patching. */
             bs->patch_fd = seg_fd;
+            bs->patch_from_pic_hdr = is_patched_exec ? 1u : 0u;
             *need_keep_fd_out = 1;
         }
     } else {
@@ -4852,12 +5166,18 @@ static void boot_finalize_segments(struct PendingBootSeg *boot_segs, uint32_t bo
     for (uint32_t i = 0; i < boot_seg_cnt; i++) {
         if (boot_segs[i].patch_fd >= 0) {
             if (g_fast_svc_enabled) {
-                patch_elf_exec_segment(boot_segs[i].patch_fd,
-                                       boot_segs[i].vaddr,
-                                       boot_segs[i].seg_start,
-                                       boot_segs[i].seg_end,
-                                       boot_segs[i].file_off,
-                                       boot_segs[i].filesz);
+                if (boot_segs[i].patch_from_pic_hdr) {
+                    patch_pic_exec_segment(boot_segs[i].patch_fd,
+                                           boot_segs[i].seg_start,
+                                           boot_segs[i].seg_end);
+                } else {
+                    patch_elf_exec_segment(boot_segs[i].patch_fd,
+                                           boot_segs[i].vaddr,
+                                           boot_segs[i].seg_start,
+                                           boot_segs[i].seg_end,
+                                           boot_segs[i].file_off,
+                                           boot_segs[i].filesz);
+                }
             }
             boot_segs[i].patch_fd = -1;
         }
