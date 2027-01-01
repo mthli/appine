@@ -42,6 +42,55 @@ guest_sigret_stub_start:
     svc #0
 guest_sigret_stub_end:
 
+/* guest_vdso_fast_stubs_start..end (128 bytes): copied into SIGRET_STUB_VA + 0x80..+0x100.
+ * Routes guest [vdso] clock stubs (__kernel_{clock_gettime,gettimeofday,clock_getres}) directly
+ * into native_fast_svc_entry without triggering seccomp-bpf SIGSYS, while publishing exact
+ * ret_pc = vdso_base + off_i + 8 from SIGRET_STUB_VA + 0x100 for slow/ptrace/seccomp/timens paths. */
+.balign 16
+.global guest_vdso_fast_stubs_start
+.hidden guest_vdso_fast_stubs_start
+.global guest_vdso_fast_stubs_end
+.hidden guest_vdso_fast_stubs_end
+guest_vdso_fast_stubs_start:
+    /* Stub 0 (+0x80): __kernel_clock_gettime */
+    sub  sp, sp, #160
+    stp  x16, x30, [sp]
+    str  x17, [sp, #16]
+    bl   .Lvdso_fast_dispatch
+    ldr  x17, [sp, #16]
+    ldp  x16, x30, [sp]
+    add  sp, sp, #160
+    ret
+    /* Stub 1 (+0xA0): __kernel_gettimeofday */
+    sub  sp, sp, #160
+    stp  x16, x30, [sp]
+    str  x17, [sp, #16]
+    bl   .Lvdso_fast_dispatch
+    ldr  x17, [sp, #16]
+    ldp  x16, x30, [sp]
+    add  sp, sp, #160
+    ret
+    /* Stub 2 (+0xC0): __kernel_clock_getres */
+    sub  sp, sp, #160
+    stp  x16, x30, [sp]
+    str  x17, [sp, #16]
+    bl   .Lvdso_fast_dispatch
+    ldr  x17, [sp, #16]
+    ldp  x16, x30, [sp]
+    add  sp, sp, #160
+    ret
+.Lvdso_fast_dispatch:
+    /* +0xE0: ZERO NZCV modification, scratch registers x16/x17 only */
+    adr  x16, guest_vdso_fast_stubs_start /* x16 = SIGRET_STUB_VA + 0x80 */
+    sub  x17, x30, x16                    /* x17 = i * 32 + 16 */
+    lsr  x17, x17, #5                     /* x17 = i (0, 1, or 2) */
+    add  x16, x16, #0x80                  /* x16 = SIGRET_STUB_VA + 0x100 (vdso_ret_pcs) */
+    ldr  x17, [x16, x17, lsl #3]          /* x17 = vdso_base + off_i + 8 */
+    str  x17, [sp, #24]                   /* [sp + 24] = ret_pc */
+    ldur x16, [x16, #-192]                /* x16 = *(SIGRET_STUB_VA + 0x40) = &native_fast_svc_entry */
+    br   x16
+guest_vdso_fast_stubs_end:
+
 /* enter_guest_initial(uint64_t entry, uint64_t guest_sp):
  * Zeroes all guest GPRs and TPIDR_EL0, sets sp = guest_sp, and branches to guest entry. */
 .global enter_guest_initial

@@ -1284,6 +1284,7 @@ pub(crate) fn deliver(cx: &mut Cx<'_>, cpu: &mut Cpu, syscall: bool) -> Flow {
         // restored when the handler returns
         let swapped = cx.task.saved_sigmask.take();
         let saved = swapped.unwrap_or(cx.task.sigmask.get());
+        crate::native::sync_lazy_gprs(cx, cpu);
         if setup_frame(cx, cpu, sig, &info, &act, saved).is_err() {
             // Linux's force_sigsegv: a SIGSEGV is forced on the thread instead, delivered next
             // (to a handler on an alternate stack, or ending the process with a core and the

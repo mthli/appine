@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-27 (full refresh: direct source inspection across task, process, cell, kernel, machine, native, vfs/store, and syscall/{mod,proc,fast,misc,sched}; 15 adversarial claims independently verified — 12 confirmed, 3 partial patched)
 >
-> Maintained: 2027-01-01 (targeted verification only since the full mapping; latest change: `Machine::trim_memory` now also drains `kernel/native`'s `SHM_POOL` via `native::clear_shm_pool()`)
+> Maintained: 2027-01-01 (targeted verification only since the full mapping; latest change: do_clone passes ForkChildInit to native::execute_fork for zero-handshake plain fork via NativeThread::new_fork_child_fast)
 
 ## Responsibilities
 
@@ -55,7 +55,7 @@ Root: `core/kernel/src/{task,process,cell}.rs`, `kernel.rs` (except `kernel/boot
 
 - `alloc_tid`: sequential `< pid_max` (default `4 << 20`, writable `pid_max_min()..=PID_MAX`), wrapping to `RESERVED_PIDS` (300, or `INIT + 1`). `choose_pid` validates `clone3` `set_tid` levels (`1..pid_max`, 1 for empty child pidns, `CAP_SYS_ADMIN`/`CAP_CHECKPOINT_RESTORE` in level owner, `EEXIST` if taken).
 - `clone` uses low 32 flag bits (`CLONE_PIDFD | CLONE_PARENT_SETTID` -> `EINVAL`). `clone3`: `64 <= size <= PAGE_SIZE` validating unknown flags, `CLONE_DETACHED`, `exit_signal`, `CLONE_SIGHAND`/`CLONE_CLEAR_SIGHAND`, `stack`/`stack_size`, `set_tid_size`, `CLONE_PIDFD | CLONE_PARENT_SETTID`, and `CLONE_INTO_CGROUP`. Enforces `RLIMIT_NPROC`, `threads_max`, and cgroup `pids.max`/freezer (`Machine::spawn_process` skips limits).
-- `mm` is shared (`CLONE_VM`), forked via `native::execute_fork` off-BKL when parent is native (`drain_deferred_maps` + `Mm::fork_native`, setting `g.native_proc` and `NativeThread::new_fork_child`), or quiesced/forked (`kernel/cow`). For native `CLONE_VM`, `do_clone` allocates a child slot on the parent's `NativeProc` (`NativeThread::new_clone_child`), sets `native_exec` + `sync.set_native_ids(host_pid, 0)`, and either spawns synchronously via `native::execute_clone_thread_sync` before `ptrace::event` when traced (`PTRACE_EVENT_CLONE`/`VFORK`) or stages `PendingAction::CloneThread` (aborting via `native::abort_unstarted_clone_child` if ptrace stops/kills; `CLONE_VFORK` waits inside `native::run_loop`). Non-native `CLONE_VFORK` freezes via `cgroup::enter_frozen` and waits via `wait_alone` until `vfork_done` (`Arc<AtomicBool>`) or `killed`.
+- `mm` is shared (`CLONE_VM`), forked via `native::execute_fork` off-BKL with pre-populated `ForkChildInit` when parent is native (`drain_deferred_maps` + `Mm::fork_native`, setting `g.native_proc`, `NativeThread::new_fork_child_fast` + `host_tid = host_pid` for eligible plain `fork()` or `NativeThread::new_fork_child` for custom `stack`/`tls`/flags/ptrace/frozen/child-pidns), or quiesced/forked (`kernel/cow`). For native `CLONE_VM`, `do_clone` allocates a child slot on the parent's `NativeProc` (`NativeThread::new_clone_child`), sets `native_exec` + `sync.set_native_ids(host_pid, 0)`, and either spawns synchronously via `native::execute_clone_thread_sync` before `ptrace::event` when traced (`PTRACE_EVENT_CLONE`/`VFORK`) or stages `PendingAction::CloneThread` (aborting via `native::abort_unstarted_clone_child` if ptrace stops/kills; `CLONE_VFORK` waits inside `native::run_loop`). Non-native `CLONE_VFORK` freezes via `cgroup::enter_frozen` and waits via `wait_alone` until `vfork_done` (`Arc<AtomicBool>`) or `killed`.
 
 ### Run loop (Tier 0/1/2/3)
 

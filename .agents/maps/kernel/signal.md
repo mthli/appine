@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 17 claims independently verified — 15 confirmed, 1 refuted patched, 1 external_unverifiable)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full refresh; latest change: `coredump::write` uses shared `Shared::ovl_mutation_guard`)
+> Maintained: 2027-01-01 (targeted verification only since the full refresh; latest change: signal::deliver calls native::sync_lazy_gprs before setup_frame)
 
 ## Responsibilities
 
@@ -148,7 +148,7 @@ construction (`kernel/vdso`).
   `ERESTARTNOINTR` (produced by `futex_lock_pi`) and `ERESTARTSYS` with `SA_RESTART` stay rewound.
   `restart` is decided once by the first signal taken, even if frame setup fails, and clears
   `TaskState::restart` whenever `ERESTART_RESTARTBLOCK` is turned into `EINTR` or abandoned.
-- After frame setup: mask becomes `(mask | act.mask | (sig unless SA_NODEFER)) & !UNBLOCKABLE`;
+- After frame setup (`deliver` first calls `native::sync_lazy_gprs` so native RPCs with lazy GPRs materialize full registers before `setup_frame`): mask becomes `(mask | act.mask | (sig unless SA_NODEFER)) & !UNBLOCKABLE`;
   `SA_RESETHAND` resets `act.handler` to `DEFAULT`. Loop repeats to stack further signals.
 - Post-loop: if no handler ran, restores `saved_sigmask` (from `rt_sigsuspend`/`ppoll`/`pselect6`/
   `epoll_pwait`), retargets still-blocked group-pending signals, and for `ERESTART_RESTARTBLOCK`
@@ -342,7 +342,7 @@ construction (`kernel/vdso`).
 - `kernel/ptrace`: `traced`, `group_stop`, `trap`, `signal_stop`, `handler_entered`,
   `syscall_exit`, `exit`, `pstate_of`/`set_pstate`, `encode_regset`.
 - `kernel/vdso`: `vdso::sigreturn_offset()`; `kernel/native`: `SIGRET_STUB_VA`, `GUEST_VA_LIMIT`,
-  `NativeThread::has_pending_action`, `TaskSync::kick_native`.
+  `NativeThread::has_pending_action`, `sync_lazy_gprs`, `TaskSync::kick_native`.
 - `kernel/vfs`/`kernel/files`/`kernel/cred`/`kernel/sysctl`/`kernel/procfs`/`hal`/`engine`:
   `create_exclusive`/`unlink_path`/`write_at`, `Cred::may_signal`/`capable`/`uid_out`,
   `recorded_value`/`mark_deleted`/`comm_str`, `appine_hal::{clock_gettime, adjtimex_query}`,

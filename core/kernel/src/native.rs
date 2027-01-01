@@ -78,6 +78,7 @@ const ACT_UNMAP: u32 = 10;
 const ACT_MLOCK_OP: u32 = 11;
 const ACT_FETCH_FP: u32 = 12;
 
+const REGS_VALID_NONE: u32 = 0;
 const REGS_VALID_FULL: u32 = 1;
 const REGS_VALID_GPRS: u32 = 2;
 
@@ -104,6 +105,7 @@ const MAP_FD_FLAG_NO_WRITE: u32 = 1 << 12;
 const MAP_FD_FLAG_NO_EXEC: u32 = 1 << 13;
 const MAP_FD_FLAG_PATCHED_EXEC: u32 = 1 << 14;
 
+const FORK_OPT_FAST_RESUME: u32 = 1 << 0;
 const FORK_RESUME_SET_SP: u32 = 1 << 0;
 const FORK_RESUME_SET_TLS: u32 = 1 << 1;
 
@@ -305,8 +307,13 @@ const BOOT_MAP_FLAG_EXEC_MEMFD: u32 = 1 << 2;
 const BOOT_MAP_FLAG_VVAR: u32 = 1 << 3;
 const BOOT_MAP_FLAG_VDSO: u32 = 1 << 4;
 const BOOT_MAP_FLAG_PATCHED_EXEC: u32 = 1 << 5;
+const BOOT_MAP_FLAG_VDSO_PATCHED: u32 = 1 << 6;
+
+const ZYGOTE_PREMAP_FLAG_VDSO_PATCHED: u32 = 1 << 0;
 
 const NATIVE_FAST_SVC_PTR_OFF: u64 = 64;
+const NATIVE_VDSO_STUBS_OFF: u64 = 128;
+const NATIVE_VDSO_RET_PCS_OFF: u64 = 256;
 const FAST_SVC_PIC_ISLAND_MAGIC: u64 = 0x4953_4c44_5049_4331;
 const FAST_SVC_PIC_ISLAND_DELTA: i64 = -(32 << 20);
 const FAST_SVC_PIC_MAX_SEG_BYTES: u64 = 60 << 20;
@@ -331,6 +338,8 @@ const _: () = assert!(std::mem::size_of::<FastSvcPicIslandHdr>() == 64);
 const _: () = assert!(std::mem::offset_of!(FastSvcPicIslandHdr, table_off) == 8);
 const _: () = assert!(SIGRET_STUB_VA == 0x3f_f800_0000);
 const _: () = assert!(NATIVE_FAST_SVC_PTR_OFF == 64);
+const _: () = assert!(NATIVE_VDSO_STUBS_OFF == 128);
+const _: () = assert!(NATIVE_VDSO_RET_PCS_OFF == 256);
 
 /// 14-instruction (56 B <= 64 B) position-independent Fast-SVC island dispatch placed at
 /// `island_va + 0x40`. Computes `ret_pc = island_va + rel_ret_table[i]` without touching `NZCV`
@@ -493,6 +502,8 @@ struct ZygotePremapReq {
     vdso_base: u64,
     vdso_len: u64,
     vdso_filesz: u64,
+    vdso_clock_offs: [u32; 3],
+    vdso_flags: u32,
 }
 
 #[repr(C)]
@@ -543,7 +554,9 @@ struct NativeSlot {
     guest_tid: i32,
     nr: u64,
     ret: u64,
-    _pad0: [u64; 2],
+    regs_valid: u32,
+    _pad0_u32: u32,
+    _pad0_u64: u64,
 
     args: [u64; 6],
     aux0: u64,
@@ -561,7 +574,7 @@ struct NativeSlot {
     x: [u64; 31],
     fpcr: u32,
     fpsr: u32,
-    regs_valid: u32,
+    _pad_cl7: u32,
     _pad1: u32,
     _align_v: u64,
     v: [u64; 64],
@@ -595,6 +608,7 @@ struct NativeShm {
 
 const _: () = assert!(std::mem::size_of::<NativeShmHeader>() == 64);
 const _: () = assert!(std::mem::size_of::<NativeInlineSlice>() == 16);
+const _: () = assert!(std::mem::offset_of!(NativeSlot, regs_valid) == 48);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_in_cnt) == 1024);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_flags) == 1028);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_path_len) == 1032);
@@ -614,7 +628,7 @@ const _: () = assert!(std::mem::size_of::<BootHello>() == 48);
 const _: () = assert!(std::mem::size_of::<BootMsg>() == 56);
 const _: () = assert!(std::mem::size_of::<ZygoteReq>() == 8);
 const _: () = assert!(std::mem::size_of::<ZygoteResp>() == 8);
-const _: () = assert!(std::mem::size_of::<ZygotePremapReq>() == 48);
+const _: () = assert!(std::mem::size_of::<ZygotePremapReq>() == 64);
 const _: () = assert!(std::mem::size_of::<ZygotePremapResp>() == 56);
 
 // ---- Global native backend state ----
@@ -3496,40 +3510,66 @@ impl<'a> SlotRef<'a> {
     }
 
     #[inline]
-    fn read_inline_path(self) -> Option<([u8; NATIVE_INLINE_PATH_MAX], u16)> {
+    fn read_inline_path_into(self, dst: &mut [u8; NATIVE_INLINE_PATH_MAX]) -> Option<u16> {
         unsafe {
             let flags = std::ptr::addr_of!((*self.ptr).inline_flags).read_volatile();
             let len = std::ptr::addr_of!((*self.ptr).inline_path_len).read_volatile();
             if (flags & INLINE_FLAG_PATH_VALID) != 0 && (len as usize) < NATIVE_INLINE_PATH_MAX {
-                let mut buf = [0u8; NATIVE_INLINE_PATH_MAX];
                 let src = std::ptr::addr_of!((*self.ptr).inline_path).cast::<u8>();
-                volatile_copy_from_shm(src, &mut buf[..len as usize]);
-                Some((buf, len))
+                volatile_copy_from_shm(src, &mut dst[..len as usize]);
+                Some(len)
             } else {
                 None
             }
         }
     }
 
-    fn load_into_cpu(self, st: &mut CpuState) -> bool {
+    #[cfg(test)]
+    fn read_inline_path(self) -> Option<([u8; NATIVE_INLINE_PATH_MAX], u16)> {
+        let mut buf = [0u8; NATIVE_INLINE_PATH_MAX];
+        let len = self.read_inline_path_into(&mut buf)?;
+        Some((buf, len))
+    }
+
+    fn load_into_cpu(self, st: &mut CpuState) -> LazyRegs {
         unsafe {
             let rv = std::ptr::addr_of!((*self.ptr).regs_valid).read();
-            let fp_lazy = rv == REGS_VALID_GPRS;
-            if rv == REGS_VALID_FULL {
-                st.x = std::ptr::addr_of!((*self.ptr).x).read();
-                self.load_fp_into_cpu(st);
-            } else if fp_lazy {
-                st.x = std::ptr::addr_of!((*self.ptr).x).read();
-            } else {
-                st.x[..6].copy_from_slice(&std::ptr::addr_of!((*self.ptr).args).read());
-                st.x[8] = std::ptr::addr_of!((*self.ptr).nr).read();
-                st.tpidr_el0 = std::ptr::addr_of!((*self.ptr).tpidr).read();
-            }
+            let lazy = match rv {
+                REGS_VALID_FULL => {
+                    st.x = std::ptr::addr_of!((*self.ptr).x).read();
+                    self.load_fp_into_cpu(st);
+                    LazyRegs::None
+                }
+                REGS_VALID_GPRS => {
+                    st.x = std::ptr::addr_of!((*self.ptr).x).read();
+                    LazyRegs::FpOnly
+                }
+                other => {
+                    debug_assert_eq!(other, REGS_VALID_NONE);
+                    st.x[..6].copy_from_slice(&std::ptr::addr_of!((*self.ptr).args).read());
+                    st.x[8] = std::ptr::addr_of!((*self.ptr).nr).read();
+                    LazyRegs::GprsAndFp
+                }
+            };
             st.sp = std::ptr::addr_of!((*self.ptr).sp).read();
             st.pc = std::ptr::addr_of!((*self.ptr).pc).read();
             crate::ptrace::set_pstate(st, std::ptr::addr_of!((*self.ptr).pstate).read());
-            fp_lazy
+            lazy
         }
+    }
+
+    /// Materializes registers skipped during a lazy Fast-SVC RPC without overwriting
+    /// kernel-updated `x[0]`, `x[8]`, `sp`, `pc`, or `pstate`.
+    fn load_missing_regs_into_cpu(self, st: &mut CpuState, was_gprs_lazy: bool) {
+        if was_gprs_lazy {
+            unsafe {
+                let x = std::ptr::addr_of!((*self.ptr).x).read();
+                st.x[6] = x[6];
+                st.x[7] = x[7];
+                st.x[9..31].copy_from_slice(&x[9..31]);
+            }
+        }
+        self.load_fp_into_cpu(st);
     }
 
     fn load_fp_into_cpu(self, st: &mut CpuState) {
@@ -3841,17 +3881,41 @@ impl ShmMapping {
         let slots = (clear_up_to_slot + 1).min(NATIVE_MAX_SLOTS);
         let touched_end =
             std::mem::offset_of!(NativeShm, slots) + slots * std::mem::size_of::<NativeSlot>();
-        let expected_max_bytes = touched_end.next_multiple_of(host_page_size() as usize);
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) } != 0 || st.st_blocks < 0 {
-            return false;
+        let tail_start = touched_end.next_multiple_of(host_page_size() as usize);
+        if tail_start >= self.map_len {
+            return true;
         }
-        (st.st_blocks as u64).saturating_mul(512) <= expected_max_bytes as u64
+        // `SEEK_DATA` on Linux shmem/memfd returns `-1` / `ENXIO` iff zero pages exist in
+        // `[tail_start, map_len)`, remaining exact even when `slots[0..=watermark]` is sparse.
+        let r = unsafe {
+            libc::lseek(
+                self.fd.as_raw_fd(),
+                tail_start as libc::off_t,
+                libc::SEEK_DATA,
+            )
+        };
+        if r < 0 {
+            let err = last_errno(0);
+            if err == Errno::ENXIO {
+                return true;
+            }
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(self.fd.as_raw_fd(), &mut st) } != 0 || st.st_blocks < 0 {
+                return false;
+            }
+            return (st.st_blocks as u64).saturating_mul(512) <= tail_start as u64;
+        }
+        false
     }
 
     fn reset_for_reuse(&mut self, clear_up_to_slot: usize) {
         let clear_slots = (clear_up_to_slot + 1).min(NATIVE_MAX_SLOTS);
         self.slot_watermark = clear_slots - 1;
+        // Zero only NativeShmHeader (64 B) plus the control/register/inline-header prefix
+        // (`0..offset_of!(NativeSlot, inline_path)` = 1280 B) of each used slot; the 8448 B
+        // inline payload buffers (`inline_path`/`inline_in`/`inline_out`) are only read when
+        // their corresponding flags/counts in `0..1280` are non-zero, saving 87% zeroing work.
+        let slot_ctrl_bytes = std::mem::offset_of!(NativeSlot, inline_path);
         unsafe {
             let shm = self.ptr.as_ptr();
             std::ptr::write_bytes(
@@ -3859,11 +3923,10 @@ impl ShmMapping {
                 0,
                 std::mem::size_of::<NativeShmHeader>(),
             );
-            std::ptr::write_bytes(
-                std::ptr::addr_of_mut!((*shm).slots).cast::<u8>(),
-                0,
-                clear_slots * std::mem::size_of::<NativeSlot>(),
-            );
+            let slots_base = std::ptr::addr_of_mut!((*shm).slots) as *mut NativeSlot;
+            for i in 0..clear_slots {
+                std::ptr::write_bytes(slots_base.add(i).cast::<u8>(), 0, slot_ctrl_bytes);
+            }
             Self::init_header_and_slot0(shm);
         }
     }
@@ -4270,6 +4333,17 @@ impl NativeProc {
         st.populated = true;
         if !st.disabled && st.shared_tg_count == 0 {
             hdr.id_valid.store(1, Ordering::Release);
+        }
+    }
+
+    /// Records that `child_shm.hdr.{ids, id_valid}` were already pre-populated before
+    /// `ACT_FORK_PROC` (zero-handshake `fork()`), keeping `id_state` synchronized for future
+    /// `update_ppid` / `update_creds` calls without re-writing SHM.
+    fn mark_ids_prepopulated(&self, disabled: bool) {
+        let mut st = lock_unpoison(&self.id_state);
+        st.populated = true;
+        if disabled {
+            st.disabled = true;
         }
     }
 
@@ -4779,6 +4853,19 @@ struct ForkResume {
     tls: Option<u64>,
 }
 
+/// Which register subsets remained uncopied in the native helper for the active RPC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum LazyRegs {
+    /// Full GPRs + FP/NEON + `TPIDR_EL0` are loaded in `CpuState`.
+    #[default]
+    None,
+    /// GPRs/SP/PC/PSTATE are loaded; FP/NEON + `TPIDR_EL0` stay live in helper hardware.
+    FpOnly,
+    /// Only `args[0..5]`, `nr` (`x[8]`), `sp`, `pc`, `pstate` are loaded; `x[6..8]`, `x[9..31]`,
+    /// and FP/NEON + `TPIDR_EL0` stay live in helper `fast_frame`/hardware.
+    GprsAndFp,
+}
+
 /// Per-thread native execution handle stored in `Task::native`.
 pub(crate) struct NativeThread {
     proc: Arc<NativeProc>,
@@ -4796,10 +4883,9 @@ pub(crate) struct NativeThread {
     pending_fork_resume: Option<ForkResume>,
     /// True if this thread currently has a helper thread blocked waiting for an RPC reply.
     in_rpc: bool,
-    /// True when the current Fast-SVC RPC skipped saving `tpidr`/`fpcr`/`fpsr`/`v[0..31]` into
-    /// SHM (`REGS_VALID_GPRS`), leaving them live in helper hardware registers.
-    fp_lazy: bool,
-    /// Guest `k_fpsimd_ctx` VAs written by `signal::setup_frame` while `fp_lazy` is true, to be
+    /// Which registers were skipped during the active Fast-SVC RPC (`REGS_VALID_{GPRS,NONE}`).
+    lazy_regs: LazyRegs,
+    /// Guest `k_fpsimd_ctx` VAs written by `signal::setup_frame` while `lazy_regs == FpOnly`, to be
     /// populated by the helper from live hardware FP/NEON registers on `ACT_DELIVER_SIG`.
     lazy_fp_sigframes: Vec<u64>,
     pending_action: Option<PendingAction>,
@@ -4832,7 +4918,7 @@ impl NativeThread {
             reset_slot_on_drop,
             pending_fork_resume,
             in_rpc: false,
-            fp_lazy: false,
+            lazy_regs: LazyRegs::None,
             lazy_fp_sigframes: Vec::new(),
             pending_action: None,
         }
@@ -4844,6 +4930,10 @@ impl NativeThread {
 
     pub(crate) fn new_fork_child(proc: Arc<NativeProc>, stack: u64, tls: Option<u64>) -> Self {
         Self::new(proc, 0, false, false, Some(ForkResume { stack, tls }))
+    }
+
+    pub(crate) fn new_fork_child_fast(proc: Arc<NativeProc>) -> Self {
+        Self::new(proc, 0, false, false, None)
     }
 
     pub(crate) fn new_clone_child(proc: Arc<NativeProc>, slot_idx: usize, shared_tg: bool) -> Self {
@@ -4859,14 +4949,14 @@ impl NativeThread {
     }
 
     pub(crate) fn note_lazy_fp_sigframe(&mut self, fpsimd_va: u64) {
-        if self.fp_lazy {
+        if self.lazy_regs == LazyRegs::FpOnly {
             self.lazy_fp_sigframes.push(fpsimd_va);
         }
     }
 
-    fn take_lazy_fp(&mut self) -> (bool, Vec<u64>) {
-        let lazy = self.fp_lazy;
-        self.fp_lazy = false;
+    fn take_lazy_regs(&mut self) -> (LazyRegs, Vec<u64>) {
+        let lazy = self.lazy_regs;
+        self.lazy_regs = LazyRegs::None;
         (lazy, std::mem::take(&mut self.lazy_fp_sigframes))
     }
 
@@ -5308,19 +5398,64 @@ fn wait_all_deferred_maps_done(proc: &NativeProc) -> bool {
     })
 }
 
+/// Pre-computed child metadata passed into [`execute_fork`] before `ACT_FORK_PROC`.
+#[derive(Clone, Copy)]
+pub(crate) struct ForkChildInit {
+    pub fast_resume: bool,
+    pub ids: [u32; 6],
+    pub mdwe: bool,
+    pub read_implies_exec: bool,
+    pub time_ns_offsets: bool,
+}
+
 /// Performs the synchronous `fork()` handshake with the parent helper (called outside BKL).
 /// Serializes `proc.ctrl_op` across `wait_ctrl_drained -> wait_all_deferred_maps_done ->
 /// send_ctrl -> wake_guest_slot -> wait_slot_req`, returns a [`ForkFlightGuard`] acquired before
 /// releasing `ctrl_op` so no post-fork `ACT_MAP_FD` enters `mm.native_maps` before `fork_native`,
 /// and enforces `APPINE_NATIVE_MAX_PROCS` via `ProcReservation`.
+/// When `init.fast_resume` is true, pre-populates `child_shm.hdr.{ids, id_valid, hdr_flags}`
+/// before `ACT_FORK_PROC` so the child helper resumes guest execution immediately without an
+/// extra `RPC_FORK_DONE ↔ ACT_RESUME` round-trip or child BKL re-acquisition.
 pub(crate) fn execute_fork(
     proc: &Arc<NativeProc>,
     slot_idx: usize,
+    init: ForkChildInit,
 ) -> Result<(Arc<NativeProc>, i32, ForkFlightGuard), Errno> {
     let reservation =
         ProcReservation::try_acquire_for_fork(proc.explicit_max_procs).ok_or(Errno::EAGAIN)?;
     let child_shm = ShmMapping::acquire()?;
     let (child_host_ctrl, child_guest_ctrl) = create_ctrl_socketpair()?;
+
+    let inherited_flags = proc.shm.hdr().hdr_flags.load(Ordering::Acquire)
+        & (HDR_FLAG_NO_LOCAL_SYSCALLS
+            | HDR_FLAG_TIME_NS_OFFSETS
+            | HDR_FLAG_KERNEL_FUTEX
+            | HDR_FLAG_READ_IMPLIES_EXEC);
+    let mut child_hdr_flags = inherited_flags;
+    if init.mdwe {
+        child_hdr_flags |= HDR_FLAG_MDWE;
+    }
+    if init.read_implies_exec {
+        child_hdr_flags |= HDR_FLAG_READ_IMPLIES_EXEC;
+    }
+    if init.time_ns_offsets {
+        child_hdr_flags |= HDR_FLAG_TIME_NS_OFFSETS;
+    }
+    let ids_valid = (child_hdr_flags & HDR_FLAG_NO_LOCAL_SYSCALLS) == 0;
+    {
+        let chdr = child_shm.hdr();
+        if child_hdr_flags != 0 {
+            chdr.hdr_flags.store(child_hdr_flags, Ordering::Release);
+        }
+        if init.fast_resume {
+            for (slot_id, val) in chdr.ids.iter().zip(init.ids) {
+                slot_id.store(val, Ordering::Relaxed);
+            }
+            if ids_valid {
+                chdr.id_valid.store(1, Ordering::Release);
+            }
+        }
+    }
 
     let (child_host_pid, fork_unmap_seq, fork_guard) = {
         let mut ctrl = lock_unpoison(&proc.ctrl_op);
@@ -5338,12 +5473,23 @@ pub(crate) fn execute_fork(
         drop(child_guest_ctrl);
 
         let slot = proc.shm.slot(slot_idx);
-        slot.write_simple_reply(ACT_FORK_PROC, 0, 0);
+        let fork_opts = if init.fast_resume {
+            u64::from(FORK_OPT_FAST_RESUME)
+        } else {
+            0
+        };
+        slot.write_simple_reply(ACT_FORK_PROC, fork_opts, 0);
         wake_guest_slot(slot);
 
         // Wait for parent helper's RPC_FORK_DONE while holding `ctrl_op` so no concurrent thread
         // can interleave another SCM_RIGHTS message before the helper finishes `recv_ctrl`.
-        if wait_slot_req(proc, slot_idx, None, None) != WaitResult::Ready {
+        // Use the synchronous fork spin budget so the host does not hit FUTEX_WAIT right before
+        // `SYS_clone(SIGCHLD)` finishes (~55-120 us).
+        #[cfg(target_arch = "aarch64")]
+        let fork_spin = Some(host_spin_ticks_cached().2);
+        #[cfg(not(target_arch = "aarch64"))]
+        let fork_spin = None;
+        if wait_slot_req_with_spin(proc, slot_idx, None, None, fork_spin) != WaitResult::Ready {
             return Err(Errno::EAGAIN);
         }
         let pid = slot.read_aux0() as i64;
@@ -5365,11 +5511,6 @@ pub(crate) fn execute_fork(
         return Err(err);
     };
     wait_pre_fork_unmaps_committed(proc, fork_unmap_seq);
-    let inherited_flags = proc.shm.hdr().hdr_flags.load(Ordering::Acquire)
-        & (HDR_FLAG_NO_LOCAL_SYSCALLS
-            | HDR_FLAG_TIME_NS_OFFSETS
-            | HDR_FLAG_KERNEL_FUTEX
-            | HDR_FLAG_READ_IMPLIES_EXEC);
     let child_pidfd = {
         let raw =
             unsafe { libc::syscall(libc::SYS_pidfd_open, child_host_pid as libc::pid_t, 0u32) };
@@ -5384,15 +5525,10 @@ pub(crate) fn execute_fork(
         proc.fast_svc,
         reservation,
     );
-    if inherited_flags != 0 {
-        child_proc
-            .shm
-            .hdr()
-            .hdr_flags
-            .store(inherited_flags, Ordering::Release);
-        if (inherited_flags & HDR_FLAG_NO_LOCAL_SYSCALLS) != 0 {
-            child_proc.disable_id_cache();
-        }
+    if init.fast_resume {
+        child_proc.mark_ids_prepopulated(!ids_valid);
+    } else if !ids_valid {
+        child_proc.disable_id_cache();
     }
     Ok((child_proc, child_host_pid as i32, fork_guard))
 }
@@ -5494,13 +5630,13 @@ fn refresh_slot_host_tid(
     true
 }
 
+/// Timeout-budget counter read: omits pipeline-flushing `isb` since spin budgets are approximate.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn host_cntvct() -> u64 {
     let v: u64;
     unsafe {
         std::arch::asm!(
-            "isb",
             "mrs {}, cntvct_el0",
             out(reg) v,
             options(nomem, nostack, preserves_flags),
@@ -5509,10 +5645,12 @@ fn host_cntvct() -> u64 {
     v
 }
 
+/// Cached `(st_40us, mt_5us, fork_200us)` CNTVCT spin budgets (computed once, zero division/RPC).
 #[cfg(target_arch = "aarch64")]
-fn host_spin_ticks_us(us: u64) -> u64 {
-    static FREQ: OnceLock<u64> = OnceLock::new();
-    let frq = *FREQ.get_or_init(|| {
+#[inline]
+fn host_spin_ticks_cached() -> (u64, u64, u64) {
+    static TICKS: OnceLock<(u64, u64, u64)> = OnceLock::new();
+    *TICKS.get_or_init(|| {
         let v: u64;
         unsafe {
             std::arch::asm!(
@@ -5521,13 +5659,16 @@ fn host_spin_ticks_us(us: u64) -> u64 {
                 options(nomem, nostack, preserves_flags),
             );
         }
-        if v == 0 { 19_200_000 } else { v }
-    });
-    let q = frq / 1_000_000;
-    let r = frq % 1_000_000;
-    q.saturating_mul(us)
-        .saturating_add((r.saturating_mul(us)) / 1_000_000)
-        .max(16)
+        let frq = if v == 0 { 19_200_000 } else { v };
+        let calc = |us: u64| {
+            let q = frq / 1_000_000;
+            let r = frq % 1_000_000;
+            q.saturating_mul(us)
+                .saturating_add((r.saturating_mul(us)) / 1_000_000)
+                .max(16)
+        };
+        (calc(40), calc(5), calc(200))
+    })
 }
 
 #[inline]
@@ -5540,14 +5681,24 @@ fn slot_ready_result(slot: SlotRef<'_>) -> WaitResult {
 }
 
 #[inline]
-fn poll_slot_req(
+fn poll_slot_fast(
     proc: &NativeProc,
     slot: SlotRef<'_>,
     sync: Option<&TaskSync>,
     event: Option<&Event>,
+    known_host_tid: &mut bool,
 ) -> Option<WaitResult> {
+    if *known_host_tid {
+        if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
+            return Some(slot_ready_result(slot));
+        }
+        return None;
+    }
     if !refresh_slot_host_tid(proc, slot, sync, event) {
         return Some(WaitResult::Aborted);
+    }
+    if sync.is_some_and(|s| s.native_ids().1 > 0) {
+        *known_host_tid = true;
     }
     if slot.state().load(Ordering::Acquire) == SLOT_REQ_READY {
         return Some(slot_ready_result(slot));
@@ -5586,30 +5737,58 @@ fn helper_exited(proc: &NativeProc) -> bool {
 }
 
 /// Adaptive time-bounded short-spin-then-futex wait for the helper thread to post `SLOT_REQ_READY`.
+#[inline]
 fn wait_slot_req(
     proc: &NativeProc,
     slot_idx: usize,
     sync: Option<&TaskSync>,
     event: Option<&Event>,
 ) -> WaitResult {
+    wait_slot_req_with_spin(proc, slot_idx, sync, event, None)
+}
+
+fn wait_slot_req_with_spin(
+    proc: &NativeProc,
+    slot_idx: usize,
+    sync: Option<&TaskSync>,
+    event: Option<&Event>,
+    override_spin_ticks: Option<u64>,
+) -> WaitResult {
     const IDLE_POLL_MIN_MS: u64 = 200;
     const IDLE_POLL_MAX_MS: u64 = 2_000;
     let slot = proc.shm.slot(slot_idx);
+    let mut known_host_tid = sync.is_some_and(|s| s.native_ids().1 > 0);
     #[cfg(target_arch = "aarch64")]
-    let mut spin_ticks = host_spin_ticks_us(if proc.is_multithreaded() { 5 } else { 40 });
+    let (st_ticks, mt_ticks, _) = host_spin_ticks_cached();
+    #[cfg(target_arch = "aarch64")]
+    let mut spin_ticks = override_spin_ticks.unwrap_or(if proc.is_multithreaded() {
+        mt_ticks
+    } else {
+        st_ticks
+    });
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = override_spin_ticks;
     #[cfg(not(target_arch = "aarch64"))]
     let mut do_spin = true;
     let mut idle_wait_ms = IDLE_POLL_MIN_MS;
     loop {
-        if let Some(res) = poll_slot_req(proc, slot, sync, event) {
+        if let Some(res) = poll_slot_fast(proc, slot, sync, event, &mut known_host_tid) {
             return res;
         }
         #[cfg(target_arch = "aarch64")]
         if spin_ticks > 0 {
+            // Short initial burst avoids reading cntvct_el0 on fast RPCs (<500 ns).
+            for _ in 0..32 {
+                if let Some(res) = poll_slot_fast(proc, slot, sync, event, &mut known_host_tid) {
+                    return res;
+                }
+                std::hint::spin_loop();
+            }
             let deadline = host_cntvct().wrapping_add(spin_ticks);
             loop {
                 for _ in 0..16 {
-                    if let Some(res) = poll_slot_req(proc, slot, sync, event) {
+                    if let Some(res) = poll_slot_fast(proc, slot, sync, event, &mut known_host_tid)
+                    {
                         return res;
                     }
                     std::hint::spin_loop();
@@ -5622,7 +5801,7 @@ fn wait_slot_req(
         #[cfg(not(target_arch = "aarch64"))]
         if do_spin {
             for _ in 0..2000 {
-                if let Some(res) = poll_slot_req(proc, slot, sync, event) {
+                if let Some(res) = poll_slot_fast(proc, slot, sync, event, &mut known_host_tid) {
                     return res;
                 }
                 std::hint::spin_loop();
@@ -5637,6 +5816,9 @@ fn wait_slot_req(
         if !refresh_slot_host_tid(proc, slot, sync, event) {
             slot.host_wait().store(0, Ordering::Relaxed);
             return WaitResult::Aborted;
+        }
+        if sync.is_some_and(|s| s.native_ids().1 > 0) {
+            known_host_tid = true;
         }
         // Check if helper process is still alive before sleeping.
         if helper_exited(proc) {
@@ -5700,7 +5882,7 @@ fn wait_slot_req(
         } else {
             #[cfg(target_arch = "aarch64")]
             {
-                spin_ticks = host_spin_ticks_us(5);
+                spin_ticks = mt_ticks;
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -5964,7 +6146,7 @@ impl ZygoteClient {
         if let Some(hello) = self.premap_hello {
             return Ok(hello);
         }
-        let layout = guest_vdso_layout(host_page)
+        let layout = guest_vdso_layout(host_page, true)
             .map_err(|_| ZygoteSpawnErr::TransportDead(Errno::ENOMEM))?;
         let req = ZygotePremapReq {
             magic: ZYGOTE_MAGIC,
@@ -5974,6 +6156,12 @@ impl ZygoteClient {
             vdso_base: layout.vdso_base,
             vdso_len: layout.vdso_len,
             vdso_filesz: layout.vdso_filesz,
+            vdso_clock_offs: layout.clock_offs,
+            vdso_flags: if layout.patched {
+                ZYGOTE_PREMAP_FLAG_VDSO_PATCHED
+            } else {
+                0
+            },
         };
         let req_bytes = unsafe {
             std::slice::from_raw_parts(
@@ -6693,6 +6881,42 @@ fn enqueue_plan_segments<'a>(
     Ok(())
 }
 
+fn create_sealed_vdso_memfd(name: &std::ffi::CStr, img: &[u8], len: u64) -> Result<OwnedFd, i32> {
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            name.as_ptr(),
+            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(last_errno(libc::ENOMEM).0);
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+    let mut written = 0usize;
+    while written < img.len() {
+        let n = appine_hal::pwrite(fd.as_raw_fd(), &img[written..], written as u64)?;
+        written += n;
+    }
+    if (img.len() as u64) < len {
+        let zero = [0u8; 4096];
+        let mut pos = img.len() as u64;
+        while pos < len {
+            let chunk = ((len - pos) as usize).min(zero.len());
+            let n = appine_hal::pwrite(fd.as_raw_fd(), &zero[..chunk], pos)?;
+            pos += n as u64;
+        }
+    }
+    unsafe {
+        let _ = libc::fcntl(
+            fd.as_raw_fd(),
+            libc::F_ADD_SEALS,
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE,
+        );
+    }
+    Ok(fd)
+}
+
 fn vdso_svc_memfd(host_page: u64) -> Result<(RawFd, u64, u64), LoadError> {
     static VDSO_MEMFD: OnceLock<Result<(OwnedFd, u64, u64), i32>> = OnceLock::new();
     let res = VDSO_MEMFD.get_or_init(|| {
@@ -6700,42 +6924,76 @@ fn vdso_svc_memfd(host_page: u64) -> Result<(RawFd, u64, u64), LoadError> {
         let len = (img.len() as u64)
             .checked_next_multiple_of(host_page)
             .ok_or(libc::ENOMEM)?;
-        let raw = unsafe {
-            libc::syscall(
-                libc::SYS_memfd_create,
-                c"appine-native-vdso".as_ptr(),
-                (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
-            )
-        };
-        if raw < 0 {
-            return Err(last_errno(libc::ENOMEM).0);
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
-        let mut written = 0usize;
-        while written < img.len() {
-            let n = appine_hal::pwrite(fd.as_raw_fd(), &img[written..], written as u64)?;
-            written += n;
-        }
-        if (img.len() as u64) < len {
-            let zero = [0u8; 4096];
-            let mut pos = img.len() as u64;
-            while pos < len {
-                let chunk = ((len - pos) as usize).min(zero.len());
-                let n = appine_hal::pwrite(fd.as_raw_fd(), &zero[..chunk], pos)?;
-                pos += n as u64;
-            }
-        }
-        unsafe {
-            let _ = libc::fcntl(
-                fd.as_raw_fd(),
-                libc::F_ADD_SEALS,
-                libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE,
-            );
-        }
+        let fd = create_sealed_vdso_memfd(c"appine-native-vdso", img, len)?;
         Ok((fd, len, img.len() as u64))
     });
     match res {
         Ok((fd, len, filesz)) => Ok((fd.as_raw_fd(), *len, *filesz)),
+        Err(e) => Err(LoadError::Memory(Errno(*e))),
+    }
+}
+
+/// Builds a Fast-SVC-patched copy of `vdso::svc_image()` whose three clock `svc #0` sites
+/// (`__kernel_clock_gettime`, `__kernel_gettimeofday`, `__kernel_clock_getres`) branch directly
+/// into the fixed 3-stub block at `SIGRET_STUB_VA + NATIVE_VDSO_STUBS_OFF`, bypassing
+/// `seccomp-bpf` `SIGSYS` traps while preserving exact `ret_pc = vdso_base + off + 8`.
+fn build_patched_vdso_bytes(
+    img: &[u8],
+    clocks: [(u64, u32); 3],
+    vdso_base: u64,
+) -> Option<(Vec<u8>, [u32; 3])> {
+    let mut patched = img.to_vec();
+    let mut offs = [0u32; 3];
+    for (i, &(off, _nr)) in clocks.iter().enumerate() {
+        let site = off.checked_add(4)?;
+        let end = off.checked_add(12)?;
+        if (off & 3) != 0 || (off >> 2) > u64::from(u16::MAX) || end as usize > patched.len() {
+            return None;
+        }
+        let s = site as usize;
+        let insn = u32::from_le_bytes(patched[s..s + 4].try_into().ok()?);
+        if insn != INSN_SVC0 {
+            return None;
+        }
+        let site_va = vdso_base.checked_add(site)?;
+        let stub_va = SIGRET_STUB_VA + NATIVE_VDSO_STUBS_OFF + (i as u64) * 32;
+        if !in_arm64_branch_range(site_va as i64, stub_va as i64) {
+            return None;
+        }
+        let br = encode_arm64_branch(false, site_va as i64, stub_va as i64);
+        patched[s..s + 4].copy_from_slice(&br.to_le_bytes());
+        offs[i] = off as u32;
+    }
+    Some((patched, offs))
+}
+
+struct PatchedVdsoMemfd {
+    fd: OwnedFd,
+    len: u64,
+    filesz: u64,
+    offs: [u32; 3],
+}
+
+fn vdso_svc_patched_memfd(host_page: u64) -> Result<(RawFd, u64, u64, [u32; 3]), LoadError> {
+    static VDSO_PATCHED_MEMFD: OnceLock<Result<PatchedVdsoMemfd, i32>> = OnceLock::new();
+    let res = VDSO_PATCHED_MEMFD.get_or_init(|| {
+        let img = crate::vdso::svc_image();
+        let len = (img.len() as u64)
+            .checked_next_multiple_of(host_page)
+            .ok_or(libc::ENOMEM)?;
+        let vdso_base = SIGRET_STUB_VA.checked_sub(len).ok_or(libc::ENOMEM)?;
+        let (patched, offs) =
+            build_patched_vdso_bytes(img, crate::vdso::clocks(), vdso_base).ok_or(libc::EINVAL)?;
+        let fd = create_sealed_vdso_memfd(c"appine-native-vdso-fast", &patched, len)?;
+        Ok(PatchedVdsoMemfd {
+            fd,
+            len,
+            filesz: patched.len() as u64,
+            offs,
+        })
+    });
+    match res {
+        Ok(v) => Ok((v.fd.as_raw_fd(), v.len, v.filesz, v.offs)),
         Err(e) => Err(LoadError::Memory(Errno(*e))),
     }
 }
@@ -6747,12 +7005,20 @@ struct GuestVdsoLayout {
     vdso_filesz: u64,
     vvar_base: u64,
     vvar_len: u64,
+    patched: bool,
+    clock_offs: [u32; 3],
 }
 
 /// Computes the immutable guest `[vvar]` and `[vdso]` layout strictly below `SIGRET_STUB_VA`
 /// (< 256 GiB) so guest code never sees the host kernel's vDSO above the VA ceiling.
-fn guest_vdso_layout(host_page: u64) -> Result<GuestVdsoLayout, LoadError> {
-    let (vdso_fd, vdso_len, vdso_filesz) = vdso_svc_memfd(host_page)?;
+fn guest_vdso_layout(host_page: u64, fast_svc: bool) -> Result<GuestVdsoLayout, LoadError> {
+    let (vdso_fd, vdso_len, vdso_filesz, patched, clock_offs) =
+        if fast_svc && let Ok((fd, len, filesz, offs)) = vdso_svc_patched_memfd(host_page) {
+            (fd, len, filesz, true, offs)
+        } else {
+            let (fd, len, filesz) = vdso_svc_memfd(host_page)?;
+            (fd, len, filesz, false, [0; 3])
+        };
     let vvar_len = crate::vdso::vvar()
         .and_then(|v| v.len.checked_next_multiple_of(host_page))
         .unwrap_or(0);
@@ -6769,6 +7035,8 @@ fn guest_vdso_layout(host_page: u64) -> Result<GuestVdsoLayout, LoadError> {
         vdso_filesz,
         vvar_base,
         vvar_len,
+        patched,
+        clock_offs,
     })
 }
 
@@ -6776,8 +7044,9 @@ fn enqueue_guest_vdso(
     proc: &NativeProc,
     batch: &mut BootBatchBuilder<'_>,
     layout: &GuestVdsoLayout,
+    map_vvar: bool,
 ) -> Result<(), LoadError> {
-    if layout.vvar_len > 0 {
+    if map_vvar && layout.vvar_len > 0 {
         let vvar_msg = BootMsg {
             cmd: BOOT_CMD_MAP_SEG,
             prot: libc::PROT_READ as u32,
@@ -6793,6 +7062,13 @@ fn enqueue_guest_vdso(
             .map_err(LoadError::Memory)?;
     }
 
+    let mut aux0 = u64::from(BOOT_MAP_FLAG_DIRECT | BOOT_MAP_FLAG_EXEC_MEMFD | BOOT_MAP_FLAG_VDSO);
+    if layout.patched {
+        aux0 |= u64::from(BOOT_MAP_FLAG_VDSO_PATCHED)
+            | ((u64::from(layout.clock_offs[0]) >> 2) << 16)
+            | ((u64::from(layout.clock_offs[1]) >> 2) << 32)
+            | ((u64::from(layout.clock_offs[2]) >> 2) << 48);
+    }
     let vdso_msg = BootMsg {
         cmd: BOOT_CMD_MAP_SEG,
         prot: (libc::PROT_READ | libc::PROT_EXEC) as u32,
@@ -6800,7 +7076,7 @@ fn enqueue_guest_vdso(
         memsz: layout.vdso_len,
         file_off: 0,
         filesz: layout.vdso_filesz,
-        aux0: u64::from(BOOT_MAP_FLAG_DIRECT | BOOT_MAP_FLAG_EXEC_MEMFD | BOOT_MAP_FLAG_VDSO),
+        aux0,
         aux1: BOOT_FD_NONE,
     };
     batch
@@ -6908,7 +7184,7 @@ pub(crate) fn spawn_and_load(
     HOST_HWCAP2.store(guest_hwcap2, Ordering::Relaxed);
 
     // 2. Compute [vvar]/[vdso] layout and build the initial stack image locally.
-    let vdso_layout = guest_vdso_layout(host_page)?;
+    let vdso_layout = guest_vdso_layout(host_page, fast_svc)?;
     let stack_img = build_initial_stack_image(
         &plan,
         args,
@@ -6918,12 +7194,15 @@ pub(crate) fn spawn_and_load(
         guest_hwcap2,
     )?;
 
-    // 3. Batch PT_LOAD segments (+ [vvar]/[vdso] on direct spawn) + stack + BOOT_CMD_GO into a
-    //    single deduplicated SCM_RIGHTS round-trip (staging <= 8 KiB stacks inline in NativeShm).
+    // 3. Batch PT_LOAD segments (+ [vvar]/[vdso] on direct spawn, or unpatched [vdso] override
+    //    when fast_svc is disabled on a Zygote child) + stack + BOOT_CMD_GO into a single
+    //    deduplicated SCM_RIGHTS round-trip (staging <= 8 KiB stacks inline in NativeShm).
     let mut batch = BootBatchBuilder::new();
     enqueue_plan_segments(&proc, &mut batch, &plan, &vdso_layout, fast_flag, host_page)?;
     if !vdso_premapped {
-        enqueue_guest_vdso(&proc, &mut batch, &vdso_layout)?;
+        enqueue_guest_vdso(&proc, &mut batch, &vdso_layout, true)?;
+    } else if !fast_svc {
+        enqueue_guest_vdso(&proc, &mut batch, &vdso_layout, false)?;
     }
 
     let stack_base = STACK_TOP - STACK_SIZE;
@@ -7126,31 +7405,59 @@ fn reply_exit_for_task(
     NativeExit::Exit
 }
 
-/// Materializes lazy FP/NEON and `TPIDR_EL0` state from the native helper into `cpu` via
-/// `ACT_FETCH_FP` when `ptrace::stop` or `coredump` needs an exact full register snapshot.
+/// Synchronously fetches missing lazy GPRs and/or FP/NEON + `TPIDR_EL0` from the helper via
+/// `ACT_FETCH_FP` -> `RPC_FP_SYNCED`. Caller must not hold the BKL.
+fn fetch_lazy_regs_off_bkl(proc: &NativeProc, slot_idx: usize) -> bool {
+    let slot = proc.shm.slot(slot_idx);
+    slot.write_simple_reply(ACT_FETCH_FP, 0, 0);
+    wake_guest_slot(slot);
+    wait_slot_req(proc, slot_idx, None, None) == WaitResult::Ready
+        && slot.read_op() == RPC_FP_SYNCED
+}
+
+/// Materializes lazy GPRs (`x[6..8]`, `x[9..31]`) and FP/NEON + `TPIDR_EL0` state from the
+/// native helper into `cpu` via `ACT_FETCH_FP` when `ptrace::stop`, `coredump`, or
+/// `signal::setup_frame` needs an exact full register snapshot.
 /// Caller must hold zero `RefCell` borrows across `cx.unlocked`.
 pub(crate) fn sync_lazy_fp(cx: &mut Cx<'_>, cpu: &mut Cpu) {
-    let Some((proc, slot_idx)) = ({
+    let Some((proc, slot_idx, was_gprs_lazy)) = ({
         let nb = cx.task.native.borrow();
         nb.as_ref()
-            .filter(|nt| nt.in_rpc && nt.fp_lazy)
-            .map(|nt| (Arc::clone(&nt.proc), nt.slot_idx))
+            .filter(|nt| nt.in_rpc && nt.lazy_regs != LazyRegs::None)
+            .map(|nt| {
+                (
+                    Arc::clone(&nt.proc),
+                    nt.slot_idx,
+                    nt.lazy_regs == LazyRegs::GprsAndFp,
+                )
+            })
     }) else {
         return;
     };
-    let fetched = cx.unlocked(|| {
-        let slot = proc.shm.slot(slot_idx);
-        slot.write_simple_reply(ACT_FETCH_FP, 0, 0);
-        wake_guest_slot(slot);
-        wait_slot_req(&proc, slot_idx, None, None) == WaitResult::Ready
-            && slot.read_op() == RPC_FP_SYNCED
-    });
+    let fetched = cx.unlocked(|| fetch_lazy_regs_off_bkl(&proc, slot_idx));
     if fetched {
-        proc.shm.slot(slot_idx).load_fp_into_cpu(cpu.state_mut());
+        proc.shm
+            .slot(slot_idx)
+            .load_missing_regs_into_cpu(cpu.state_mut(), was_gprs_lazy);
     }
     if let Some(nt) = cx.task.native.borrow_mut().as_mut() {
-        nt.fp_lazy = false;
+        nt.lazy_regs = LazyRegs::None;
         nt.lazy_fp_sigframes.clear();
+    }
+}
+
+/// Materializes missing GPRs (+ FP/TPIDR) before `signal::setup_frame` when the active RPC skipped
+/// GPR copying (`LazyRegs::GprsAndFp`); leaves `LazyRegs::FpOnly` untouched so
+/// `DELIVER_SIG_KEEP_LIVE_FP` continues to avoid an extra round-trip when GPRs are already loaded.
+pub(crate) fn sync_lazy_gprs(cx: &mut Cx<'_>, cpu: &mut Cpu) {
+    let need = cx
+        .task
+        .native
+        .borrow()
+        .as_ref()
+        .is_some_and(|nt| nt.in_rpc && nt.lazy_regs == LazyRegs::GprsAndFp);
+    if need {
+        sync_lazy_fp(cx, cpu);
     }
 }
 
@@ -7218,13 +7525,14 @@ fn flush_inline_out_via_vm(host_pid: i32, io: &NativeInlineIo) -> Result<(), Err
 #[allow(clippy::too_many_arguments)]
 fn reply_cpu_state(
     slot: SlotRef<'_>,
-    cur: &CpuState,
+    fetch_target: Option<(&NativeProc, usize)>,
+    cur: &mut CpuState,
     old_pc: u64,
     old_sp: u64,
     old_pstate: u64,
     force_full_restore: bool,
     is_sigreturn: bool,
-    fp_lazy: bool,
+    mut lazy_regs: LazyRegs,
     lazy_fp_sigframes: &[u64],
     inline_out: Option<&NativeInlineIo>,
     host_pid: i32,
@@ -7244,7 +7552,18 @@ fn reply_cpu_state(
         {
             let _ = flush_inline_out_via_vm(host_pid, io);
         }
-        if !is_sigreturn && fp_lazy {
+        if !is_sigreturn
+            && lazy_regs == LazyRegs::GprsAndFp
+            && let Some((proc, slot_idx)) = fetch_target
+        {
+            // Rare redirect without setup_frame (e.g. unhandled ERESTARTSYS / ERESTART_RESTARTBLOCK):
+            // materialize missing x[6..8]/x[9..31] + FP before writing back full CpuState.
+            if fetch_lazy_regs_off_bkl(proc, slot_idx) {
+                slot.load_missing_regs_into_cpu(cur, true);
+            }
+            lazy_regs = LazyRegs::None;
+        }
+        if !is_sigreturn && lazy_regs == LazyRegs::FpOnly {
             slot.store_gprs(cur);
             let count = lazy_fp_sigframes.len().min(64);
             let aux_u32 = DELIVER_SIG_KEEP_LIVE_FP | ((count as u32) << 8);
@@ -7354,21 +7673,22 @@ fn finish_deferred_reply(
             &robust_wakes,
         ));
     }
-    let (fp_lazy, lazy_fp_sigframes) = if let Some(nt) = task.native.borrow_mut().as_mut() {
+    let (lazy_regs, lazy_fp_sigframes) = if let Some(nt) = task.native.borrow_mut().as_mut() {
         nt.in_rpc = false;
-        nt.take_lazy_fp()
+        nt.take_lazy_regs()
     } else {
-        (false, Vec::new())
+        (LazyRegs::None, Vec::new())
     };
     reply_cpu_state(
         proc.shm.slot(slot_idx),
-        cpu.state(),
+        Some((proc, slot_idx)),
+        cpu.state_mut(),
         old_pc,
         old_sp,
         old_pstate,
         force_full_restore,
         false,
-        fp_lazy,
+        lazy_regs,
         &lazy_fp_sigframes,
         None,
         proc.host_pid(),
@@ -7982,6 +8302,7 @@ fn try_fast_native_pipe_rpc_io(
 
 /// Attempts the BKL-free inline fast path for path-stat and read-only `fstat` syscalls.
 /// Never reads non-atomic BKL-owned fields (such as `task.killed`).
+#[allow(clippy::too_many_arguments)]
 fn try_fast_native_rpc(
     shared: &Arc<Shared>,
     task: &Rc<Task>,
@@ -7990,11 +8311,9 @@ fn try_fast_native_rpc(
     nr: u64,
     args: &[u64; 6],
     inline_path: Option<&[u8]>,
+    out_buf: &mut [u8; NATIVE_FAST_OUT_MAX],
 ) -> FastNativeRpc {
-    let mut out_buf = [0u8; NATIVE_FAST_OUT_MAX];
-    match crate::bug::catch(|| {
-        fast.native_syscall(shared, task, nr, args, inline_path, &mut out_buf)
-    }) {
+    match crate::bug::catch(|| fast.native_syscall(shared, task, nr, args, inline_path, out_buf)) {
         Some(Some((res, out))) => {
             let ret = match res {
                 Ok(v) => v,
@@ -8034,16 +8353,20 @@ pub(crate) fn run_loop(
     };
 
     let mut preloaded_rpc = false;
+    let mut entry_entered = true;
+    // Reusable scratch buffers hoisted outside the RPC loop to avoid zeroing 768 B per RPC.
+    let mut inline_path_buf = [0u8; NATIVE_INLINE_PATH_MAX];
+    let mut fast_out_buf = [0u8; NATIVE_FAST_OUT_MAX];
 
     loop {
-        let (proc, slot_idx, pending_fork) = {
+        let (proc, slot_idx, pending_fork, mut need_clear_reset_on_drop) = {
             let mut nb = task.native.borrow_mut();
             let Some(nt) = nb.as_mut() else {
                 task.sync.clear_native_ids();
                 return NativeExit::ToDbt;
             };
             let pf = std::mem::take(&mut nt.pending_fork_resume);
-            (nt.proc.clone(), nt.slot_idx, pf)
+            (nt.proc.clone(), nt.slot_idx, pf, nt.reset_slot_on_drop)
         };
 
         // If this is a newly forked child, wait for its RPC_FORK_DONE, populate its immutable ID
@@ -8055,61 +8378,84 @@ pub(crate) fn run_loop(
             return exit;
         }
 
-        // Wait outside the BKL for the helper thread to trap a syscall / kick / fault.
-        if !preloaded_rpc {
-            shared.resume_checks();
-            task.sync.entry.leave();
-            if let Err(exit) = wait_slot_or_exit(shared, task, &proc, slot_idx) {
-                return exit;
-            }
-        } else {
-            preloaded_rpc = false;
-        }
-
-        // Once the helper has trapped on this slot, the helper owns transitioning it to SLOT_FREE.
-        if let Some(nt) = task.native.borrow_mut().as_mut() {
-            nt.reset_slot_on_drop = false;
-        }
-
-        // Refresh host_tid (especially on first RPC of a cloned thread).
-        let slot = proc.shm.slot(slot_idx);
-        let htid = slot.host_tid().load(Ordering::Acquire);
-        if htid > 0 {
-            task.sync.set_native_ids(proc.host_pid(), htid);
-            proc.note_live_tid(htid);
-        }
-
         sync_memfd_exec_blocked(&proc);
+        let mut host_tid_known = task.sync.native_ids().1 > 0;
 
-        let op = slot.read_op();
-        if op == RPC_RELEASE_HOLD {
-            handle_release_hold_rpc(shared, task, &proc, slot);
-            continue;
-        }
-        let nr = slot.read_nr();
-        let args = slot.read_args();
-        let inline_path_buf = if op == RPC_SYSCALL && is_inline_path_syscall(nr) {
-            slot.read_inline_path()
-        } else {
-            None
+        // Inner fast-path loop: hoists `(proc, slot_idx, host_tid_known)` across consecutive
+        // BKL-free stat/pipe/release-hold RPCs without touching `Arc`, `RefCell`, `entry.leave`,
+        // or `shm.hdr` per RPC.
+        let (op, nr, args, inline_path_len) = loop {
+            // Wait outside the BKL for the helper thread to trap a syscall / kick / fault.
+            if !preloaded_rpc {
+                if entry_entered {
+                    shared.resume_checks();
+                    task.sync.entry.leave();
+                    entry_entered = false;
+                }
+                if let Err(exit) = wait_slot_or_exit(shared, task, &proc, slot_idx) {
+                    return exit;
+                }
+            } else {
+                preloaded_rpc = false;
+            }
+
+            // Once the helper has trapped on this slot, the helper owns transitioning it to SLOT_FREE.
+            if need_clear_reset_on_drop {
+                if let Some(nt) = task.native.borrow_mut().as_mut() {
+                    nt.reset_slot_on_drop = false;
+                }
+                need_clear_reset_on_drop = false;
+            }
+
+            let slot = proc.shm.slot(slot_idx);
+            if !host_tid_known {
+                let htid = slot.host_tid().load(Ordering::Acquire);
+                if htid > 0 {
+                    task.sync.set_native_ids(proc.host_pid(), htid);
+                    proc.note_live_tid(htid);
+                    host_tid_known = true;
+                }
+            }
+
+            let op = slot.read_op();
+            if op == RPC_RELEASE_HOLD {
+                handle_release_hold_rpc(shared, task, &proc, slot);
+                continue;
+            }
+            let nr = slot.read_nr();
+            let args = slot.read_args();
+            let inline_path_len = if op == RPC_SYSCALL && is_inline_path_syscall(nr) {
+                slot.read_inline_path_into(&mut inline_path_buf)
+            } else {
+                None
+            };
+
+            if op == RPC_SYSCALL && is_fast_inline_syscall(nr) && !task.sync.native_kick_pending() {
+                let rpc = if matches!(nr, 63 | 64) {
+                    try_fast_native_pipe_rpc(shared, task, fast, slot, nr, &args)
+                } else {
+                    let inline_path = inline_path_len.map(|len| &inline_path_buf[..len as usize]);
+                    try_fast_native_rpc(
+                        shared,
+                        task,
+                        fast,
+                        slot,
+                        nr,
+                        &args,
+                        inline_path,
+                        &mut fast_out_buf,
+                    )
+                };
+                match rpc {
+                    FastNativeRpc::Handled => continue,
+                    FastNativeRpc::Fallback => {}
+                    FastNativeRpc::Exit(exit) => return exit,
+                }
+            }
+            break (op, nr, args, inline_path_len);
         };
 
-        if op == RPC_SYSCALL && is_fast_inline_syscall(nr) && !task.sync.native_kick_pending() {
-            let rpc = if matches!(nr, 63 | 64) {
-                try_fast_native_pipe_rpc(shared, task, fast, slot, nr, &args)
-            } else {
-                let inline_path = inline_path_buf
-                    .as_ref()
-                    .map(|(buf, len)| &buf[..*len as usize]);
-                try_fast_native_rpc(shared, task, fast, slot, nr, &args, inline_path)
-            };
-            match rpc {
-                FastNativeRpc::Handled => continue,
-                FastNativeRpc::Fallback => {}
-                FastNativeRpc::Exit(exit) => return exit,
-            }
-        }
-
+        let slot = proc.shm.slot(slot_idx);
         let (
             arg0,
             arg1,
@@ -8120,10 +8466,10 @@ pub(crate) fn run_loop(
             old_sp,
             old_pstate,
             inline_hint,
-            loaded_fp_lazy,
+            loaded_lazy_regs,
         ) = {
-            let fp_lazy = slot.load_into_cpu(cpu.state_mut());
-            let hint = inline_path_buf.map(|(buf, len)| (args[1], buf, len));
+            let lazy_regs = slot.load_into_cpu(cpu.state_mut());
+            let hint = inline_path_len.map(|len| (args[1], inline_path_buf, len));
             (
                 args[0],
                 args[1],
@@ -8134,7 +8480,7 @@ pub(crate) fn run_loop(
                 slot.read_sp(),
                 crate::ptrace::pstate_of(cpu.state()),
                 hint,
-                fp_lazy,
+                lazy_regs,
             )
         };
         let fault_addr = arg0;
@@ -8151,6 +8497,7 @@ pub(crate) fn run_loop(
         };
         crate::kernel::doing(entry(doing, old_pc));
         task.sync.entry.enter(cpu.state(), op == RPC_SYSCALL);
+        entry_entered = true;
 
         let mut clear_tid_for_exit = 0u64;
         let mut exit_is_group = false;
@@ -8167,7 +8514,7 @@ pub(crate) fn run_loop(
             let _unmap_commit = unmap_seq.map(|seq| UnmapCommitGuard::new(&proc, seq));
             if let Some(nt) = task.native.borrow_mut().as_mut() {
                 nt.in_rpc = true;
-                nt.fp_lazy = loaded_fp_lazy;
+                nt.lazy_regs = loaded_lazy_regs;
                 nt.lazy_fp_sigframes.clear();
             }
             let mut state = task.state.borrow_mut();
@@ -8451,21 +8798,22 @@ pub(crate) fn run_loop(
                     }
                     None => {
                         let is_sigreturn = op == RPC_SYSCALL && nr == SYS_RT_SIGRETURN;
-                        let (fp_lazy, lazy_fp_sigframes) = task
+                        let (lazy_regs, lazy_fp_sigframes) = task
                             .native
                             .borrow_mut()
                             .as_mut()
-                            .map_or((false, Vec::new()), NativeThread::take_lazy_fp);
+                            .map_or((LazyRegs::None, Vec::new()), NativeThread::take_lazy_regs);
                         let mut io_borrow = task.native_inline_io.borrow_mut();
                         reply_cpu_state(
                             proc.shm.slot(slot_idx),
-                            cpu.state(),
+                            Some((&proc, slot_idx)),
+                            cpu.state_mut(),
                             old_pc,
                             old_sp,
                             old_pstate,
                             force_full_restore,
                             is_sigreturn,
-                            fp_lazy,
+                            lazy_regs,
                             &lazy_fp_sigframes,
                             io_borrow.as_deref(),
                             proc.host_pid(),
@@ -11110,7 +11458,7 @@ VmFlags: rd wr mr mw me ac\n";
         src.pc = 0x40_0000;
         slot.store_gprs(src);
 
-        assert!(slot.load_into_cpu(st));
+        assert_eq!(slot.load_into_cpu(st), LazyRegs::FpOnly);
         assert_eq!(st.x[0], 42);
         assert_eq!(st.x[8], 63);
         assert_eq!(st.sp, 0x3f_ef00_0000);
@@ -11119,13 +11467,56 @@ VmFlags: rd wr mr mw me ac\n";
         assert_eq!(st.fpcr, 1 << 22);
         assert_eq!(st.v[0], [0x1111, 0x2222]);
 
+        // 1b. REGS_VALID_NONE loads only args[0..5]/nr/sp/pc/pstate and preserves kernel-updated
+        //     x[0]/x[8]/sp/pc when load_missing_regs_into_cpu materializes x[6..8]/x[9..31]+FP.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).args).write([10, 11, 12, 13, 14, 15]);
+            std::ptr::addr_of_mut!((*slot.ptr).nr).write(56);
+            std::ptr::addr_of_mut!((*slot.ptr).sp).write(0x3f_ee00_0000);
+            std::ptr::addr_of_mut!((*slot.ptr).pc).write(0x41_0000);
+            std::ptr::addr_of_mut!((*slot.ptr).regs_valid).write(REGS_VALID_NONE);
+        }
+        st.x[6] = 0xbad6;
+        st.x[19] = 0xbad19;
+        assert_eq!(slot.load_into_cpu(st), LazyRegs::GprsAndFp);
+        assert_eq!(st.x[..6], [10, 11, 12, 13, 14, 15]);
+        assert_eq!(st.x[8], 56);
+        assert_eq!(st.x[6], 0xbad6);
+        assert_eq!(st.x[19], 0xbad19);
+        // Simulate syscall return + restart rewrite, then materialize missing regs from helper.
+        st.x[0] = 999;
+        st.x[8] = 128;
+        st.pc = 0x40_fffc;
+        src.x[0] = 10;
+        src.x[6] = 0x6666;
+        src.x[7] = 0x7777;
+        src.x[8] = 56;
+        src.x[19] = 0x1919_1919;
+        src.x[30] = 0x3030_3030;
+        src.tpidr_el0 = 0xfeed_face;
+        src.v[7] = [0x77, 0x88];
+        slot.store_cpu(src);
+        slot.load_missing_regs_into_cpu(st, true);
+        assert_eq!(
+            st.x[0], 999,
+            "must preserve kernel syscall return / orig_x0"
+        );
+        assert_eq!(st.x[8], 128, "must preserve NR_RESTART_SYSCALL");
+        assert_eq!(st.pc, 0x40_fffc, "must preserve rewound PC");
+        assert_eq!(st.x[6], 0x6666);
+        assert_eq!(st.x[7], 0x7777);
+        assert_eq!(st.x[19], 0x1919_1919);
+        assert_eq!(st.x[30], 0x3030_3030);
+        assert_eq!(st.tpidr_el0, 0xfeed_face);
+        assert_eq!(st.v[7], [0x77, 0x88]);
+
         // 2. load_fp_into_cpu materializes TPIDR/FPCR/FPSR/v0..v31 after ACT_FETCH_FP.
         src.tpidr_el0 = 0x1234_5678;
         src.fpcr = 1 << 24;
         src.fpsr = 0x1f;
         src.v[31] = [0xdead, 0xbeef];
         slot.store_cpu(src);
-        assert!(!slot.load_into_cpu(st));
+        assert_eq!(slot.load_into_cpu(st), LazyRegs::None);
         assert_eq!(st.tpidr_el0, 0x1234_5678);
         assert_eq!(st.fpcr, 1 << 24);
         assert_eq!(st.fpsr, 0x1f);
@@ -11138,13 +11529,14 @@ VmFlags: rd wr mr mw me ac\n";
         src.pc = 0x50_0000;
         reply_cpu_state(
             slot,
+            None,
             src,
             old_pc,
             old_sp,
             old_pstate,
             false,
             false,
-            true,
+            LazyRegs::FpOnly,
             &[0x1000_0000, 0x2000_0000],
             None,
             0,
@@ -11172,13 +11564,14 @@ VmFlags: rd wr mr mw me ac\n";
         ];
         reply_cpu_state(
             slot,
+            None,
             src,
             old_pc,
             old_sp,
             old_pstate,
             false,
             false,
-            true,
+            LazyRegs::FpOnly,
             &six_frames,
             None,
             0,
@@ -13238,6 +13631,9 @@ SwapPss:            2048 kB\n";
             slot.state().store(SLOT_REQ_READY, Ordering::Release);
             unsafe {
                 std::ptr::addr_of_mut!((*slot.ptr).x[0]).write(0xdead_beef_u64 + idx as u64);
+                std::ptr::addr_of_mut!((*slot.ptr).inline_flags).write(INLINE_FLAG_PATH_VALID);
+                std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write(2);
+                std::ptr::addr_of_mut!((*slot.ptr).inline_out_cnt).write(1);
                 std::ptr::addr_of_mut!((*slot.ptr).inline_in[0]).write(0xAA);
                 std::ptr::addr_of_mut!((*slot.ptr).inline_out[NATIVE_INLINE_OUT_MAX - 1])
                     .write(0x55);
@@ -13263,8 +13659,15 @@ SwapPss:            2048 kB\n";
         unsafe {
             assert_eq!(std::ptr::addr_of!((*reused.slot(0).ptr).x[0]).read(), 0);
             assert_eq!(
-                std::ptr::addr_of!((*reused.slot(2).ptr).inline_out[NATIVE_INLINE_OUT_MAX - 1])
-                    .read(),
+                std::ptr::addr_of!((*reused.slot(2).ptr).inline_flags).read(),
+                0
+            );
+            assert_eq!(
+                std::ptr::addr_of!((*reused.slot(2).ptr).inline_in_cnt).read(),
+                0
+            );
+            assert_eq!(
+                std::ptr::addr_of!((*reused.slot(2).ptr).inline_out_cnt).read(),
                 0
             );
         }
@@ -13549,7 +13952,12 @@ SwapPss:            2048 kB\n";
                 let ok = req.magic == ZYGOTE_MAGIC
                     && req.cmd == ZYGOTE_CMD_PREMAP_VDSO
                     && req.vdso_len > 0
-                    && req.vdso_base < GUEST_VA_LIMIT;
+                    && req.vdso_base < GUEST_VA_LIMIT
+                    && (req.vdso_flags & ZYGOTE_PREMAP_FLAG_VDSO_PATCHED) != 0
+                    && req
+                        .vdso_clock_offs
+                        .iter()
+                        .all(|&o| (o & 3) == 0 && u64::from(o) + 12 <= req.vdso_len);
                 let resp = ZygotePremapResp {
                     err: if ok { 0 } else { libc::EINVAL },
                     memfd_exec_blocked: 0,
@@ -13603,5 +14011,48 @@ SwapPss:            2048 kB\n";
         bad = hello;
         bad.version = NATIVE_SHM_VERSION + 1;
         assert!(validate_boot_hello(&bad).is_err());
+    }
+
+    #[test]
+    fn vdso_fast_svc_patching_encodes_sigret_stub_branches_and_preserves_sigreturn() {
+        let host_page = host_page_size();
+        let img = crate::vdso::svc_image();
+        let clocks = crate::vdso::clocks();
+        let sigret = crate::vdso::sigreturn_offset() as usize;
+        let len = (img.len() as u64).next_multiple_of(host_page);
+        let vdso_base = SIGRET_STUB_VA - len;
+
+        let (patched, offs) =
+            build_patched_vdso_bytes(img, clocks, vdso_base).expect("build_patched_vdso_bytes");
+        assert_eq!(patched.len(), img.len());
+        // __kernel_rt_sigreturn must remain completely untouched (`mov x8, #139; svc #0`).
+        assert_eq!(&patched[sigret..sigret + 8], &img[sigret..sigret + 8]);
+
+        for (i, &(off, _nr)) in clocks.iter().enumerate() {
+            assert_eq!(u64::from(offs[i]), off);
+            let o = off as usize;
+            // `movz x8, #nr` (+0) and `ret` (+8) stay intact; `svc #0` (+4) becomes `b stub_i`.
+            assert_eq!(&patched[o..o + 4], &img[o..o + 4]);
+            assert_eq!(&patched[o + 8..o + 12], &img[o + 8..o + 12]);
+            let got = u32::from_le_bytes(patched[o + 4..o + 8].try_into().unwrap());
+            assert_ne!(got, INSN_SVC0);
+            let site_va = vdso_base + off + 4;
+            let stub_va = SIGRET_STUB_VA + NATIVE_VDSO_STUBS_OFF + (i as u64) * 32;
+            let expected = encode_arm64_branch(false, site_va as i64, stub_va as i64);
+            assert_eq!(got, expected);
+            // Exact ret_pc preserves vdso::clock_stub_at matching.
+            assert_eq!(site_va + 4, vdso_base + off + 8);
+        }
+
+        // Fast vs unpatched guest_vdso_layout produce identical VA bounds and distinct memfds.
+        let fast = guest_vdso_layout(host_page, true).unwrap();
+        let plain = guest_vdso_layout(host_page, false).unwrap();
+        assert!(fast.patched);
+        assert!(!plain.patched);
+        assert_eq!(fast.vdso_base, plain.vdso_base);
+        assert_eq!(fast.vdso_len, plain.vdso_len);
+        assert_eq!(fast.vvar_base, plain.vvar_base);
+        assert_eq!(fast.vvar_len, plain.vvar_len);
+        assert_ne!(fast.vdso_fd, plain.vdso_fd);
     }
 }

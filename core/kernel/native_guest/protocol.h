@@ -25,6 +25,8 @@
 #define NATIVE_STACK_SIZE       0x0000800000ULL /* 8 MiB */
 #define NATIVE_SIGRET_STUB_VA   0x3ff8000000ULL /* 1 host page RX: mov x8,#139; svc #0 */
 #define NATIVE_FAST_SVC_PTR_OFF 64u             /* +0x40 in SIGRET_STUB_VA: &native_fast_svc_entry */
+#define NATIVE_VDSO_STUBS_OFF   128u            /* +0x80 in SIGRET_STUB_VA: 3x32B stubs + 32B disp */
+#define NATIVE_VDSO_RET_PCS_OFF 256u            /* +0x100 in SIGRET_STUB_VA: uint64_t ret_pcs[3] */
 
 /* Per-thread sigaltstack size & alignment (256 KiB; ThreadCtx lives at sp & ~(ALTSTACK_SIZE-1)). */
 #define NATIVE_ALTSTACK_SIZE    0x40000ULL
@@ -92,6 +94,9 @@
 #define MAP_FD_FLAG_NO_EXEC      (1u << 13)
 #define MAP_FD_FLAG_PATCHED_EXEC (1u << 14)
 
+/* ACT_FORK_PROC aux0 option flags */
+#define FORK_OPT_FAST_RESUME    (1u << 0)
+
 /* ACT_RESUME aux_u32 flag bits for RPC_FORK_DONE child (clone without CLONE_VM) */
 #define FORK_RESUME_SET_SP      (1u << 0)
 #define FORK_RESUME_SET_TLS     (1u << 1)
@@ -103,6 +108,9 @@
 #define BOOT_MAP_FLAG_VVAR         (1u << 3)
 #define BOOT_MAP_FLAG_VDSO         (1u << 4)
 #define BOOT_MAP_FLAG_PATCHED_EXEC (1u << 5)
+#define BOOT_MAP_FLAG_VDSO_PATCHED (1u << 6)
+
+#define ZYGOTE_PREMAP_FLAG_VDSO_PATCHED (1u << 0)
 
 /* Position-independent pre-patched Fast-SVC island appended at file offset `seg_len` inside a
  * sealed ExecMemfdCache memfd (mapped read-only at `seg_start + FAST_SVC_PIC_ISLAND_DELTA`). */
@@ -167,6 +175,8 @@ struct ZygotePremapReq {
     uint64_t vdso_base;
     uint64_t vdso_len;
     uint64_t vdso_filesz;
+    uint32_t vdso_clock_offs[3];
+    uint32_t vdso_flags;
 };
 
 struct ZygotePremapResp {
@@ -230,7 +240,9 @@ struct NativeSlot {
     int32_t  guest_tid;
     uint64_t nr;
     uint64_t ret;
-    uint64_t _pad0[2];
+    uint32_t regs_valid;     /* offset 48..52: REGS_VALID_{NONE,FULL,GPRS} (in hot CL0) */
+    uint32_t _pad0_u32;
+    uint64_t _pad0_u64;
 
     /* Cache line 1 (64..128): syscall args & primary reply payload */
     uint64_t args[6];
@@ -251,7 +263,7 @@ struct NativeSlot {
     uint64_t x[31];          /* 192..440 (248 B) */
     uint32_t fpcr;           /* 440..444 */
     uint32_t fpsr;           /* 444..448 */
-    uint32_t regs_valid;     /* 448..452 */
+    uint32_t _pad_cl7;       /* 448..452 */
     uint32_t _pad1;          /* 452..456 */
     uint64_t _align_v;       /* 456..464 */
     uint64_t v[64];          /* 464..976 (32 x 128-bit NEON regs) */
@@ -292,6 +304,7 @@ _Static_assert(offsetof(struct NativeShmHeader, hdr_flags) == 52, "hdr_flags off
 _Static_assert(HDR_FLAG_NO_LOCAL_SYSCALLS == 1u, "HDR_FLAG_NO_LOCAL_SYSCALLS bit 0");
 _Static_assert(HDR_FLAG_TIME_NS_OFFSETS == 2u, "HDR_FLAG_TIME_NS_OFFSETS bit 1");
 _Static_assert(sizeof(struct NativeInlineSlice) == 16, "NativeInlineSlice must be 16B");
+_Static_assert(offsetof(struct NativeSlot, regs_valid) == 48, "regs_valid must be in CL0");
 _Static_assert(offsetof(struct NativeSlot, inline_in_cnt) == 1024, "inline_in_cnt offset");
 _Static_assert(offsetof(struct NativeSlot, inline_flags) == 1028, "inline_flags offset");
 _Static_assert(offsetof(struct NativeSlot, inline_path_len) == 1032, "inline_path_len offset");
@@ -310,11 +323,13 @@ _Static_assert(sizeof(struct BootHello) == 48, "BootHello must be 48B");
 _Static_assert(sizeof(struct BootMsg) == 56, "BootMsg must be 56B");
 _Static_assert(sizeof(struct ZygoteReq) == 8, "ZygoteReq must be 8B");
 _Static_assert(sizeof(struct ZygoteResp) == 8, "ZygoteResp must be 8B");
-_Static_assert(sizeof(struct ZygotePremapReq) == 48, "ZygotePremapReq must be 48B");
+_Static_assert(sizeof(struct ZygotePremapReq) == 64, "ZygotePremapReq must be 64B");
 _Static_assert(sizeof(struct ZygotePremapResp) == 56, "ZygotePremapResp must be 56B");
 _Static_assert(sizeof(struct FastSvcPicIslandHdr) == 64, "FastSvcPicIslandHdr must be 64B");
 _Static_assert(offsetof(struct FastSvcPicIslandHdr, table_off) == 8, "table_off offset");
 _Static_assert(NATIVE_SIGRET_STUB_VA == 0x3ff8000000ULL, "PIC island hardcodes SIGRET_STUB_VA");
 _Static_assert(NATIVE_FAST_SVC_PTR_OFF == 64u, "PIC island hardcodes NATIVE_FAST_SVC_PTR_OFF");
+_Static_assert(NATIVE_VDSO_STUBS_OFF == 128u, "vDSO stubs hardcode NATIVE_VDSO_STUBS_OFF");
+_Static_assert(NATIVE_VDSO_RET_PCS_OFF == 256u, "vDSO stubs hardcode NATIVE_VDSO_RET_PCS_OFF");
 
 #endif /* APPINE_NATIVE_GUEST_PROTOCOL_H */

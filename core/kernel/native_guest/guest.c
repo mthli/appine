@@ -481,6 +481,8 @@ extern const uint8_t interruptible_sc_kicked[] __attribute__((visibility("hidden
 #define LOCAL_SC_KICKED (-512L)
 extern const uint8_t guest_sigret_stub_start[] __attribute__((visibility("hidden")));
 extern const uint8_t guest_sigret_stub_end[] __attribute__((visibility("hidden")));
+extern const uint8_t guest_vdso_fast_stubs_start[] __attribute__((visibility("hidden")));
+extern const uint8_t guest_vdso_fast_stubs_end[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_svc_island_dispatch_start[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_svc_island_dispatch_end[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_svc_stub_template_start[] __attribute__((visibility("hidden")));
@@ -636,13 +638,20 @@ __attribute__((visibility("hidden"))) uint64_t g_vdso_gettimeofday;
 static uint64_t g_spin_active_ticks;
 static uint64_t g_spin_mt_ticks;
 static uint64_t g_spin_short_ticks;
+static uint64_t g_spin_fork_ticks;
 static uint32_t g_sigret_mapped;
 static uint32_t g_zygote_prewarmed;
 static uint32_t g_zygote_vdso_premapped;
+static uint64_t g_vdso_orig_base;
+static uint64_t g_vdso_orig_len;
+static uint32_t g_vdso_clock_offs[3];
+static uint64_t g_vdso_ret_pcs[3];
+static uint32_t g_vdso_patched;
 
+/* Timeout-budget counter read: omits pipeline-flushing `isb` since spin budgets are approximate. */
 static inline uint64_t read_cntvct(void) {
     uint64_t v;
-    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(v));
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
 
@@ -769,8 +778,14 @@ static inline int ranges_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t
     return a0 < b1 && b0 < a1;
 }
 
-/* Async-signal-safe, lock-free check whether `pc` is inside any active Fast-SVC island. */
+/* Async-signal-safe, lock-free check whether `pc` is inside any active Fast-SVC island
+ * (including the fixed guest [vdso] clock Fast-SVC stubs inside g_sigret_va). */
 static int pc_in_fast_island(uint64_t pc) {
+    if (g_sigret_va != 0 &&
+        pc >= g_sigret_va + NATIVE_VDSO_STUBS_OFF &&
+        pc < g_sigret_va + NATIVE_VDSO_RET_PCS_OFF) {
+        return 1;
+    }
     uint32_t hi = __atomic_load_n(&g_island_hi, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < hi; i++) {
         for (int attempt = 0; attempt < 4; attempt++) {
@@ -1938,6 +1953,13 @@ static uint64_t ucontext_read_esr(const struct k_ucontext *uc) {
     return e ? e->esr : 0;
 }
 
+static inline void save_core_to_slot(struct NativeSlot *slot, const struct GuestStartRegs *r) {
+    slot->sp = r->sp;
+    slot->pc = r->pc;
+    slot->pstate = r->pstate;
+    slot->regs_valid = REGS_VALID_NONE;
+}
+
 static void save_gprs_to_slot(struct NativeSlot *slot, const struct GuestStartRegs *r) {
     for (int i = 0; i < 31; i++) slot->x[i] = r->x[i];
     slot->sp = r->sp;
@@ -2118,16 +2140,25 @@ static void rpc_exchange(struct NativeSlot *slot, uint64_t spin_ticks) {
         if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
             return;
         }
-        uint64_t deadline = read_cntvct() + spin_ticks;
-        for (;;) {
-            for (int i = 0; i < 16; i++) {
+        if (spin_ticks > 0) {
+            /* Short initial yield burst avoids reading cntvct_el0 on fast RPCs (<500 ns). */
+            for (int i = 0; i < 32; i++) {
                 if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
                     return;
                 }
                 __asm__ volatile("yield" ::: "memory");
             }
-            if ((int64_t)(read_cntvct() - deadline) >= 0) {
-                break;
+            uint64_t deadline = read_cntvct() + spin_ticks;
+            for (;;) {
+                for (int i = 0; i < 16; i++) {
+                    if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == SLOT_RESP_READY) {
+                        return;
+                    }
+                    __asm__ volatile("yield" ::: "memory");
+                }
+                if ((int64_t)(read_cntvct() - deadline) >= 0) {
+                    break;
+                }
             }
         }
         __atomic_store_n(&slot->guest_wait, 1, __ATOMIC_SEQ_CST);
@@ -2151,16 +2182,21 @@ static int guest_timespec_is_zero(struct ThreadCtx *tctx, uint64_t ts_va) {
 
 static uint64_t spin_ticks_for_rpc(struct ThreadCtx *tctx, uint32_t op, uint64_t nr,
                                    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    uint64_t active = __atomic_load_n(&g_ever_multithreaded, __ATOMIC_RELAXED)
-                          ? g_spin_mt_ticks
-                          : g_spin_active_ticks;
+    int is_mt = (__atomic_load_n(&g_ever_multithreaded, __ATOMIC_RELAXED) != 0);
+    uint64_t active = is_mt ? g_spin_mt_ticks : g_spin_active_ticks;
     if (op == RPC_VFORK_WAIT) {
         return g_spin_short_ticks;
+    }
+    if (op == RPC_FORK_DONE) {
+        return is_mt ? g_spin_mt_ticks : g_spin_fork_ticks;
     }
     if (op != RPC_SYSCALL) {
         return active;
     }
     switch (nr) {
+    case SYS_clone:
+    case SYS_clone3:
+        return is_mt ? g_spin_mt_ticks : g_spin_fork_ticks;
     case SYS_futex: {
         uint32_t cmd = (uint32_t)a1 & (uint32_t)FUTEX_CMD_MASK;
         return (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET ||
@@ -2650,9 +2686,12 @@ static inline void clear_slot_inline_io(struct NativeSlot *slot) {
 }
 
 /* Reinitializes a freshly forked child helper: swaps fds 3/4 to child SHM/ctrl, unmaps parent SHM
- * and foreign thread altstacks, resets single-thread state, and returns child slot 0. */
+ * and (in multi-threaded parents) foreign thread altstacks, resets single-thread state, and
+ * returns child slot 0. When `fast_resume != 0`, host pre-populated `g_shm->hdr.{ids,hdr_flags}`
+ * before ACT_FORK_PROC so the child resumes guest execution directly without RPC_FORK_DONE. */
 static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
-                                            int child_shm_fd, int child_ctrl_fd) {
+                                            int child_shm_fd, int child_ctrl_fd,
+                                            int fast_resume) {
     g_mem_lock = 0;
     g_ctrl_lock = 0;
     /* Do NOT die if parent helper exits on execve; NativeProc::drop reaps us cleanly. */
@@ -2660,6 +2699,7 @@ static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
 
     /* Unmap parent's shm, switch fds 3 and 4 to child's shm and ctrl */
     struct NativeShm *old_shm = g_shm;
+    g_shm = (struct NativeShm *)0;
     sc2(SYS_munmap, (long)old_shm, (long)page_up(sizeof(struct NativeShm)));
 
     install_helper_fds(child_shm_fd, child_ctrl_fd, 125);
@@ -2669,33 +2709,42 @@ static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
     if (m < 0) host_exit_group(125);
     g_shm = (struct NativeShm *)m;
 
-    /* Unmap and clear stale altstacks from other parent threads */
-    for (uint32_t i = 0; i < NATIVE_MAX_SLOTS; i++) {
-        if (g_altstacks[i] && g_altstacks[i] != tctx) {
-            sc2(SYS_munmap, (long)g_altstacks[i], (long)NATIVE_ALTSTACK_SIZE);
-            g_altstacks[i] = (struct ThreadCtx *)0;
+    uint32_t was_mt = __atomic_load_n(&g_ever_multithreaded, __ATOMIC_ACQUIRE);
+    int32_t old_tid = tctx->alive_tid;
+    if (was_mt != 0u) {
+        /* Unmap and clear stale altstacks from other parent threads */
+        for (uint32_t i = 0; i < NATIVE_MAX_SLOTS; i++) {
+            if (g_altstacks[i] && g_altstacks[i] != tctx) {
+                sc2(SYS_munmap, (long)g_altstacks[i], (long)NATIVE_ALTSTACK_SIZE);
+                g_altstacks[i] = (struct ThreadCtx *)0;
+            }
         }
+        if (tctx->slot_idx != 0) {
+            g_altstacks[tctx->slot_idx] = (struct ThreadCtx *)0;
+        }
+        memset(g_tid_hint, 0, sizeof(g_tid_hint));
+        __atomic_store_n(&g_ever_multithreaded, 0u, __ATOMIC_RELEASE);
+    } else if (old_tid > 0) {
+        g_tid_hint[(uint32_t)old_tid & 255u] = (struct ThreadCtx *)0;
     }
-    if (tctx->slot_idx != 0) {
-        g_altstacks[tctx->slot_idx] = (struct ThreadCtx *)0;
-    }
+
     tctx->slot_idx = 0;
-    tctx->pending_kick = 0;
     tctx->fault_recover_pc = 0;
     g_altstacks[0] = tctx;
-    memset(g_tid_hint, 0, sizeof(g_tid_hint));
-    __atomic_store_n(&g_ever_multithreaded, 0u, __ATOMIC_RELEASE);
 
-    int32_t cpid = (int32_t)sc1(SYS_getpid, 0);
     int32_t ctid = (int32_t)sc1(SYS_gettid, 0);
+    tctx->guest_tid = (int32_t)__atomic_load_n(&g_shm->hdr.ids[0], __ATOMIC_ACQUIRE);
     register_thread_tid(tctx, ctid);
 
     struct NativeSlot *slot = &g_shm->slots[0];
-    slot->host_tid = ctid;
-    slot->op = RPC_FORK_DONE;
-    slot->aux0 = (uint64_t)(uint32_t)cpid;
-    slot->aux1 = (uint64_t)(uint32_t)ctid;
-    clear_slot_inline_io(slot);
+    slot->guest_tid = tctx->guest_tid;
+    __atomic_store_n(&slot->host_tid, ctid, __ATOMIC_RELEASE);
+    if (!fast_resume) {
+        slot->op = RPC_FORK_DONE;
+        slot->aux0 = (uint64_t)(uint32_t)ctid;
+        slot->aux1 = (uint64_t)(uint32_t)ctid;
+        clear_slot_inline_io(slot);
+    }
     return slot;
 }
 
@@ -2906,15 +2955,33 @@ static void stage_inline_ioctl(struct ThreadCtx *tctx, struct NativeSlot *slot,
     }
 }
 
+/* Registers an inline output capability for stateless syscalls (stat/readlink/getcwd/statfs)
+ * without LL/SC pre-probing or g_mem_lock: if the destination VA is unwritable, core/kernel has
+ * mutated zero stream state and apply_inline_out_slices catches the fault cleanly -> -EFAULT. */
+static inline void push_inline_out_cap_stateless(struct NativeSlot *slot,
+                                                 uint64_t va, size_t len) {
+    uint8_t idx = slot->inline_out_cap_cnt;
+    if (idx >= NATIVE_INLINE_MAX_SLICES || len == 0 || len > NATIVE_INLINE_OUT_MAX) {
+        return;
+    }
+    if (!in_guest_va(va, len)) return;
+    slot->inline_out_caps[idx].va = va;
+    slot->inline_out_caps[idx].off = 0;
+    slot->inline_out_caps[idx].len = (uint16_t)len;
+    slot->inline_out_caps[idx]._pad = 0;
+    slot->inline_out_cap_cnt = (uint8_t)(idx + 1u);
+}
+
 static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlot *slot,
                                         uint64_t nr, uint64_t a0, uint64_t a1,
                                         uint64_t a2, uint64_t a3, uint64_t a4) {
     size_t in_used = 0;
     /* In multi-threaded processes, another thread may mprotect/munmap an output buffer between
-     * safe_probe_writable and apply_inline_out_slices. Only register inline output capabilities
-     * for rollback/consume/state-mutating syscalls when single-threaded (where no concurrent VA
-     * mutation is possible and MAP_SHARED is excluded). Inline input staging and verified
-     * stateless output syscalls stay active in both single-threaded and multi-threaded processes. */
+     * safe_probe_writable and apply_inline_out_slices. Only register probed inline output
+     * capabilities for consuming/state-mutating syscalls when single-threaded (where no
+     * concurrent VA mutation is possible and MAP_SHARED is excluded). Stateless query syscalls
+     * register output caps lock-free without pre-probing so fast-stat RPCs skip LL/SC probing
+     * and BKL misses avoid process_vm_writev in both single-threaded and multi-threaded modes. */
     int single_threaded = (__atomic_load_n(&g_ever_multithreaded, __ATOMIC_ACQUIRE) == 0);
     switch (nr) {
     case SYS_read:
@@ -2932,38 +2999,35 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
             push_inline_in(tctx, slot, &in_used, a1, (size_t)a2);
         }
         break;
-    /* Only pre-probe output caps for fast-path stat/readlink syscalls when single-threaded so
-     * multi-threaded BKL-free hits (`try_fast_native_rpc`, which replies inline via
-     * `write_inline_resume` without consulting `out_caps`) never contend on `g_mem_lock`. */
     case SYS_fstat:
-        if (single_threaded && (int32_t)a0 >= 0) {
-            push_inline_out_cap(tctx, slot, a1, ABI_STAT_SIZE, single_threaded);
+        if ((int32_t)a0 >= 0) {
+            push_inline_out_cap_stateless(slot, a1, ABI_STAT_SIZE);
         }
         break;
     case SYS_newfstatat:
-        if (single_threaded) {
-            push_inline_out_cap(tctx, slot, a2, ABI_STAT_SIZE, single_threaded);
-        }
+        push_inline_out_cap_stateless(slot, a2, ABI_STAT_SIZE);
         break;
     case SYS_statx:
-        if (single_threaded) {
-            push_inline_out_cap(tctx, slot, a4, ABI_STATX_SIZE, single_threaded);
-        }
+        push_inline_out_cap_stateless(slot, a4, ABI_STATX_SIZE);
         break;
     case SYS_readlinkat:
-        if (single_threaded && (int64_t)a3 > 0) {
-            push_inline_out_cap(tctx, slot, a2, (size_t)a3, single_threaded);
+        if ((int64_t)a3 > 0) {
+            size_t cap = (a3 > NATIVE_INLINE_OUT_MAX) ? (size_t)NATIVE_INLINE_OUT_MAX : (size_t)a3;
+            push_inline_out_cap_stateless(slot, a2, cap);
         }
         break;
     case SYS_getcwd:
-        push_inline_out_cap(tctx, slot, a0, (size_t)a1, single_threaded);
+        if (a1 > 0) {
+            size_t cap = (a1 > NATIVE_INLINE_OUT_MAX) ? (size_t)NATIVE_INLINE_OUT_MAX : (size_t)a1;
+            push_inline_out_cap_stateless(slot, a0, cap);
+        }
         break;
     case SYS_statfs:
-        push_inline_out_cap(tctx, slot, a1, ABI_STATFS_SIZE, single_threaded);
+        push_inline_out_cap_stateless(slot, a1, ABI_STATFS_SIZE);
         break;
     case SYS_fstatfs:
         if ((int32_t)a0 >= 0) {
-            push_inline_out_cap(tctx, slot, a1, ABI_STATFS_SIZE, single_threaded);
+            push_inline_out_cap_stateless(slot, a1, ABI_STATFS_SIZE);
         }
         break;
     case SYS_ppoll:
@@ -3099,6 +3163,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
     struct NativeSlot *slot = &g_shm->slots[tctx->slot_idx];
     int force_jump = 0;
     int keep_fp_lazy = 0;
+    int keep_regs_lazy = 0;
 
     slot->op = op;
     slot->nr = nr;
@@ -3121,7 +3186,8 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             save_regs_to_slot(slot, regs);
         } else {
             keep_fp_lazy = 1;
-            save_gprs_to_slot(slot, regs);
+            keep_regs_lazy = 1;
+            save_core_to_slot(slot, regs);
         }
     } else {
         save_regs_to_slot(slot, regs);
@@ -3144,7 +3210,12 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
                 save_live_fp_state(regs);
                 keep_fp_lazy = 0;
             }
-            save_fp_to_slot(slot, regs);
+            if (keep_regs_lazy) {
+                save_regs_to_slot(slot, regs);
+                keep_regs_lazy = 0;
+            } else {
+                save_fp_to_slot(slot, regs);
+            }
             slot->op = RPC_FP_SYNCED;
             clear_slot_inline_io(slot);
             spin_op = RPC_FP_SYNCED;
@@ -3362,6 +3433,7 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
         }
 
         if (action == ACT_FORK_PROC) {
+            int fast_resume = (slot->aux0 & FORK_OPT_FAST_RESUME) != 0ULL;
             /* Receive [child_shm_fd, child_ctrl_fd] over ctrl_sock */
             uint8_t dummy = 0;
             int rfds[2] = { -1, -1 };
@@ -3383,16 +3455,28 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             int child_shm_fd = rfds[0];
             int child_ctrl_fd = rfds[1];
 
-            /* Acquire locks around fork() so child inherits unlocked state cleanly */
+            /* Acquire locks around fork() so child inherits unlocked state cleanly.
+             * Clear any pending parent kick across clone() so the child inherits 0 while
+             * preserving any new SIGUSR2 delivered to the child after clone() returns. */
             lock_acquire(&g_mem_lock);
             lock_acquire(&g_ctrl_lock);
             uint32_t fork_unmap_seq =
                 __atomic_load_n(&g_shm->hdr.unmap_tx_seq, __ATOMIC_ACQUIRE);
+            uint32_t saved_parent_kick =
+                __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL);
             long fpid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
             if (fpid == 0) {
-                slot = fork_child_reinit(tctx, child_shm_fd, child_ctrl_fd);
+                slot = fork_child_reinit(tctx, child_shm_fd, child_ctrl_fd, fast_resume);
+                if (fast_resume) {
+                    regs->x[0] = 0;
+                    __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
+                    return force_jump;
+                }
                 op = RPC_FORK_DONE;
                 continue;
+            }
+            if (saved_parent_kick != 0u) {
+                __atomic_store_n(&tctx->pending_kick, 1u, __ATOMIC_RELEASE);
             }
             /* ---- Parent process ---- */
             lock_release(&g_ctrl_lock);
@@ -3765,6 +3849,32 @@ fail_dst:
     return err;
 }
 
+/* If a Fast-SVC-patched guest [vdso] is moved via mremap() away from its original fixed address
+ * directly below SIGRET_STUB_VA, restore its 3 clock `svc #0` instructions in the moved private
+ * mapping so clock calls remain valid at any destination VA (e.g. >128 MiB from SIGRET_STUB_VA)
+ * and MADV_DONTNEED retains the unpatched pages via VA_FLAG_FILE_ANON | VA_FLAG_VDSO. */
+static void unpatch_moved_vdso_locked(uint64_t old_addr, uint64_t dst, uint64_t new_len,
+                                      int dontunmap) {
+    if (!g_vdso_patched || old_addr != g_vdso_orig_base || dst == old_addr ||
+        new_len < g_vdso_orig_len) {
+        return;
+    }
+    if (sc3(SYS_mprotect, (long)dst, (long)g_vdso_orig_len, PROT_READ | PROT_WRITE) == 0) {
+        for (uint32_t i = 0; i < 3u; i++) {
+            uint64_t site_off = (uint64_t)g_vdso_clock_offs[i] + 4ULL;
+            if (site_off + 4ULL <= g_vdso_orig_len) {
+                *(uint32_t *)(uintptr_t)(dst + site_off) = INSN_SVC0;
+            }
+        }
+        clear_icache(dst, g_vdso_orig_len);
+        (void)sc3(SYS_mprotect, (long)dst, (long)g_vdso_orig_len, PROT_READ | PROT_EXEC);
+        tracked_va_add_locked(dst, new_len, VA_FLAG_FILE_ANON | VA_FLAG_VDSO, 0);
+    }
+    if (!dontunmap) {
+        g_vdso_patched = 0u;
+    }
+}
+
 /* ---- Helper-local mremap ---- */
 static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t old_size,
                           uint64_t new_size, uint64_t flags, uint64_t new_addr,
@@ -3814,6 +3924,9 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
         long r = mremap_file_anon_dontunmap_locked(tctx, old_addr, old_len, new_len, flags,
                                                    new_addr, old_pinned, old_tracked, keep_flags,
                                                    old_hold_id, unmaps);
+        if (r >= 0 && old_vdso) {
+            unpatch_moved_vdso_locked(old_addr, (uint64_t)r, new_len, 1);
+        }
         lock_release(&g_mem_lock);
         return r;
     }
@@ -3847,6 +3960,10 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
             }
             if (old_tracked) {
                 unmap_list_set_mremap_locked(unmaps, old_addr, old_len, new_len, flags, (uint64_t)r);
+            }
+            if (old_vdso) {
+                unpatch_moved_vdso_locked(old_addr, (uint64_t)r, new_len,
+                                          (flags & MREMAP_DONTUNMAP) != 0);
             }
         } else if (r == -EFAULT && old_len > new_len && (flags & MREMAP_DONTUNMAP) == 0 &&
                    (new_addr + new_len <= old_addr || old_addr + old_len <= new_addr)) {
@@ -3935,6 +4052,10 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
         if (old_tracked) {
             unmap_list_set_mremap_locked(unmaps, old_addr, old_len, new_len,
                                          flags | MREMAP_FIXED, (uint64_t)dst);
+        }
+        if (old_vdso) {
+            unpatch_moved_vdso_locked(old_addr, (uint64_t)dst, new_len,
+                                      (flags & MREMAP_DONTUNMAP) != 0);
         }
     }
     lock_release(&g_mem_lock);
@@ -4875,8 +4996,43 @@ static __attribute__((noreturn)) void boot_fail(int32_t st, int exit_code) {
     host_exit_group(exit_code);
 }
 
+static int32_t set_vdso_fast_metadata(uint64_t vdso_base, uint64_t vdso_len,
+                                      const uint32_t clock_offs[3]) {
+    uint64_t ret_pcs[3];
+    for (uint32_t i = 0; i < 3u; i++) {
+        uint64_t off = clock_offs[i];
+        if ((off & 3ULL) != 0 || off + 12ULL > vdso_len) {
+            return -EINVAL;
+        }
+        ret_pcs[i] = vdso_base + off + 8ULL;
+    }
+    if (g_sigret_mapped) {
+        long mp1 = sc3(SYS_mprotect, (long)g_sigret_va, (long)g_page_size,
+                       PROT_READ | PROT_WRITE);
+        if (mp1 < 0) return (int32_t)mp1;
+        memcpy((void *)(uintptr_t)(g_sigret_va + NATIVE_VDSO_RET_PCS_OFF),
+               ret_pcs, sizeof(ret_pcs));
+        long mp2 = sc3(SYS_mprotect, (long)g_sigret_va, (long)g_page_size,
+                       PROT_READ | PROT_EXEC);
+        if (mp2 < 0) return (int32_t)mp2;
+    }
+    g_vdso_orig_base = vdso_base;
+    g_vdso_orig_len = vdso_len;
+    for (uint32_t i = 0; i < 3u; i++) {
+        g_vdso_clock_offs[i] = clock_offs[i];
+        g_vdso_ret_pcs[i] = ret_pcs[i];
+    }
+    g_vdso_patched = 1u;
+    return 0;
+}
+
 static int32_t map_sigret_stub(void) {
     if (!in_guest_va(g_sigret_va, g_page_size) || !is_page_aligned(g_sigret_va)) {
+        return -EINVAL;
+    }
+    size_t vdso_stubs_len =
+        (size_t)(guest_vdso_fast_stubs_end - guest_vdso_fast_stubs_start);
+    if (vdso_stubs_len != (NATIVE_VDSO_RET_PCS_OFF - NATIVE_VDSO_STUBS_OFF)) {
         return -EINVAL;
     }
     long stub = sc6(SYS_mmap, (long)g_sigret_va, (long)g_page_size,
@@ -4889,6 +5045,10 @@ static int32_t map_sigret_stub(void) {
     memcpy((void *)(uintptr_t)g_sigret_va, guest_sigret_stub_start, stub_len);
     *(uint64_t *)(uintptr_t)(g_sigret_va + NATIVE_FAST_SVC_PTR_OFF) =
         (uint64_t)(uintptr_t)&native_fast_svc_entry;
+    memcpy((void *)(uintptr_t)(g_sigret_va + NATIVE_VDSO_STUBS_OFF),
+           guest_vdso_fast_stubs_start, vdso_stubs_len);
+    memcpy((void *)(uintptr_t)(g_sigret_va + NATIVE_VDSO_RET_PCS_OFF),
+           g_vdso_ret_pcs, sizeof(g_vdso_ret_pcs));
     clear_icache(g_sigret_va, g_page_size);
     long mp = sc3(SYS_mprotect, (long)g_sigret_va, (long)g_page_size, PROT_READ | PROT_EXEC);
     if (mp < 0) {
@@ -4939,6 +5099,14 @@ static int32_t premap_guest_vdso(const struct ZygotePremapReq *req, int vdso_fd)
         !in_guest_va(req->vdso_base, req->vdso_len) ||
         !is_page_aligned(req->vdso_base) || !is_page_aligned(req->vdso_len)) {
         return -EINVAL;
+    }
+    if ((req->vdso_flags & ZYGOTE_PREMAP_FLAG_VDSO_PATCHED) != 0) {
+        int32_t mr = set_vdso_fast_metadata(req->vdso_base, req->vdso_len, req->vdso_clock_offs);
+        if (mr < 0) {
+            return mr;
+        }
+    } else {
+        g_vdso_patched = 0u;
     }
     if (!__atomic_load_n(&g_memfd_exec_blocked, __ATOMIC_RELAXED)) {
         long dm = sc6(SYS_mmap, (long)req->vdso_base, (long)req->vdso_len,
@@ -5028,6 +5196,21 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int seg_fd, int *need_kee
         *prev_seg_prot = PROT_READ;
         *prev_seg_end = seg_end;
         return 0;
+    }
+
+    if ((msg->aux0 & BOOT_MAP_FLAG_VDSO) != 0) {
+        if ((msg->aux0 & BOOT_MAP_FLAG_VDSO_PATCHED) != 0) {
+            uint32_t offs[3];
+            offs[0] = (uint32_t)(((msg->aux0 >> 16) & 0xffffULL) << 2);
+            offs[1] = (uint32_t)(((msg->aux0 >> 32) & 0xffffULL) << 2);
+            offs[2] = (uint32_t)(((msg->aux0 >> 48) & 0xffffULL) << 2);
+            int32_t mr = set_vdso_fast_metadata(seg_start, seg_len, offs);
+            if (mr < 0) {
+                return mr;
+            }
+        } else {
+            g_vdso_patched = 0u;
+        }
     }
 
     /* Preserve bytes from a preceding PT_LOAD if two or more segments share a host page. */
@@ -5790,6 +5973,7 @@ void guest_helper_main(uint64_t *init_sp) {
     g_spin_active_ticks = spin_ticks_for_us(cntfrq, 40ULL);
     g_spin_mt_ticks = spin_ticks_for_us(cntfrq, 8ULL);
     g_spin_short_ticks = spin_ticks_for_us(cntfrq, 5ULL);
+    g_spin_fork_ticks = spin_ticks_for_us(cntfrq, 200ULL);
 
     /* Close any extra fds >= 5 opened by /system/bin/linker64 (e.g. ZipArchiveCache APK fd)
      * while preserving 0..2, NATIVE_FD_SHM (3), and NATIVE_FD_CTRL (4). */

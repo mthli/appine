@@ -28,6 +28,7 @@ const CLONE_FS: u64 = 0x200;
 const CLONE_FILES: u64 = 0x400;
 const CLONE_SIGHAND: u64 = 0x800;
 const CLONE_PIDFD: u64 = 0x1000;
+const CLONE_PTRACE: u64 = 0x2000;
 const CLONE_VFORK: u64 = 0x4000;
 const CLONE_PARENT: u64 = 0x8000;
 const CLONE_THREAD: u64 = 0x10000;
@@ -332,6 +333,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         thread: crate::native::NativeThread,
         clone_slot: Option<(std::sync::Arc<crate::native::NativeProc>, usize)>,
         host_pid: i32,
+        host_tid: i32,
         proc: std::sync::Arc<crate::native::NativeProc>,
     }
 
@@ -352,6 +354,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
                 thread: nt,
                 clone_slot: Some((p_proc.clone(), child_slot)),
                 host_pid: hpid,
+                host_tid: 0,
                 proc: p_proc,
             });
         }
@@ -362,9 +365,38 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
             let nt = nb.as_ref().ok_or(Errno::EAGAIN)?;
             (nt.proc().clone(), nt.slot_idx())
         };
+        let fast_resume = stack == 0
+            && (flags
+                & (CLONE_SETTLS
+                    | CLONE_CHILD_SETTID
+                    | CLONE_PARENT_SETTID
+                    | CLONE_PIDFD
+                    | CLONE_PARENT
+                    | CLONE_PTRACE
+                    | CLONE_NEW_MASK))
+                == 0
+            && !frozen
+            && !crate::ptrace::traced(cx.task)
+            && args.set_tid.is_empty()
+            && pid_ns.parent.is_none();
+        let fork_init = crate::native::ForkChildInit {
+            fast_resume,
+            ids: [
+                tid as u32,
+                cx.tgid() as u32,
+                child_cred.uid_out(child_cred.ruid),
+                child_cred.uid_out(child_cred.euid),
+                child_cred.gid_out(child_cred.rgid),
+                child_cred.gid_out(child_cred.egid),
+            ],
+            mdwe: cx.mm().mdwe_refuse_exec_gain(),
+            read_implies_exec: cx.t.group.borrow().personality & crate::process::READ_IMPLIES_EXEC
+                != 0,
+            time_ns_offsets: cx.ns().time_for_children.offsets_ns() != [0, 0],
+        };
         let p_proc_fork = p_proc.clone();
         let (child_proc, child_host_pid, fork_guard) =
-            cx.unlocked(move || crate::native::execute_fork(&p_proc_fork, p_slot))?;
+            cx.unlocked(move || crate::native::execute_fork(&p_proc_fork, p_slot, fork_init))?;
         if cx.task.killed.get() {
             drop(fork_guard);
             cx.unlocked(move || drop(child_proc));
@@ -378,14 +410,16 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         );
         drop(fork_guard);
         let fork_tls = (flags & CLONE_SETTLS != 0).then_some(tls);
+        let child_thread = if fast_resume {
+            crate::native::NativeThread::new_fork_child_fast(child_proc.clone())
+        } else {
+            crate::native::NativeThread::new_fork_child(child_proc.clone(), stack, fork_tls)
+        };
         native_child = Some(NativeChild {
-            thread: crate::native::NativeThread::new_fork_child(
-                child_proc.clone(),
-                stack,
-                fork_tls,
-            ),
+            thread: child_thread,
             clone_slot: None,
             host_pid: child_host_pid,
+            host_tid: if fast_resume { child_host_pid } else { 0 },
             proc: child_proc,
         });
         child_mm.into_shared()
@@ -577,7 +611,7 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
             .sync_time_ns_offsets(task.ns.borrow().time.offsets_ns() != [0, 0]);
         task.native_exec.set(true);
         *task.native.borrow_mut() = Some(nc.thread);
-        task.sync.set_native_ids(nc.host_pid, 0);
+        task.sync.set_native_ids(nc.host_pid, nc.host_tid);
         native_clone_slot = nc.clone_slot;
     }
     let child_sync = task.sync.clone();

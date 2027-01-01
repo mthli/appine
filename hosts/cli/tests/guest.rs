@@ -4972,6 +4972,734 @@ __attribute__((noreturn)) void _start(void) {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct Tier3TempFiles(Vec<PathBuf>);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Drop for Tier3TempFiles {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_dir_all(p);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Builds the native guest helper, compiles a static musl-gcc guest binary, and imports it into
+/// a temporary Appine rootfs store at `/<bin_name>`. Returns `None` if C / musl-gcc is missing.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn build_tier3_musl_rootfs(
+    tag: &str,
+    bin_name: &str,
+    src: &str,
+) -> Option<(Tier3TempFiles, PathBuf, PathBuf)> {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping {tag}: no C compiler");
+        return None;
+    };
+    let (_, helper_path) = output(&format!("{tag}_helper"));
+    let (_, src_base) = output(&format!("{tag}_src"));
+    let src_path = src_base.with_extension("c");
+    let (_, bin_path) = output(&format!("{tag}_bin"));
+    let (_, stage_dir) = output(&format!("{tag}_stage"));
+    let (_, tar_base) = output(&format!("{tag}_tar"));
+    let tar_path = tar_base.with_extension("tar.gz");
+    let (_, store_dir) = output(&format!("{tag}_store"));
+    let cleanup = Tier3TempFiles(vec![
+        helper_path.clone(),
+        src_path.clone(),
+        bin_path.clone(),
+        stage_dir.clone(),
+        tar_path.clone(),
+        store_dir.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+    std::fs::write(&src_path, src).unwrap();
+    let st = Command::new("musl-gcc")
+        .args([
+            "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-o",
+        ])
+        .arg(&bin_path)
+        .arg(&src_path)
+        .status();
+    let Ok(st) = st else {
+        eprintln!("skipping {tag}: musl-gcc not found");
+        return None;
+    };
+    assert!(st.success(), "compiling {tag} guest failed");
+
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let dst = stage_dir.join(bin_name);
+    std::fs::copy(&bin_path, &dst).unwrap();
+    let mut perms = std::fs::metadata(&dst).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&dst, perms).unwrap();
+    let tar_st = Command::new("tar")
+        .args([
+            "-czf",
+            tar_path.to_str().unwrap(),
+            "-C",
+            stage_dir.to_str().unwrap(),
+            bin_name,
+        ])
+        .status()
+        .expect("tar rootfs");
+    assert!(tar_st.success(), "tar failed for {tag}");
+    let _ = std::fs::remove_dir_all(&store_dir);
+    let import_st = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args([
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--import",
+            tar_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("import rootfs store");
+    assert!(import_st.success(), "store import failed for {tag}");
+    Some((cleanup, helper_path, store_dir))
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn tier3_fast_svc_guest_vdso_clocks_and_mremap() {
+    let src = r#"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <elf.h>
+
+struct sock_filter { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };
+struct sock_fprog { uint16_t len; struct sock_filter *filter; };
+#define BPF_LD   0x00
+#define BPF_JMP  0x05
+#define BPF_RET  0x06
+#define BPF_W    0x00
+#define BPF_ABS  0x20
+#define BPF_JEQ  0x10
+#define BPF_K    0x00
+#define BPF_STMT(code, k) { (uint16_t)(code), 0, 0, (uint32_t)(k) }
+#define BPF_JUMP(code, k, jt, jf) { (uint16_t)(code), (uint8_t)(jt), (uint8_t)(jf), (uint32_t)(k) }
+#define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_RET_ERRNO       0x00050000U
+#define SECCOMP_RET_ALLOW       0x7fff0000U
+
+typedef int (*vdso_cg_fn)(clockid_t, struct timespec *);
+typedef int (*vdso_gtod_fn)(struct timeval *, struct timezone *);
+typedef int (*vdso_res_fn)(clockid_t, struct timespec *);
+
+static vdso_cg_fn g_vdso_cg = NULL;
+static vdso_gtod_fn g_vdso_gtod = NULL;
+static vdso_res_fn g_vdso_res = NULL;
+static uintptr_t g_vdso_base = 0;
+
+static void resolve_guest_vdso(uintptr_t base, vdso_cg_fn *cg, vdso_gtod_fn *gtod, vdso_res_fn *res) {
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff);
+    const Elf64_Dyn *dyn = NULL;
+    uintptr_t bias = 0;
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_LOAD) bias = base + ph[i].p_offset - ph[i].p_vaddr;
+        if (ph[i].p_type == PT_DYNAMIC) dyn = (const Elf64_Dyn *)(base + ph[i].p_offset);
+    }
+    const char *strtab = NULL;
+    const Elf64_Sym *symtab = NULL;
+    const uint32_t *hash = NULL;
+    const uint32_t *gnu_hash = NULL;
+    for (const Elf64_Dyn *d = dyn; d && d->d_tag != DT_NULL; d++) {
+        if (d->d_tag == DT_STRTAB) strtab = (const char *)(d->d_un.d_ptr + bias);
+        if (d->d_tag == DT_SYMTAB) symtab = (const Elf64_Sym *)(d->d_un.d_ptr + bias);
+        if (d->d_tag == DT_HASH) hash = (const uint32_t *)(d->d_un.d_ptr + bias);
+        if (d->d_tag == DT_GNU_HASH) gnu_hash = (const uint32_t *)(d->d_un.d_ptr + bias);
+    }
+    uint32_t nsyms = 0;
+    if (hash) {
+        nsyms = hash[1];
+    } else if (gnu_hash) {
+        uint32_t nb = gnu_hash[0], symoff = gnu_hash[1], bsz = gnu_hash[2];
+        const uint32_t *buckets = (const uint32_t *)((const uint8_t *)(gnu_hash + 4) + (size_t)bsz * 8);
+        const uint32_t *chains = buckets + nb;
+        uint32_t last = 0;
+        for (uint32_t i = 0; i < nb; i++) if (buckets[i] > last) last = buckets[i];
+        if (last >= symoff) {
+            uint32_t idx = last;
+            while ((chains[idx - symoff] & 1u) == 0u) idx++;
+            nsyms = idx + 1u;
+        } else {
+            nsyms = symoff;
+        }
+    }
+    *cg = NULL; *gtod = NULL; *res = NULL;
+    for (uint32_t i = 1; i < nsyms; i++) {
+        if (symtab[i].st_shndx == SHN_UNDEF) continue;
+        const char *name = strtab + symtab[i].st_name;
+        uintptr_t addr = symtab[i].st_value + bias;
+        if (strcmp(name, "__kernel_clock_gettime") == 0) *cg = (vdso_cg_fn)addr;
+        else if (strcmp(name, "__kernel_gettimeofday") == 0) *gtod = (vdso_gtod_fn)addr;
+        else if (strcmp(name, "__kernel_clock_getres") == 0) *res = (vdso_res_fn)addr;
+    }
+}
+
+static volatile int g_alrms = 0;
+static void on_alrm(int sig) { (void)sig; g_alrms++; }
+
+static void *mt_worker(void *arg) {
+    (void)arg;
+    struct timespec prev = { 0, 0 }, cur = { 0, 0 };
+    if (g_vdso_cg(CLOCK_MONOTONIC, &prev) != 0) return (void *)1;
+    for (int i = 0; i < 2000; i++) {
+        if (g_vdso_cg(CLOCK_MONOTONIC, &cur) != 0) return (void *)2;
+        if (cur.tv_sec < prev.tv_sec ||
+            (cur.tv_sec == prev.tv_sec && cur.tv_nsec < prev.tv_nsec)) {
+            return (void *)3;
+        }
+        prev = cur;
+    }
+    struct timeval tv = { 0, 0 };
+    if (g_vdso_gtod(&tv, NULL) != 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) return (void *)4;
+    struct timespec res = { 0, 0 };
+    if (g_vdso_res(CLOCK_MONOTONIC, &res) != 0 || res.tv_nsec <= 0) return (void *)5;
+    return NULL;
+}
+
+static int find_vdso_range(uintptr_t *s_out, uintptr_t *e_out) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "[vdso]")) {
+            unsigned long s = 0, e = 0;
+            if (sscanf(line, "%lx-%lx", &s, &e) == 2) {
+                *s_out = (uintptr_t)s;
+                *e_out = (uintptr_t)e;
+                found = 1;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+int main(int argc, char **argv) {
+    int expect_patched = (argc > 1 && strcmp(argv[1], "patched") == 0);
+    g_vdso_base = (uintptr_t)getauxval(AT_SYSINFO_EHDR);
+    if (!g_vdso_base) { fprintf(stderr, "no AT_SYSINFO_EHDR\n"); return 1; }
+    resolve_guest_vdso(g_vdso_base, &g_vdso_cg, &g_vdso_gtod, &g_vdso_res);
+    if (!g_vdso_cg || !g_vdso_gtod || !g_vdso_res) {
+        fprintf(stderr, "failed to resolve vDSO clock symbols\n");
+        return 2;
+    }
+
+    /* 1. Verify patched branch vs pristine svc #0 at entry + 4. */
+    uintptr_t fns[3] = { (uintptr_t)g_vdso_cg, (uintptr_t)g_vdso_gtod, (uintptr_t)g_vdso_res };
+    for (int i = 0; i < 3; i++) {
+        uint32_t w = *(const uint32_t *)(fns[i] + 4);
+        if (expect_patched) {
+            if ((w & 0xfc000000u) != 0x14000000u) {
+                fprintf(stderr, "vdso fn %d +4 not branch: 0x%x\n", i, w);
+                return 3;
+            }
+            int32_t imm26 = (int32_t)(w << 6) >> 6;
+            uintptr_t target = (fns[i] + 4) + ((intptr_t)imm26 << 2);
+            uintptr_t expected = 0x3ff8000000ULL + 128ULL + (uintptr_t)i * 32ULL;
+            if (target != expected) {
+                fprintf(stderr, "vdso fn %d branch target 0x%lx != 0x%lx\n",
+                        i, (unsigned long)target, (unsigned long)expected);
+                return 4;
+            }
+        } else {
+            if (w != 0xd4000001u) {
+                fprintf(stderr, "vdso fn %d +4 not svc #0: 0x%x\n", i, w);
+                return 5;
+            }
+        }
+    }
+    printf("OK_INSNS\n");
+
+    /* 2. All 7 vDSO clocks + non-vDSO CPUTIME + invalid clock + hostile pointers. */
+    const clockid_t clocks[7] = {
+        CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW,
+        CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE, CLOCK_BOOTTIME, CLOCK_TAI
+    };
+    for (int i = 0; i < 7; i++) {
+        struct timespec ts = { -1, -1 };
+        if (g_vdso_cg(clocks[i], &ts) != 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
+            fprintf(stderr, "vdso clock_gettime(%d) failed\n", clocks[i]);
+            return 6;
+        }
+        struct timespec res = { -1, -1 };
+        if (g_vdso_res(clocks[i], &res) != 0 || res.tv_nsec <= 0) {
+            fprintf(stderr, "vdso clock_getres(%d) failed\n", clocks[i]);
+            return 7;
+        }
+    }
+    if (g_vdso_res(CLOCK_MONOTONIC, NULL) != 0) return 8;
+    struct timespec cput = { -1, -1 };
+    if (g_vdso_cg(CLOCK_PROCESS_CPUTIME_ID, &cput) != 0 || cput.tv_nsec < 0) return 9;
+    if (g_vdso_cg(99, &cput) != -EINVAL) return 10;
+
+    void *ro = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ro == MAP_FAILED) return 11;
+    uintptr_t bads[] = { 0, 0x1000, 0x3ff8000000ULL, 0x4000000000ULL, (uintptr_t)ro };
+    for (size_t i = 0; i < sizeof(bads) / sizeof(bads[0]); i++) {
+        if (g_vdso_cg(CLOCK_MONOTONIC, (struct timespec *)bads[i]) != -EFAULT) {
+            fprintf(stderr, "bad ptr %zu did not return -EFAULT\n", i);
+            return 12;
+        }
+        if (bads[i] != 0 && g_vdso_gtod((struct timeval *)bads[i], NULL) != -EFAULT) {
+            return 13;
+        }
+        if (bads[i] != 0 && g_vdso_res(CLOCK_MONOTONIC, (struct timespec *)bads[i]) != -EFAULT) {
+            return 14;
+        }
+    }
+    munmap(ro, 4096);
+    struct timeval tv = { -1, -1 };
+    struct timezone tz = { 123, 456 };
+    if (g_vdso_gtod(&tv, &tz) != 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) return 15;
+    if (g_vdso_gtod(NULL, NULL) != 0) return 16;
+    printf("OK_CLOCKS_AND_HOSTILE\n");
+
+    /* 3. Speed probe: 100k vDSO clock_gettime calls. */
+    struct timespec t0, t1, tmp;
+    g_vdso_cg(CLOCK_MONOTONIC, &t0);
+    for (int i = 0; i < 100000; i++) {
+        if (g_vdso_cg(CLOCK_MONOTONIC, &tmp) != 0) return 17;
+    }
+    g_vdso_cg(CLOCK_MONOTONIC, &t1);
+    long long ns = (t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec);
+    printf("VDSO_100K_NS=%lld\n", ns);
+
+    /* 4. Async SIGALRM kick stress during tight vDSO loop. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_alrm;
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGALRM, &sa, NULL) != 0) return 18;
+    struct itimerval it = { { 0, 500 }, { 0, 500 } };
+    if (setitimer(ITIMER_REAL, &it, NULL) != 0) return 19;
+    for (int i = 0; i < 200000 && g_alrms < 5; i++) {
+        if (g_vdso_cg(CLOCK_MONOTONIC, &tmp) != 0) return 20;
+    }
+    struct itimerval dis = { { 0, 0 }, { 0, 0 } };
+    setitimer(ITIMER_REAL, &dis, NULL);
+    if (g_alrms == 0) return 21;
+    printf("OK_SIGALRM\n");
+
+    /* 5. CLONE_NEWTIME timens_offsets child: HDR_FLAG_TIME_NS_OFFSETS routes to kernel. */
+    pid_t tpid = fork();
+    if (tpid < 0) return 22;
+    if (tpid == 0) {
+        struct timespec before = { 0, 0 }, after = { 0, 0 };
+        if (g_vdso_cg(CLOCK_MONOTONIC, &before) != 0) _exit(30);
+        if (syscall(SYS_unshare, 0x80 /* CLONE_NEWTIME */) != 0) _exit(31);
+        int tfd = open("/proc/self/timens_offsets", O_WRONLY);
+        if (tfd < 0) _exit(32);
+        const char off_str[] = "monotonic 37 0\n";
+        if (write(tfd, off_str, sizeof(off_str) - 1) != (ssize_t)(sizeof(off_str) - 1)) _exit(38);
+        close(tfd);
+        pid_t c2 = fork();
+        if (c2 < 0) _exit(33);
+        if (c2 == 0) {
+            if (g_vdso_cg(CLOCK_MONOTONIC, &after) != 0) _exit(34);
+            long diff = after.tv_sec - before.tv_sec;
+            _exit((diff >= 36 && diff <= 42) ? 0 : 35);
+        }
+        int st = 0;
+        if (waitpid(c2, &st, 0) != c2 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) _exit(36);
+        _exit(0);
+    }
+    int tst = 0;
+    if (waitpid(tpid, &tst, 0) != tpid || !WIFEXITED(tst) || WEXITSTATUS(tst) != 0) {
+        fprintf(stderr, "timens child failed: status=0x%x\n", tst);
+        return 23;
+    }
+    printf("OK_TIMENS\n");
+
+    /* 6. Guest seccomp-bpf child: vDSO CLOCK_MONOTONIC must bypass filter via exact ret_pc,
+     *    while raw SYS_clock_gettime and vDSO CLOCK_PROCESS_CPUTIME_ID must fail -EPERM. */
+    pid_t spid = fork();
+    if (spid < 0) return 24;
+    if (spid == 0) {
+        struct sock_filter flt[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0 /* offsetof(seccomp_data, nr) */),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clock_gettime, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog prog = { .len = 4, .filter = flt };
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(40);
+        if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) _exit(41);
+        struct timespec ts = { 0, 0 };
+        if (g_vdso_cg(CLOCK_MONOTONIC, &ts) != 0) _exit(42);
+        errno = 0;
+        if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) != -1 || errno != EPERM) _exit(43);
+        if (g_vdso_cg(CLOCK_PROCESS_CPUTIME_ID, &ts) != -EPERM) _exit(44);
+        _exit(0);
+    }
+    int sst = 0;
+    if (waitpid(spid, &sst, 0) != spid || !WIFEXITED(sst) || WEXITSTATUS(sst) != 0) {
+        fprintf(stderr, "seccomp child failed: status=0x%x\n", sst);
+        return 25;
+    }
+    printf("OK_SECCOMP_RET_PC\n");
+
+    /* 7. mremap([vdso]) to a far-away VA (>128 MiB away): must unpatch to svc #0 and keep
+     *    clock calls + MADV_DONTNEED working cleanly. */
+    pid_t mpid = fork();
+    if (mpid < 0) return 26;
+    if (mpid == 0) {
+        uintptr_t v0 = 0, v0_end = 0;
+        if (!find_vdso_range(&v0, &v0_end)) _exit(50);
+        size_t vlen = (size_t)(v0_end - v0);
+        void *dst = mmap(NULL, vlen, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (dst == MAP_FAILED) _exit(51);
+        void *moved = mremap((void *)v0, vlen, vlen, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+        if (moved != dst) _exit(52);
+        vdso_cg_fn mcg = NULL; vdso_gtod_fn mgtod = NULL; vdso_res_fn mres = NULL;
+        resolve_guest_vdso((uintptr_t)moved, &mcg, &mgtod, &mres);
+        if (!mcg || !mgtod || !mres) _exit(53);
+        if (*(const uint32_t *)((uintptr_t)mcg + 4) != 0xd4000001u) _exit(54);
+        struct timespec ts = { -1, -1 }, res = { -1, -1 };
+        struct timeval mtv = { -1, -1 };
+        if (mcg(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_nsec < 0) _exit(55);
+        if (mgtod(&mtv, NULL) != 0 || mtv.tv_usec < 0) _exit(56);
+        if (mres(CLOCK_MONOTONIC, &res) != 0 || res.tv_nsec <= 0) _exit(57);
+        if (madvise(moved, vlen, MADV_DONTNEED) != 0) _exit(58);
+        if (memcmp(moved, "\x7f""ELF", 4) != 0) _exit(59);
+        if (mcg(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_nsec < 0) _exit(60);
+        _exit(0);
+    }
+    int mst = 0;
+    if (waitpid(mpid, &mst, 0) != mpid || !WIFEXITED(mst) || WEXITSTATUS(mst) != 0) {
+        fprintf(stderr, "mremap vdso child failed: status=0x%x\n", mst);
+        return 27;
+    }
+    printf("OK_MREMAP_VDSO\n");
+
+    /* 8. Multi-threaded vDSO clock calls. */
+    pthread_t th[3];
+    for (int i = 0; i < 3; i++) {
+        if (pthread_create(&th[i], NULL, mt_worker, NULL) != 0) return 28;
+    }
+    for (int i = 0; i < 3; i++) {
+        void *ret = NULL;
+        if (pthread_join(th[i], &ret) != 0 || ret != NULL) return 29;
+    }
+    printf("OK_MT_VDSO\n");
+    return 0;
+}
+"#;
+    let Some((_cleanup, helper_path, store_dir)) =
+        build_tier3_musl_rootfs("tier3_vdso_fast", "t6a_guest", src)
+    else {
+        return;
+    };
+
+    type VdsoCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+    let cases: &[VdsoCase<'_>] = &[
+        (
+            "zygote_fast",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_FAST_SVC", "1"),
+            ],
+            "patched",
+        ),
+        (
+            "direct_fast",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "0"),
+                ("APPINE_NATIVE_FAST_SVC", "1"),
+            ],
+            "patched",
+        ),
+        (
+            "zygote_nofast",
+            &[
+                ("APPINE_NATIVE_ZYGOTE", "1"),
+                ("APPINE_NATIVE_FAST_SVC", "0"),
+            ],
+            "plain",
+        ),
+    ];
+
+    for (label, extra_env, arg) in cases {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_appine-run"));
+        cmd.args([
+            "--tier",
+            "3",
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--native-guest",
+            helper_path.to_str().unwrap(),
+        ]);
+        for (k, v) in *extra_env {
+            cmd.args(["--env", &format!("{k}={v}")]);
+        }
+        cmd.args(["--", "/t6a_guest", arg])
+            .env("APPINE_NATIVE_EXEC", "1");
+        let out = cmd.output().expect("run tier3_vdso_fast");
+        let out_s = stdout(&out);
+        let err_s = stderr(&out);
+        assert!(
+            out.status.success()
+                && out_s.contains("OK_INSNS")
+                && out_s.contains("OK_CLOCKS_AND_HOSTILE")
+                && out_s.contains("OK_SIGALRM")
+                && out_s.contains("OK_TIMENS")
+                && out_s.contains("OK_SECCOMP_RET_PC")
+                && out_s.contains("OK_MREMAP_VDSO")
+                && out_s.contains("OK_MT_VDSO"),
+            "vdso fast case '{label}' failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+            out.status
+        );
+        eprintln!(
+            "[T6-a {label}] {}",
+            out_s
+                .lines()
+                .find(|l| l.starts_with("VDSO_100K_NS="))
+                .unwrap_or("")
+        );
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn tier3_lazy_gprs_signal_restart_and_fast_fork() {
+    let src = r#"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+static volatile int g_sig_ok = 0;
+static volatile uint64_t g_seen_x19 = 0;
+static volatile uint64_t g_seen_x20 = 0;
+static volatile uint64_t g_seen_x6 = 0;
+static volatile uint64_t g_seen_x7 = 0;
+
+static void sigusr1_sa(int sig, siginfo_t *si, void *ucp) {
+    (void)sig; (void)si;
+    ucontext_t *uc = (ucontext_t *)ucp;
+    g_seen_x6 = uc->uc_mcontext.regs[6];
+    g_seen_x7 = uc->uc_mcontext.regs[7];
+    g_seen_x19 = uc->uc_mcontext.regs[19];
+    g_seen_x20 = uc->uc_mcontext.regs[20];
+    g_sig_ok++;
+}
+
+static int g_pipe_wr = -1;
+static pid_t g_main_tid = 0;
+static void *kick_writer(void *arg) {
+    (void)arg;
+    usleep(5000);
+    syscall(SYS_tgkill, getpid(), g_main_tid, SIGUSR1);
+    usleep(5000);
+    char b = 'Z';
+    if (write(g_pipe_wr, &b, 1) != 1) return (void *)1;
+    return NULL;
+}
+
+static __attribute__((noinline)) long read_with_sentinel_gprs(int fd, char *buf, size_t n,
+                                                              uint64_t *out_regs) {
+    register long x0 __asm__("x0") = fd;
+    register long x1 __asm__("x1") = (long)buf;
+    register long x2 __asm__("x2") = (long)n;
+    register long x6 __asm__("x6") = 0x6060606060606060LL;
+    register long x7 __asm__("x7") = 0x7070707070707070LL;
+    register long x8 __asm__("x8") = SYS_read;
+    register long x19 __asm__("x19") = 0x1919191919191919LL;
+    register long x20 __asm__("x20") = 0x2020202020202020LL;
+    __asm__ volatile(
+        "svc #0\n"
+        : "+r"(x0), "+r"(x6), "+r"(x7), "+r"(x19), "+r"(x20)
+        : "r"(x1), "r"(x2), "r"(x8)
+        : "memory"
+    );
+    out_regs[0] = (uint64_t)x6;
+    out_regs[1] = (uint64_t)x7;
+    out_regs[2] = (uint64_t)x19;
+    out_regs[3] = (uint64_t)x20;
+    return x0;
+}
+
+static volatile int g_child_sig = 0;
+static void child_usr2(int sig) { (void)sig; g_child_sig = 1; }
+
+int main(void) {
+    /* 1. Stateless inline_out hostile unwritable buffer tests -> -EFAULT. */
+    void *ro = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ro == MAP_FAILED) return 1;
+    errno = 0;
+    if (syscall(SYS_fstat, 0, ro) != -1 || errno != EFAULT) { fprintf(stderr, "fstat errno=%d\n", errno); return 2; }
+    errno = 0;
+    if (syscall(SYS_newfstatat, AT_FDCWD, "/", ro, 0) != -1 || errno != EFAULT) { fprintf(stderr, "newfstatat errno=%d\n", errno); return 3; }
+    errno = 0;
+    if (syscall(SYS_statx, AT_FDCWD, "/", 0, 0x7ff, ro) != -1 || errno != EFAULT) { fprintf(stderr, "statx errno=%d\n", errno); return 4; }
+    errno = 0;
+    if (syscall(SYS_getcwd, ro, 4096) != -1 || errno != EFAULT) { fprintf(stderr, "getcwd errno=%d\n", errno); return 5; }
+    errno = 0;
+    if (syscall(SYS_statfs, "/", ro) != -1 || errno != EFAULT) { fprintf(stderr, "statfs errno=%d\n", errno); return 6; }
+    errno = 0;
+    if (syscall(SYS_fstatfs, 0, ro) != -1 || errno != EFAULT) { fprintf(stderr, "fstatfs errno=%d\n", errno); return 7; }
+    munmap(ro, 4096);
+    printf("OK_STATELESS_EFAULT\n");
+
+    /* 2. Zero-handshake plain fork() burst (20x) verifying IDs + immediate parent signal. */
+    pid_t my_pid = getpid();
+    uid_t my_uid = getuid();
+    for (int i = 0; i < 20; i++) {
+        pid_t c = fork();
+        if (c < 0) return 10;
+        if (c == 0) {
+            if (getpid() == my_pid) _exit(11);
+            if (getppid() != my_pid) _exit(12);
+            if ((pid_t)syscall(SYS_gettid) != getpid()) _exit(13);
+            if (getuid() != my_uid) _exit(14);
+            _exit(0);
+        }
+        int st = 0;
+        if (waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 15;
+    }
+
+    /* Immediate signal sent right after zero-handshake fork() must never be dropped. */
+    signal(SIGUSR2, child_usr2);
+    pid_t sc = fork();
+    if (sc < 0) return 16;
+    if (sc == 0) {
+        for (int spin = 0; spin < 500000 && !g_child_sig; spin++) {
+            usleep(100);
+        }
+        _exit(g_child_sig ? 0 : 17);
+    }
+    if (kill(sc, SIGUSR2) != 0) return 18;
+    int sst = 0;
+    if (waitpid(sc, &sst, 0) != sc || !WIFEXITED(sst) || WEXITSTATUS(sst) != 0) return 19;
+    printf("OK_FAST_FORK\n");
+
+    /* 3. Lazy GPR (REGS_VALID_NONE) + SA_RESTART signal delivery during blocking Fast-SVC read:
+     *    verifies ucontext.regs[6,7,19,20] inside handler AND restored GPRs after restart. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = sigusr1_sa;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    if (sigaction(SIGUSR1, &sa, NULL) != 0) return 20;
+
+    int pfd[2];
+    if (pipe(pfd) != 0) return 21;
+    g_pipe_wr = pfd[1];
+    g_main_tid = (pid_t)syscall(SYS_gettid);
+    pthread_t th;
+    if (pthread_create(&th, NULL, kick_writer, NULL) != 0) return 22;
+
+    char ch = 0;
+    uint64_t after[4] = { 0 };
+    long rn = read_with_sentinel_gprs(pfd[0], &ch, 1, after);
+    void *tret = NULL;
+    pthread_join(th, &tret);
+    close(pfd[0]);
+    close(pfd[1]);
+    if (rn != 1 || ch != 'Z' || tret != NULL) {
+        fprintf(stderr, "read restart failed: rn=%ld ch=%d\n", rn, (int)ch);
+        return 23;
+    }
+    if (g_sig_ok == 0 ||
+        g_seen_x6 != 0x6060606060606060ULL ||
+        g_seen_x7 != 0x7070707070707070ULL ||
+        g_seen_x19 != 0x1919191919191919ULL ||
+        g_seen_x20 != 0x2020202020202020ULL) {
+        fprintf(stderr, "sigframe lazy GPR mismatch: ok=%d x6=%lx x7=%lx x19=%lx x20=%lx\n",
+                g_sig_ok, (unsigned long)g_seen_x6, (unsigned long)g_seen_x7,
+                (unsigned long)g_seen_x19, (unsigned long)g_seen_x20);
+        return 24;
+    }
+    if (after[0] != 0x6060606060606060ULL ||
+        after[1] != 0x7070707070707070ULL ||
+        after[2] != 0x1919191919191919ULL ||
+        after[3] != 0x2020202020202020ULL) {
+        fprintf(stderr, "post-restart GPR mismatch\n");
+        return 25;
+    }
+    printf("OK_LAZY_GPRS_SIG_RESTART\n");
+
+    /* 4. fork() from multi-threaded process (g_ever_multithreaded == 1) exercises MT reinit. */
+    pid_t mc = fork();
+    if (mc < 0) return 26;
+    if (mc == 0) {
+        if (getppid() != my_pid) _exit(27);
+        if ((pid_t)syscall(SYS_gettid) != getpid()) _exit(28);
+        _exit(0);
+    }
+    int mst = 0;
+    if (waitpid(mc, &mst, 0) != mc || !WIFEXITED(mst) || WEXITSTATUS(mst) != 0) return 29;
+    printf("OK_MT_FORK\n");
+    return 0;
+}
+"#;
+    let Some((_cleanup, helper_path, store_dir)) =
+        build_tier3_musl_rootfs("tier3_t78", "t78_guest", src)
+    else {
+        return;
+    };
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args([
+            "--tier",
+            "3",
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--native-guest",
+            helper_path.to_str().unwrap(),
+            "--",
+            "/t78_guest",
+        ])
+        .env("APPINE_NATIVE_EXEC", "1")
+        .output()
+        .expect("run tier3_t78");
+    let out_s = stdout(&out);
+    let err_s = stderr(&out);
+    assert!(
+        out.status.success()
+            && out_s.contains("OK_STATELESS_EFAULT")
+            && out_s.contains("OK_FAST_FORK")
+            && out_s.contains("OK_LAZY_GPRS_SIG_RESTART")
+            && out_s.contains("OK_MT_FORK"),
+        "tier3_t78 failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+        out.status
+    );
+}
+
 #[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
