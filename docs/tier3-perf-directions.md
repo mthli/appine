@@ -38,7 +38,7 @@ Adding `git` to `ALWAYS_DBT_EXACT` in `core/kernel/src/native.rs` would save onl
 | **T2** | Collapse bootstrap IPC round-trips & pre-map static pages in `--zygote` | 10–12 serial `SOCK_SEQPACKET` round-trips + repeated `[vvar]`/`[vdso]`/`sigret` setup per spawn | `core/kernel/src/native.rs`, `core/kernel/native_guest/{guest.c,protocol.h}` | All native `execve` (`git-status`, `sys-spawn`, `go-build`, `node`/`java`) | **High / Low–Med** |
 | **T3** | Pool `NativeShm` (`1.25 MiB` `memfd`) across short-lived helpers | Per-exec `memfd_create` + `ftruncate` + host/helper `mmap` + zero-fault + teardown shootdown | `core/kernel/src/native.rs` | `git-status`, `sys-spawn`, `go-build` | **Medium / Low** |
 | **T4** | Lazy NEON save/restore in Fast-SVC (`-mgeneral-regs-only`) & local clock assembly fast path | Unconditional 512 B `q0..q31` + `fpcr`/`fpsr` spill/reload on every Fast-SVC call | `core/kernel/native_guest/{guest_asm.S,guest.c}`, build scripts | `sys-clock`, `sys-stat`, `sys-open-close`, `sys-pipe-rw`, `git-status`, `git-grep` | **High / Medium** |
-| **T5** | Wire BKL-free anonymous pipe I/O (`Fast::pipe_io`) into `try_fast_native_rpc` | Global BKL acquisition + `process_vm_{readv,writev}` on every pipe `read`/`write` RPC | `core/kernel/src/native.rs`, `core/kernel/src/syscall/fast.rs` | `sys-pipe-rw`, `git-grep`, `go-build`, shell/native pipelines | **Med–High / Low** |
+| **T5** *(Completed)* | Wire BKL-free anonymous pipe I/O (`Fast::pipe_io`) into `try_fast_native_rpc` | Global BKL acquisition + `process_vm_{readv,writev}` on every pipe `read`/`write` RPC *(done: `sys-pipe-rw` `55.8 ms (3.25×)` → **`25.4 ms (1.48×)`**, `-54.5%`)* | `core/kernel/src/{native.rs,pipe.rs,syscall/fast.rs}` | `sys-pipe-rw`, `git-grep`, `go-build`, shell/native pipelines | **Med–High / Low** |
 
 ---
 
@@ -125,20 +125,26 @@ In `core/kernel/native_guest/guest_asm.S` (`.Lfast_slow` through `.Lfast_ret_nor
 
 ---
 
-### T5. Extend BKL-Free `try_fast_native_rpc` with Anonymous Pipe I/O
+### T5. Extend BKL-Free `try_fast_native_rpc` with Anonymous Pipe I/O *(Completed — 2027-01-01)*
 
-#### Current Cost
+#### Current Cost *(Pre-T5 Baseline)*
 
 In `core/kernel/src/native.rs` (`is_fast_inline_syscall`, `try_fast_native_rpc`) and `core/kernel/src/syscall/fast.rs` (`Fast::native_syscall`):
 
 - Tier 3's BKL-free RPC path currently handles only six stat/access/readlink syscalls (`48, 78, 79, 80, 291, 439`).
 - Tier 1/2 already have a BKL-free anonymous pipe fast path (`Fast::pipe_io` in `core/kernel/src/syscall/fast.rs`), but Tier 3 `read`/`write` on pipes always fall through to the global BKL, making `sys-pipe-rw` `57.3 ms (3.20×)` vs. `10.4 ms (0.58×)` on Tier 1.
 
-#### Proposed Changes
+#### Implemented Design & A/B Results
 
-- Extend `is_fast_inline_syscall` and `Fast::native_syscall` to handle `SYS_read` (63) and `SYS_write` (64) on anonymous pipes when payload length fits in `NativeSlot`'s `4096 B` inline I/O buffers (`inline_in` / `inline_out`, already staged by `stage_inline_io_for_syscall` in `guest.c`).
-- Reuse `Shared::try_enter_fast_pipe` and `FdTable::fast_pipes` under the same `fast_epoch` / `pipe_epoch` / `has_edge_pipe_watchers` guards as Tier 1/2; on empty/full blocking pipes, `SIGPIPE`, watched pipes, or `> 4096 B` transfers, fall back cleanly to the existing BKL path.
-- Benefits `sys-pipe-rw`, `git grep | wc -l`, `go build` tool invocations, and any native-to-DBT or native-to-native pipeline.
+- Added safe host-buffer fast-pipe helpers `FastPipe::{try_fast_read_uninit,try_fast_write_slice}` (`core/kernel/src/pipe.rs`) and `Fast::{can_native_pipe_io,native_pipe_read,native_pipe_write}` (`core/kernel/src/syscall/fast.rs`), sharing `FastPipeGate`, `watch_bit`, and `fd_epoch` validation with `Fast::pipe_io` (and requiring only `fd_epoch`, not global `fast_epoch`, to match).
+- Extended `is_fast_inline_syscall` in `core/kernel/src/native.rs` for `SYS_read` (63) and `SYS_write` (64), routing through inline pre-check `try_fast_native_pipe_rpc` → out-of-line `try_fast_native_pipe_rpc_io` with an uninitialized `4096 B` (`PIPE_BUF`) stack scratch buffer so non-pipe `read`/`write` calls bail out before touching SHM or allocating a 4 KiB stack frame.
+- Added single-volatile SHM slice validators (`NativeInlineSlice::{is_valid_in,is_valid_out_cap}`, `SlotRef::{read_inline_in_slice,has_inline_out_cap}`): `write` reads guest-staged `inline_in` (both single-threaded and multi-threaded), while `read` requires a guest-probed `inline_out_cap` before consuming pipe bytes (falling back cleanly to the BKL on multi-threaded reads, `MAP_SHARED`/unwritable buffers, empty/full/watched pipes, `SIGPIPE`, or `> 4096 B` transfers).
+- **Same-machine A/B (`scripts/bench-proot --tier2 --tier3 --only syscalls_spawn`, ARM64 Linux VM)**:
+  - `sys-pipe-rw` (`appine-t3`): `55.8 ms (3.25×)` → **`25.4 ms (1.48×)`** (**`-54.5%` / `2.20×` speedup**, ~254 ns/call; remaining latency is dominated by Fast-SVC 512 B NEON save/restore targeted by **T4-a** + SHM RPC round-trip).
+  - `sys-pipe-rw` (`appine-t3-all`): `51.6 ms (3.01×)` → **`25.4 ms (1.48×)`** (**`-50.8%` / `2.03×` speedup**).
+  - `syscalls_spawn` category geomean: `appine-t3` `1.25×` → **`1.13×`**; `appine-t3-all` `2.26×` → **`2.12×`**.
+  - `developer` group post-T5: `1.30×` geomean (`gcc-compile-j1/j4/j8` `1.02–1.06×`, `go-build` `2.13×`, `node-startup` `1.22×`, `sqlite-mem` `1.18×`, `sqlite-file` `1.59×`, `java-startup` `1.47×`, zero regressions).
+- **Verification**: `cargo fmt --check`, `cargo clippy -p appine-kernel --all-targets -- -D warnings`, kernel unit tests (`native::` 40/40, `syscall::fast::` 36/36, `pipe::` 6/6), CLI `tier3_*` (10/10), `difftest -t 3` (13/13 runnable pipe/signal/fork/epoll/wakeups/io/go cases), and `ltp -t 3` (43/43 present `pipe*`/`splice*`/`tee*`/`vmsplice*`/`read0*`/`write0*` tests).
 
 ---
 
@@ -155,7 +161,7 @@ In `core/kernel/src/native.rs` (`is_fast_inline_syscall`, `try_fast_native_rpc`)
 
 | Phase | Items | Expected Effect | Key Regression Checks |
 |---|---|---|---|
-| **Phase 1 (Quick Wins)** | **T1-a** (`no-svc` cache for mains), **T4-a** (`-mgeneral-regs-only` + lazy NEON), **T5** (`Fast::pipe_io` in `try_fast_native_rpc`) | Cuts `sys-pipe-rw` toward ~1×, trims every Fast-SVC call, removes redundant `.text` copy/scan on `git`/`sqlite3`/`python3` | `cargo test -p appine-kernel --lib native::`, `difftest -t 3` (`signals`, `pipe`, `fork`), `ltp -t 3`, GCC + Clang helper `-Werror` build |
+| **Phase 1 (Quick Wins)** | **T1-a** (`no-svc` cache for mains), **T4-a** (`-mgeneral-regs-only` + lazy NEON), **T5** *(Done)* (`Fast::pipe_io` in `try_fast_native_pipe_rpc`) | Cuts `sys-pipe-rw` (`3.25×` → `1.48×`, done), trims every Fast-SVC call, removes redundant `.text` copy/scan on `git`/`sqlite3`/`python3` | `cargo test -p appine-kernel --lib native::`, `difftest -t 3` (`signals`, `pipe`, `fork`), `ltp -t 3`, GCC + Clang helper `-Werror` build |
 | **Phase 2 (Startup Redesign)** | **T2** (`--zygote` pre-map + batched bootstrap + inline stack), **T3** (`NativeShm` pool) | Cuts per-exec helper startup floor by removing ~8–10 IPC round-trips, `memfd_create`, and `[vdso]`/`sigret` setup | `tier3_*` CLI tests (incl. `APPINE_NATIVE_ZYGOTE=0`, wedged zygote, `APPINE_NATIVE_MAX_PROCS=2`), Android 4 KiB & 16 KiB + Android 17 SELinux `Enforcing` |
 | **Phase 3 (Advanced)** | **T1-b** (pre-patched sealed `memfd` for `ld-musl`/`libc`), **T4-b** (assembly/vDSO clock fast path) | Eliminates remaining dynamic-linker patch/copy overhead and brings `sys-clock` `<= 1.0×` | `tier3_cache_coherence_*`, time-ns offset tests (`HDR_FLAG_TIME_NS_OFFSETS`), `APPINE_NATIVE_FAST_SVC=0`, physical-device A/B |
 

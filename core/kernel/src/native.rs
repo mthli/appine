@@ -102,6 +102,8 @@ pub(crate) const NATIVE_INLINE_PATH_MAX: usize = 256;
 pub(crate) const NATIVE_FAST_OUT_MAX: usize = 512;
 const NATIVE_INLINE_IN_MAX: usize = 4096;
 pub(crate) const NATIVE_INLINE_OUT_MAX: usize = 4096;
+const _: () = assert!(crate::pipe::PIPE_BUF <= NATIVE_INLINE_IN_MAX);
+const _: () = assert!(crate::pipe::PIPE_BUF <= NATIVE_INLINE_OUT_MAX);
 const NATIVE_INLINE_MAX_SLICES: usize = 4;
 const INLINE_FLAG_PATH_VALID: u32 = 1 << 0;
 const INLINE_FLAG_OUT_VALID: u32 = 1 << 1;
@@ -137,6 +139,23 @@ impl NativeInlineSlice {
         off.checked_add(len)
             .filter(|&end| end <= usize::from(self.len))?;
         Some(off)
+    }
+
+    #[inline]
+    fn is_valid_in(self) -> bool {
+        let off = usize::from(self.off);
+        let len = usize::from(self.len);
+        len != 0
+            && is_valid_inline_va(self.va, len)
+            && off
+                .checked_add(len)
+                .is_some_and(|end| end <= NATIVE_INLINE_IN_MAX)
+    }
+
+    #[inline]
+    fn is_valid_out_cap(self) -> bool {
+        let len = usize::from(self.len);
+        len != 0 && len <= NATIVE_INLINE_OUT_MAX && is_valid_inline_va(self.va, len)
     }
 }
 
@@ -2452,10 +2471,8 @@ unsafe impl Send for ShmMapping {}
 unsafe impl Sync for ShmMapping {}
 
 #[inline]
-unsafe fn volatile_copy_from_shm(src: *const u8, dst: &mut [u8]) {
+unsafe fn volatile_copy_from_shm_raw(src: *const u8, dst_ptr: *mut u8, len: usize) {
     let mut i = 0usize;
-    let len = dst.len();
-    let dst_ptr = dst.as_mut_ptr();
     if (src as usize) & 7 == 0 {
         while i + 8 <= len {
             let w = unsafe { src.add(i).cast::<u64>().read_volatile() };
@@ -2467,6 +2484,11 @@ unsafe fn volatile_copy_from_shm(src: *const u8, dst: &mut [u8]) {
         unsafe { *dst_ptr.add(i) = src.add(i).read_volatile() };
         i += 1;
     }
+}
+
+#[inline]
+unsafe fn volatile_copy_from_shm(src: *const u8, dst: &mut [u8]) {
+    unsafe { volatile_copy_from_shm_raw(src, dst.as_mut_ptr(), dst.len()) };
 }
 
 #[inline]
@@ -2654,11 +2676,7 @@ impl<'a> SlotRef<'a> {
                     unsafe { std::ptr::addr_of!((*self.ptr).inline_in_slices[i]).read_volatile() };
                 let off = usize::from(s.off);
                 let len = usize::from(s.len);
-                if len == 0
-                    || !is_valid_inline_va(s.va, len)
-                    || off
-                        .checked_add(len)
-                        .is_none_or(|end| end > NATIVE_INLINE_IN_MAX)
+                if !s.is_valid_in()
                     || in_used
                         .checked_add(len)
                         .is_none_or(|end| end > NATIVE_INLINE_IN_MAX)
@@ -2685,14 +2703,67 @@ impl<'a> SlotRef<'a> {
             for i in 0..raw_cap_cnt {
                 let s =
                     unsafe { std::ptr::addr_of!((*self.ptr).inline_out_caps[i]).read_volatile() };
-                let len = usize::from(s.len);
-                if len == 0 || len > NATIVE_INLINE_OUT_MAX || !is_valid_inline_va(s.va, len) {
+                if !s.is_valid_out_cap() {
                     continue;
                 }
                 io.out_caps[usize::from(io.out_cap_cnt)] = NativeInlineSlice::cap(s.va, s.len);
                 io.out_cap_cnt += 1;
             }
         }
+    }
+
+    /// Copies a guest-staged inline input slice covering `[va, va + dst.len())` into `dst` using
+    /// single volatile reads from untrusted shared memory, returning the initialized byte slice.
+    fn read_inline_in_slice(self, va: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> Option<&[u8]> {
+        let len = dst.len();
+        if len == 0 || len > NATIVE_INLINE_IN_MAX || !is_valid_inline_va(va, len) {
+            return None;
+        }
+        let raw_in_cnt =
+            usize::from(unsafe { std::ptr::addr_of!((*self.ptr).inline_in_cnt).read_volatile() });
+        if raw_in_cnt == 0 || raw_in_cnt > NATIVE_INLINE_MAX_SLICES {
+            return None;
+        }
+        for i in 0..raw_in_cnt {
+            let s = unsafe { std::ptr::addr_of!((*self.ptr).inline_in_slices[i]).read_volatile() };
+            if !s.is_valid_in() {
+                continue;
+            }
+            if let Some(rel) = s.offset_of(va, len) {
+                let start = usize::from(s.off) + rel;
+                unsafe {
+                    let src_base = std::ptr::addr_of!((*self.ptr).inline_in).cast::<u8>();
+                    volatile_copy_from_shm_raw(
+                        src_base.add(start),
+                        dst.as_mut_ptr().cast::<u8>(),
+                        len,
+                    );
+                    return Some(std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len));
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if untrusted shared memory advertises a valid guest-probed output capability
+    /// covering `[va, va + len)`.
+    fn has_inline_out_cap(self, va: u64, len: usize) -> bool {
+        if len == 0 || len > NATIVE_INLINE_OUT_MAX || !is_valid_inline_va(va, len) {
+            return false;
+        }
+        let raw_cap_cnt = usize::from(unsafe {
+            std::ptr::addr_of!((*self.ptr).inline_out_cap_cnt).read_volatile()
+        });
+        if raw_cap_cnt == 0 || raw_cap_cnt > NATIVE_INLINE_MAX_SLICES {
+            return false;
+        }
+        for i in 0..raw_cap_cnt {
+            let s = unsafe { std::ptr::addr_of!((*self.ptr).inline_out_caps[i]).read_volatile() };
+            if s.is_valid_out_cap() && s.offset_of(va, len).is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     fn write_inline_out(
@@ -6183,11 +6254,11 @@ fn is_inline_path_syscall(nr: u64) -> bool {
     matches!(nr, 48 | 56 | 78 | 79 | 291 | 439)
 }
 
-/// Syscalls eligible for the BKL-free inline fast path (`faccessat`, `readlinkat`, `newfstatat`,
-/// `fstat`, `statx`, `faccessat2`).
+/// Syscalls eligible for the BKL-free inline fast path (`faccessat`, `read`, `write`,
+/// `readlinkat`, `newfstatat`, `fstat`, `statx`, `faccessat2`).
 #[inline]
 fn is_fast_inline_syscall(nr: u64) -> bool {
-    matches!(nr, 48 | 78 | 79 | 80 | 291 | 439)
+    matches!(nr, 48 | 63 | 64 | 78 | 79 | 80 | 291 | 439)
 }
 
 /// Handles a side-effect-only `RPC_RELEASE_HOLD` request from the native helper.
@@ -6226,6 +6297,91 @@ enum FastNativeRpc {
     Exit(NativeExit),
 }
 
+fn handle_fast_native_rpc_panic(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    slot: SlotRef<'_>,
+    nr: u64,
+) -> NativeExit {
+    let old_pc = slot.read_pc();
+    task.sleeping.store(false, Ordering::SeqCst);
+    let (exit_is_group, clear_tid_for_exit, robust_wakes) = {
+        let k = shared.lock();
+        crate::bug::kill(
+            &k,
+            task,
+            old_pc,
+            format_args!("kernel panic in fast native syscall {nr}"),
+        );
+        let mut state = task.state.borrow_mut();
+        let mut cx = Cx::new(shared, k, task, &mut state);
+        prepare_exit(&mut cx)
+    };
+    if let Some(nt) = task.native.borrow_mut().as_mut() {
+        nt.in_rpc = true;
+    }
+    reply_exit_for_task(task, exit_is_group, clear_tid_for_exit, &robust_wakes)
+}
+
+/// Attempts the BKL-free inline fast path for anonymous pipe `read` (63) and `write` (64).
+/// Runs the cheap pipe pre-check inline before calling the out-of-line transfer helper so
+/// non-pipe `read`/`write` calls neither allocate the 4 KiB scratch buffer nor inflate `run_loop`.
+#[inline]
+fn try_fast_native_pipe_rpc(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    fast: &crate::syscall::fast::Fast,
+    slot: SlotRef<'_>,
+    nr: u64,
+    args: &[u64; 6],
+) -> FastNativeRpc {
+    if !fast.can_native_pipe_io(task, args[0] as i32, args[2] as usize, nr == 64) {
+        return FastNativeRpc::Fallback;
+    }
+    try_fast_native_pipe_rpc_io(shared, task, fast, slot, nr, args)
+}
+
+#[inline(never)]
+fn try_fast_native_pipe_rpc_io(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    fast: &crate::syscall::fast::Fast,
+    slot: SlotRef<'_>,
+    nr: u64,
+    args: &[u64; 6],
+) -> FastNativeRpc {
+    let fd = args[0] as i32;
+    let buf_va = args[1];
+    let len = args[2] as usize;
+    let write = nr == 64;
+    let mut scratch = [const { std::mem::MaybeUninit::<u8>::uninit() }; crate::pipe::PIPE_BUF];
+    match crate::bug::catch(|| {
+        if write {
+            let data = slot.read_inline_in_slice(buf_va, &mut scratch[..len])?;
+            fast.native_pipe_write(shared, task, fd, data)
+        } else {
+            if !slot.has_inline_out_cap(buf_va, len) {
+                return None;
+            }
+            fast.native_pipe_read(shared, task, fd, &mut scratch[..len])
+        }
+    }) {
+        Some(Some(n)) => {
+            if write {
+                slot.write_simple_reply(ACT_RESUME, n as u64, 0);
+            } else {
+                // SAFETY: `native_pipe_read` initialized `scratch[..n]`.
+                let data = unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), n) };
+                slot.write_inline_resume(n as u64, buf_va, data);
+            }
+            wake_guest_slot(slot);
+            FastNativeRpc::Handled
+        }
+        Some(None) => FastNativeRpc::Fallback,
+        None => FastNativeRpc::Exit(handle_fast_native_rpc_panic(shared, task, slot, nr)),
+    }
+}
+
 /// Attempts the BKL-free inline fast path for path-stat and read-only `fstat` syscalls.
 /// Never reads non-atomic BKL-owned fields (such as `task.killed`).
 fn try_fast_native_rpc(
@@ -6260,31 +6416,7 @@ fn try_fast_native_rpc(
             FastNativeRpc::Handled
         }
         Some(None) => FastNativeRpc::Fallback,
-        None => {
-            let old_pc = slot.read_pc();
-            task.sleeping.store(false, Ordering::SeqCst);
-            let (exit_is_group, clear_tid_for_exit, robust_wakes) = {
-                let k = shared.lock();
-                crate::bug::kill(
-                    &k,
-                    task,
-                    old_pc,
-                    format_args!("kernel panic in fast native syscall {nr}"),
-                );
-                let mut state = task.state.borrow_mut();
-                let mut cx = Cx::new(shared, k, task, &mut state);
-                prepare_exit(&mut cx)
-            };
-            if let Some(nt) = task.native.borrow_mut().as_mut() {
-                nt.in_rpc = true;
-            }
-            FastNativeRpc::Exit(reply_exit_for_task(
-                task,
-                exit_is_group,
-                clear_tid_for_exit,
-                &robust_wakes,
-            ))
-        }
+        None => FastNativeRpc::Exit(handle_fast_native_rpc_panic(shared, task, slot, nr)),
     }
 }
 
@@ -6365,10 +6497,15 @@ pub(crate) fn run_loop(
         };
 
         if op == RPC_SYSCALL && is_fast_inline_syscall(nr) && !task.sync.native_kick_pending() {
-            let inline_path = inline_path_buf
-                .as_ref()
-                .map(|(buf, len)| &buf[..*len as usize]);
-            match try_fast_native_rpc(shared, task, fast, slot, nr, &args, inline_path) {
+            let rpc = if matches!(nr, 63 | 64) {
+                try_fast_native_pipe_rpc(shared, task, fast, slot, nr, &args)
+            } else {
+                let inline_path = inline_path_buf
+                    .as_ref()
+                    .map(|(buf, len)| &buf[..*len as usize]);
+                try_fast_native_rpc(shared, task, fast, slot, nr, &args, inline_path)
+            };
+            match rpc {
                 FastNativeRpc::Handled => continue,
                 FastNativeRpc::Fallback => {}
                 FastNativeRpc::Exit(exit) => return exit,
@@ -9924,6 +10061,203 @@ VmFlags: rd wr mr mw me ac\n";
             assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_flags).read(), 0);
             assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_out_cnt).read(), 0);
         }
+    }
+
+    #[test]
+    fn try_fast_native_pipe_rpc_roundtrip_bounds_and_fallbacks() {
+        use crate::fd::oflags;
+        use crate::pipe::PIPE_BUF;
+
+        let shm = ShmMapping::create().expect("memfd shm");
+        let slot = shm.slot(0);
+
+        // Untrusted SHM validation on read_inline_in_slice and has_inline_out_cap.
+        let mut scratch = [const { std::mem::MaybeUninit::<u8>::uninit() }; PIPE_BUF];
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write(5);
+            std::ptr::addr_of_mut!((*slot.ptr).inline_out_cap_cnt).write(255);
+        }
+        assert!(
+            slot.read_inline_in_slice(0x10_0000, &mut scratch[..4])
+                .is_none()
+        );
+        assert!(!slot.has_inline_out_cap(0x10_0000, 4));
+
+        // Non-8-byte aligned offset inside inline_in copies exact bytes; bad slices are skipped.
+        unsafe {
+            let in_base = std::ptr::addr_of_mut!((*slot.ptr).inline_in).cast::<u8>();
+            std::ptr::copy_nonoverlapping(b"abcdefg".as_ptr(), in_base.add(3), 7);
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write(2);
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_slices).write([
+                NativeInlineSlice::new(0x10_0000, 4094, 4), // off + len > 4096 (skipped)
+                NativeInlineSlice::new(0x20_0000, 3, 7),
+                NativeInlineSlice::default(),
+                NativeInlineSlice::default(),
+            ]);
+        }
+        let got = slot
+            .read_inline_in_slice(0x20_0001, &mut scratch[..5])
+            .expect("unaligned inline slice");
+        assert_eq!(got, b"bcdef");
+        assert!(
+            slot.read_inline_in_slice(0x20_0000, &mut scratch[..8])
+                .is_none()
+        );
+
+        // End-to-end try_fast_native_pipe_rpc with a real anonymous pipe.
+        let mut k = crate::kernel::Kernel::new(Tier::Interpreter);
+        let (proc_info, _, _) = crate::pseudo::tests::add_task(&mut k, 20, 0, true, b"");
+        let task = k.tasks[&proc_info.pid].clone();
+        let shared = Arc::new(Shared::new(k));
+        let (rfd, wfd, fast) = {
+            let mut state = task.state.borrow_mut();
+            let cx = Cx::new(&shared, shared.lock(), &task, &mut state);
+            let (rend, wend) = crate::pipe::PipeEnd::pair(crate::pipe::PIPE_CAPACITY);
+            let rfd = cx
+                .install_fd(
+                    crate::fd::OpenFile::new(
+                        crate::fd::FileKind::Pipe(rend),
+                        oflags::O_RDONLY | oflags::O_NONBLOCK,
+                    ),
+                    false,
+                )
+                .unwrap();
+            let wfd = cx
+                .install_fd(
+                    crate::fd::OpenFile::new(
+                        crate::fd::FileKind::Pipe(wend),
+                        oflags::O_WRONLY | oflags::O_NONBLOCK,
+                    ),
+                    false,
+                )
+                .unwrap();
+            let fast = crate::syscall::fast::Fast::new(&shared, &task, cx.t);
+            (rfd as u64, wfd as u64, fast)
+        };
+        let va_in = 0x30_0000u64;
+        let va_out = 0x40_0000u64;
+
+        // 1. Write without staged inline_in falls back cleanly without touching the pipe.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write(0);
+        }
+        assert!(matches!(
+            try_fast_native_pipe_rpc(&shared, &task, &fast, slot, 64, &[wfd, va_in, 8, 0, 0, 0]),
+            FastNativeRpc::Fallback
+        ));
+
+        // 2. Write with staged inline_in (4096 B exact boundary) succeeds BKL-free.
+        let payload: Vec<u8> = (0..PIPE_BUF).map(|i| (i * 29 + 3) as u8).collect();
+        unsafe {
+            let in_base = std::ptr::addr_of_mut!((*slot.ptr).inline_in).cast::<u8>();
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), in_base, PIPE_BUF);
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write(1);
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_slices[0]).write(NativeInlineSlice::new(
+                va_in,
+                0,
+                PIPE_BUF as u16,
+            ));
+            slot.state().store(SLOT_REQ_READY, Ordering::Release);
+        }
+        assert!(matches!(
+            try_fast_native_pipe_rpc(
+                &shared,
+                &task,
+                &fast,
+                slot,
+                64,
+                &[wfd, va_in, PIPE_BUF as u64, 0, 0, 0]
+            ),
+            FastNativeRpc::Handled
+        ));
+        assert_eq!(slot.state().load(Ordering::Acquire), SLOT_RESP_READY);
+        unsafe {
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).action).read(), ACT_RESUME);
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).ret).read(), PIPE_BUF as u64);
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_flags).read(), 0);
+        }
+
+        // 3. Read WITHOUT inline_out_cap (e.g. multi-threaded or MAP_SHARED/unwritable) falls back
+        //    AND leaves all 4096 bytes intact in the pipe.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_out_cap_cnt).write(0);
+        }
+        assert!(matches!(
+            try_fast_native_pipe_rpc(&shared, &task, &fast, slot, 63, &[rfd, va_out, 64, 0, 0, 0]),
+            FastNativeRpc::Fallback
+        ));
+        // Smaller out_cap than requested len also falls back without consuming.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_out_cap_cnt).write(1);
+            std::ptr::addr_of_mut!((*slot.ptr).inline_out_caps[0])
+                .write(NativeInlineSlice::cap(va_out, 32));
+        }
+        assert!(matches!(
+            try_fast_native_pipe_rpc(&shared, &task, &fast, slot, 63, &[rfd, va_out, 64, 0, 0, 0]),
+            FastNativeRpc::Fallback
+        ));
+
+        // 4. Read WITH valid inline_out_cap succeeds BKL-free and stages exact bytes into SHM.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_out_cap_cnt).write(1);
+            std::ptr::addr_of_mut!((*slot.ptr).inline_out_caps[0])
+                .write(NativeInlineSlice::cap(va_out, PIPE_BUF as u16));
+            slot.state().store(SLOT_REQ_READY, Ordering::Release);
+        }
+        assert!(matches!(
+            try_fast_native_pipe_rpc(
+                &shared,
+                &task,
+                &fast,
+                slot,
+                63,
+                &[rfd, va_out, PIPE_BUF as u64, 0, 0, 0]
+            ),
+            FastNativeRpc::Handled
+        ));
+        assert_eq!(slot.state().load(Ordering::Acquire), SLOT_RESP_READY);
+        unsafe {
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).action).read(), ACT_RESUME);
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).ret).read(), PIPE_BUF as u64);
+            assert_eq!(
+                std::ptr::addr_of!((*slot.ptr).inline_flags).read(),
+                INLINE_FLAG_OUT_VALID
+            );
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_out_cnt).read(), 1);
+            assert_eq!(
+                std::ptr::addr_of!((*slot.ptr).inline_out_slices[0]).read(),
+                NativeInlineSlice::new(va_out, 0, PIPE_BUF as u16)
+            );
+            let mut got = vec![0u8; PIPE_BUF];
+            let src = std::ptr::addr_of!((*slot.ptr).inline_out).cast::<u8>();
+            std::ptr::copy_nonoverlapping(src, got.as_mut_ptr(), PIPE_BUF);
+            assert_eq!(got, payload);
+        }
+
+        // 5. Empty pipe read, > 4096 B, 0-byte, and non-pipe fd all fall back cleanly.
+        assert!(matches!(
+            try_fast_native_pipe_rpc(&shared, &task, &fast, slot, 63, &[rfd, va_out, 64, 0, 0, 0]),
+            FastNativeRpc::Fallback
+        ));
+        assert!(matches!(
+            try_fast_native_pipe_rpc(
+                &shared,
+                &task,
+                &fast,
+                slot,
+                64,
+                &[wfd, va_in, 4097, 0, 0, 0]
+            ),
+            FastNativeRpc::Fallback
+        ));
+        assert!(matches!(
+            try_fast_native_pipe_rpc(&shared, &task, &fast, slot, 64, &[wfd, va_in, 0, 0, 0, 0]),
+            FastNativeRpc::Fallback
+        ));
+        assert!(matches!(
+            try_fast_native_pipe_rpc(&shared, &task, &fast, slot, 64, &[99, va_in, 8, 0, 0, 0]),
+            FastNativeRpc::Fallback
+        ));
     }
 
     #[test]

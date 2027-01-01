@@ -986,6 +986,37 @@ impl Fast {
         })
     }
 
+    #[inline]
+    fn native_fast_allowed(&self, task: &Task) -> bool {
+        !self.traced
+            && !task.syscall_traced.load(Ordering::Relaxed)
+            && !task.stepping.load(Ordering::Relaxed)
+            && !task.seccomp_on.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn fast_pipe_entry(&self, fd: i32, write: bool) -> Option<&FastPipeFd> {
+        let fd = usize::try_from(fd).ok()?;
+        let entry = self.pipes.get(fd)?.as_ref()?;
+        let allowed = if write { entry.write } else { entry.read };
+        allowed.then_some(entry)
+    }
+
+    #[inline]
+    fn enter_fast_pipe<'s>(
+        &self,
+        shared: &'s Shared,
+        entry: &FastPipeFd,
+    ) -> Option<(crate::kernel::FastPipeGate<'s>, Arc<crate::pipe::FastPipe>)> {
+        let gate = shared.try_enter_fast_pipe()?;
+        if gate.pipe_watched(entry.watch_bit)
+            || self.fd_epoch.load(Ordering::Acquire) != self.fd_epoch_seen
+        {
+            return None;
+        }
+        Some((gate, entry.pipe.upgrade()?))
+    }
+
     pub(crate) fn native_syscall(
         &self,
         shared: &Shared,
@@ -995,12 +1026,7 @@ impl Fast {
         inline_path: Option<&[u8]>,
         out_buf: &mut [u8; NATIVE_FAST_OUT_MAX],
     ) -> Option<(SysResult, NativeFastOut)> {
-        if self.traced
-            || task.syscall_traced.load(Ordering::Relaxed)
-            || task.stepping.load(Ordering::Relaxed)
-            || task.seccomp_on.load(Ordering::Relaxed)
-            || shared.fast_epoch() != self.epoch
-        {
+        if !self.native_fast_allowed(task) || shared.fast_epoch() != self.epoch {
             return None;
         }
         if nr == 80 {
@@ -1011,6 +1037,58 @@ impl Fast {
         } else {
             self.native_overlay_stat(shared, nr, args, inline_path, out_buf)
         }
+    }
+
+    /// Cheap pre-check before allocating a scratch buffer or reading inline I/O metadata from
+    /// native SHM. Returns `true` only when `fd` is a cached fast anonymous pipe in the requested
+    /// direction and tracing, seccomp, length (`1..=PIPE_BUF`), and `fd_epoch` allow the BKL-free
+    /// path.
+    #[inline]
+    pub(crate) fn can_native_pipe_io(&self, task: &Task, fd: i32, len: usize, write: bool) -> bool {
+        self.native_fast_allowed(task)
+            && (1..=crate::pipe::PIPE_BUF).contains(&len)
+            && self.fast_pipe_entry(fd, write).is_some()
+            && self.fd_epoch.load(Ordering::Acquire) == self.fd_epoch_seen
+    }
+
+    fn enter_native_pipe<'s>(
+        &self,
+        shared: &'s Shared,
+        task: &Task,
+        fd: i32,
+        len: usize,
+        write: bool,
+    ) -> Option<(crate::kernel::FastPipeGate<'s>, Arc<crate::pipe::FastPipe>)> {
+        if !self.native_fast_allowed(task) || !(1..=crate::pipe::PIPE_BUF).contains(&len) {
+            return None;
+        }
+        let entry = self.fast_pipe_entry(fd, write)?;
+        self.enter_fast_pipe(shared, entry)
+    }
+
+    /// BKL-free anonymous pipe `read` into a host-owned buffer for Tier 3 native RPCs.
+    /// Callers must verify a guest-probed output capability before consuming bytes from the pipe.
+    pub(crate) fn native_pipe_read(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        fd: i32,
+        dst: &mut [MaybeUninit<u8>],
+    ) -> Option<usize> {
+        let (gate, pipe) = self.enter_native_pipe(shared, task, fd, dst.len(), false)?;
+        pipe.try_fast_read_uninit(&gate, dst)
+    }
+
+    /// BKL-free anonymous pipe `write` from a host-owned buffer for Tier 3 native RPCs.
+    pub(crate) fn native_pipe_write(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        fd: i32,
+        src: &[u8],
+    ) -> Option<usize> {
+        let (gate, pipe) = self.enter_native_pipe(shared, task, fd, src.len(), true)?;
+        pipe.try_fast_write_slice(&gate, src)
     }
 
     fn native_fstat(
@@ -1349,18 +1427,11 @@ impl Fast {
         len: usize,
         write: bool,
     ) -> Option<SysResult> {
-        let entry = self.pipes.get(fd as usize)?.as_ref()?;
-        let allowed = if write { entry.write } else { entry.read };
-        if !allowed || !PipeUserPage::fits(addr, len) {
+        let entry = self.fast_pipe_entry(fd, write)?;
+        if !PipeUserPage::fits(addr, len) {
             return None;
         }
-        let gate = shared.try_enter_fast_pipe()?;
-        if gate.pipe_watched(entry.watch_bit)
-            || self.fd_epoch.load(Ordering::Acquire) != self.fd_epoch_seen
-        {
-            return None;
-        }
-        let pipe = entry.pipe.upgrade()?;
+        let (gate, pipe) = self.enter_fast_pipe(shared, entry)?;
         let host = cpu.translate(addr, if write { prot::READ } else { prot::WRITE })?;
         // SAFETY: the translation covers the whole range and in_guest stays set.
         let page = unsafe { PipeUserPage::translated(host, len) };
@@ -2582,6 +2653,99 @@ mod tests {
             thread.join().unwrap();
             assert_eq!(f.io(63, 0, addr, 1), Some(1));
         }
+    }
+
+    #[test]
+    fn fast_native_pipe_io_roundtrip_and_fallback_guards() {
+        use super::super::fs;
+        use crate::pipe::PIPE_BUF;
+        let mut f = PipeFixture::new();
+        let mut dst = [const { MaybeUninit::<u8>::uninit() }; PIPE_BUF];
+
+        // Empty pipe read falls back; invalid lengths/fds/directions reject in preflight.
+        assert!(f.fast.can_native_pipe_io(&f.task, 0, 1, false));
+        assert!(f.fast.can_native_pipe_io(&f.task, 1, PIPE_BUF, true));
+        assert!(!f.fast.can_native_pipe_io(&f.task, -1, 1, false));
+        assert!(!f.fast.can_native_pipe_io(&f.task, 0, 0, false));
+        assert!(!f.fast.can_native_pipe_io(&f.task, 1, PIPE_BUF + 1, true));
+        assert!(!f.fast.can_native_pipe_io(&f.task, 0, 1, true));
+        assert!(!f.fast.can_native_pipe_io(&f.task, 1, 1, false));
+        assert_eq!(
+            f.fast
+                .native_pipe_read(&f.shared, &f.task, 0, &mut dst[..4]),
+            None
+        );
+
+        // Unrelated global fast_epoch bumps must not disable pipe I/O (only fd_epoch matters).
+        f.shared.fast_changed();
+
+        // Write + merge + partial read + exact PIPE_BUF roundtrip.
+        assert_eq!(
+            f.fast.native_pipe_write(&f.shared, &f.task, 1, b"he"),
+            Some(2)
+        );
+        assert_eq!(
+            f.fast.native_pipe_write(&f.shared, &f.task, 1, b"llo"),
+            Some(3)
+        );
+        let n = f
+            .fast
+            .native_pipe_read(&f.shared, &f.task, 0, &mut dst[..16])
+            .unwrap();
+        assert_eq!(n, 5);
+        let got = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), n) };
+        assert_eq!(got, b"hello");
+
+        let full: Vec<u8> = (0..PIPE_BUF).map(|i| (i * 13 + 5) as u8).collect();
+        assert_eq!(
+            f.fast.native_pipe_write(&f.shared, &f.task, 1, &full),
+            Some(PIPE_BUF)
+        );
+        // Pipe capacity in PipeFixture is PAGE_SIZE (4096): a second write must fall back.
+        assert_eq!(f.fast.native_pipe_write(&f.shared, &f.task, 1, b"!"), None);
+        let n = f
+            .fast
+            .native_pipe_read(&f.shared, &f.task, 0, &mut dst)
+            .unwrap();
+        assert_eq!(n, PIPE_BUF);
+        let got = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), n) };
+        assert_eq!(got, &full[..]);
+
+        // Tracing / stepping / seccomp flags force fallback.
+        for flag in [&f.task.syscall_traced, &f.task.stepping, &f.task.seccomp_on] {
+            flag.store(true, Ordering::Relaxed);
+            assert!(!f.fast.can_native_pipe_io(&f.task, 1, 1, true));
+            assert_eq!(f.fast.native_pipe_write(&f.shared, &f.task, 1, b"x"), None);
+            flag.store(false, Ordering::Relaxed);
+        }
+
+        // Active BKL blocks try_enter_fast_pipe; splicing/closed reader fall back cleanly.
+        {
+            let _k = f.shared.lock();
+            assert_eq!(f.fast.native_pipe_write(&f.shared, &f.task, 1, b"x"), None);
+        }
+        assert_eq!(
+            f.fast.native_pipe_write(&f.shared, &f.task, 1, b"ab"),
+            Some(2)
+        );
+        f.locked(|cx, _| {
+            pipe_at(cx, 0).borrow_mut().splicing = true;
+        });
+        assert_eq!(
+            f.fast
+                .native_pipe_read(&f.shared, &f.task, 0, &mut dst[..2]),
+            None
+        );
+        f.locked(|cx, _| {
+            pipe_at(cx, 0).borrow_mut().splicing = false;
+            // Closing read end without fast.refresh bumps fd_epoch -> write falls back (SIGPIPE).
+            fs::close(cx, 0).unwrap();
+        });
+        assert!(!f.fast.can_native_pipe_io(&f.task, 1, 1, true));
+        assert_eq!(f.fast.native_pipe_write(&f.shared, &f.task, 1, b"x"), None);
+        f.locked(|cx, fast| fast.refresh(cx.shared, cx.task, cx.t));
+        // After refresh, fd 1 is still cached but pipe has readers == 0 -> falls back for SIGPIPE.
+        assert_eq!(f.fast.native_pipe_write(&f.shared, &f.task, 1, b"x"), None);
     }
 
     #[test]

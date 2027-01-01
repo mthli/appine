@@ -5,13 +5,13 @@
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 13 confirmed, 1 partial patched, 0 refuted; 3 confirmed technical debt items)
 >
-> Maintained: 2026-12-31 (targeted verification only since the full mapping; latest change: Tier 3 VmSource::read checks !mm.native_released() before live Mm::read so process_mrelease preserves pipe snapshots)
+> Maintained: 2027-01-01 (targeted verification only since the full mapping; latest change: FastPipe host-slice helpers and Fast::native_pipe_{read,write} for Tier 3 BKL-free pipe I/O)
 
 ## Responsibilities
 
 `kernel/pipe` implements anonymous pipes (`pipe2`), per-inode named pipes (`Kernel::fifos`, `open_fifo`), host external-source pipe bridging (used for `SCM_RIGHTS` clipboard paste), the BKL-free anonymous-pipe I/O and readiness fast path, and `splice`/`tee`/`vmsplice` (`fs/pipe.c`, `fs/splice.c`).
 
-Roots: `core/kernel/src/pipe.rs`; `open_fifo`, `pipe2`, `F_GETPIPE_SZ`/`F_SETPIPE_SZ`, pipe `FIONREAD`, `pipe_read_user`/`pipe_read`/`pipe_write_user`/`pipe_write`/`broken_pipe`, `anon_pipe_target`/`note_pipe_io_time`, and the `splice`/`tee`/`vmsplice`/`wait_splice_done` block of `core/kernel/src/syscall/fs.rs`; fast-pipe hooks in `syscall/fast.rs` (`Fast::pipe_io`, `fd_epoch`, `pipes`, plus pipe handling in `Fast::ppoll`), `fd.rs` (`FAST_PIPE_MAX_FD`, `FastPipeFd`, `FdTable::{pipe_epoch, invalidate_pipe_fds, fast_pipes}`), and `kernel.rs` (`FastPipeSync`, `FastPipeGate`, `pipe_watch_bit`, `Kernel::{has_object_watchers, has_edge_pipe_watchers, pipe_watch_mask}`, `Shared::try_enter_fast_pipe`).
+Roots: `core/kernel/src/pipe.rs`; `open_fifo`, `pipe2`, `F_GETPIPE_SZ`/`F_SETPIPE_SZ`, pipe `FIONREAD`, `pipe_read_user`/`pipe_read`/`pipe_write_user`/`pipe_write`/`broken_pipe`, `anon_pipe_target`/`note_pipe_io_time`, and the `splice`/`tee`/`vmsplice`/`wait_splice_done` block of `core/kernel/src/syscall/fs.rs`; fast-pipe hooks in `syscall/fast.rs` (`Fast::{pipe_io,can_native_pipe_io,native_pipe_read,native_pipe_write}`, `fd_epoch`, `pipes`, plus pipe handling in `Fast::ppoll`), `fd.rs` (`FAST_PIPE_MAX_FD`, `FastPipeFd`, `FdTable::{pipe_epoch, invalidate_pipe_fds, fast_pipes}`), and `kernel.rs` (`FastPipeSync`, `FastPipeGate`, `pipe_watch_bit`, `Kernel::{has_object_watchers, has_edge_pipe_watchers, pipe_watch_mask}`, `Shared::try_enter_fast_pipe`).
 
 Outside: fd tables/reopens (`kernel/files`), regular-file/sendfile I/O (`kernel/fileio`), BKL/fast dispatch/waits (`kernel/process`), poll/`O_ASYNC` (`kernel/poll`), `/dev/fuse`/FUSE FIFOs (`kernel/fuse`), AF_UNIX clipboard handoff (`kernel/unix`), `pipe-max-size` (`kernel/sysctl`), `AnonAttrs` (`kernel/vfs`).
 
@@ -29,7 +29,7 @@ Outside: fd tables/reopens (`kernel/files`), regular-file/sendfile I/O (`kernel/
 
 ## Public entry points
 
-- Syscalls: `pipe2`, `splice`, `tee`, `vmsplice`; `read`/`write` (`63`/`64`) fast path (`Fast::pipe_io`) and `ppoll` (`73`) fast readiness (`FastPipe::fast_readiness`); `F_GETPIPE_SZ`/`F_SETPIPE_SZ` (`fcntl`); `FIONREAD` (`ioctl`).
+- Syscalls: `pipe2`, `splice`, `tee`, `vmsplice`; `read`/`write` (`63`/`64`) fast paths (`Fast::pipe_io` for Tier 0–2, `Fast::{can_native_pipe_io,native_pipe_read,native_pipe_write}` for Tier 3) and `ppoll` (`73`) fast readiness (`FastPipe::fast_readiness`); `F_GETPIPE_SZ`/`F_SETPIPE_SZ` (`fcntl`); `FIONREAD` (`ioctl`).
 - Kernel-internal: `open_fifo`, `PipeEnd::{pair, open}`, `Pipe::{fifo, attach_external_source, has_external_sources, external_source_raw_fds, probe_external, external_wait_fds, pull_external, set_capacity, sync_poll_state, push_pages, push_vmsplice, copy_out, snapshot, write, write_user_page, transfer, consume_no_wake}`, `pipe_read_user`/`pipe_read`/`pipe_write_user`/`pipe_write`/`broken_pipe`, `splice_reads`/`splice_writes`/`splice_into_pipe`/`wait_splice_done`, `anon_pipe_target`/`note_pipe_io_time`, and `pipe::object`.
 
 ## Data flow / lifecycle
@@ -56,7 +56,7 @@ Prefix reads retain a slot until its last byte is consumed. Freeing a slot incre
 
 `Shared::try_enter_fast_pipe` increments `fast_pipe.gate` via CAS while `BKL_ACTIVE` is clear (`count < BKL_ACTIVE - 1`); `FastPipeGate::drop` decrements (`Release`). `Bkl::new` sets `BKL_ACTIVE` and spins up to 64 iterations before yielding until `gate == BKL_ACTIVE`. `Bkl::drop` updates `fast_pipe.watch_mask` from `Kernel::pipe_watch_mask()` — `u64::MAX` when `edge_waiters`, `ex_gates`, `fasync`, `aio_polls`, any wildcard `wake::FILE` waiter, or `epoll_watches` borrow contention exists, else cached `pipe_watch_cache` (recomputed when `pipe_watch_dirty` from `EpollWatches::watch_mask()` OR `pipe_watch_bit(obj)` over object-specific `wake::FILE` waiters) — then clears `BKL_ACTIVE` (`Release`).
 
-`Fast::pipe_io` runs scalar `read`/`write` (`63`/`64`) in `FastOutcome::InGuest`: verifies `FastPipeFd` direction, `PipeUserPage::fits`, `FastPipeGate`, `!gate.pipe_watched(entry.watch_bit)`, matching `fd_epoch`, live `Arc<FastPipe>`, and `cpu.translate` (`READ` for write, `WRITE` for read — unmapped or CoW read-only destinations fall back). `FastPipe::with_core` checks `kernel_id`, takes `lock.try_lock()`, rejects `fifo.is_some() || splicing || vm_slots != 0 || has_external_source`, and runs `try_fast_read` (`readers > 0 && !buf.is_empty()`) or `try_fast_write` (`writers > 0 && readers > 0` and room to merge or take a slot), updating `poll_state` on commit. `Fast::ppoll` calls `FastPipe::fast_readiness(read, write)` lock-free directly from `poll_state` without taking `FastPipeGate` (falling back to BKL on `FAST_PIPE_DYNAMIC`).
+`Fast::pipe_io` runs scalar `read`/`write` (`63`/`64`) in `FastOutcome::InGuest`: verifies `FastPipeFd` direction, `PipeUserPage::fits`, `FastPipeGate`, `!gate.pipe_watched(entry.watch_bit)`, matching `fd_epoch`, live `Arc<FastPipe>`, and `cpu.translate` (`READ` for write, `WRITE` for read — unmapped or CoW read-only destinations fall back). `Fast::{can_native_pipe_io,native_pipe_read,native_pipe_write}` extend the same `FastPipeGate`, `watch_bit`, and `fd_epoch` checks to Tier 3 native RPCs (`1..=PIPE_BUF`) over host-owned scratch buffers via `FastPipe::{try_fast_read_uninit,try_fast_write_slice}` (without page-crossing restrictions; callers verify guest inline input/output capabilities before invoking). `FastPipe::with_core` checks `kernel_id`, takes `lock.try_lock()`, rejects `fifo.is_some() || splicing || vm_slots != 0 || has_external_source`, and runs `try_fast_read` (`readers > 0 && !buf.is_empty()`) or `try_fast_write` (`writers > 0 && readers > 0` and room to merge or take a slot), updating `poll_state` on commit. `Fast::ppoll` calls `FastPipe::fast_readiness(read, write)` lock-free directly from `poll_state` without taking `FastPipeGate` (falling back to BKL on `FAST_PIPE_DYNAMIC`).
 
 Fast I/O records `tty::wall_ns()` in `fast_atime_ns`/`fast_mtime_ns`. BKL I/O (`note_pipe_io_time`) clears the corresponding fast stamp and updates `Vfs::pipe_io_time`; anonymous `stat`/`chmod`/`chown`/`utimensat` (`anon_pipe_target`) drain `take_fast_io_time()` into `AnonAttrs` (`mtime_ns` updates both `mtime_ns` and `ctime_ns`).
 
@@ -79,7 +79,7 @@ File-to-pipe reads one request from `/dev/fuse` (`dev_read_with`) using device `
 ### Inbound
 
 - `kernel/files` and `kernel/fileio`: FIFO opens, `PipeEnd::open`, `F_GETPIPE_SZ`/`F_SETPIPE_SZ`, `FIONREAD`, `FdTable` pipe epochs/snapshots, read/write, and `sendfile`.
-- `kernel/process` and `kernel/poll`: `Fast::dispatch` (`63`/`64`/`73`), `Fast::refresh`, `Bkl::new`/`drop`, `poll::readiness`, `EPOLLET`, `hup_after`, and `external_sources` polling.
+- `kernel/process`, `kernel/native`, and `kernel/poll`: `Fast::dispatch` (`63`/`64`/`73`), `Fast::{can_native_pipe_io,native_pipe_read,native_pipe_write}` (`try_fast_native_pipe_rpc`), `Fast::refresh`, `Bkl::new`/`drop`, `poll::readiness`, `EPOLLET`, `hup_after`, and `external_sources` polling.
 - `kernel/fuse` and `kernel/vfs`: FUSE FIFOs, `/dev/fuse` splice, and `anon_pipe_target`.
 - `kernel/unix`: `Pipe::attach_external_source` for `SCM_RIGHTS` host-pipe clipboard bridging.
 

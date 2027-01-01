@@ -366,6 +366,37 @@ impl FastPipe {
             Some(n)
         })
     }
+
+    /// Reads up to `dst.len()` bytes (`1..=PIPE_BUF`) into a host-owned buffer without the BKL,
+    /// returning the number of initialized bytes written to `dst[..n]`.
+    pub(crate) fn try_fast_read_uninit(
+        &self,
+        gate: &FastPipeGate<'_>,
+        dst: &mut [MaybeUninit<u8>],
+    ) -> Option<usize> {
+        if !(1..=PIPE_BUF).contains(&dst.len()) {
+            return None;
+        }
+        let ptr = NonNull::new(dst.as_mut_ptr().cast::<u8>())?;
+        // SAFETY: `dst` is exclusively borrowed and valid for writes of `dst.len()` bytes.
+        let page = unsafe { PipeUserPage::translated(ptr, dst.len()) };
+        self.try_fast_read(gate, page)
+    }
+
+    /// Writes `src` (`1..=PIPE_BUF` bytes) from a host-owned buffer without the BKL.
+    pub(crate) fn try_fast_write_slice(
+        &self,
+        gate: &FastPipeGate<'_>,
+        src: &[u8],
+    ) -> Option<usize> {
+        if !(1..=PIPE_BUF).contains(&src.len()) {
+            return None;
+        }
+        let ptr = NonNull::new(src.as_ptr().cast_mut())?;
+        // SAFETY: `src` is valid for reads of `src.len()` bytes; `try_fast_write` only reads it.
+        let page = unsafe { PipeUserPage::translated(ptr, src.len()) };
+        self.try_fast_write(gate, page)
+    }
 }
 
 impl Deref for Pipe {
