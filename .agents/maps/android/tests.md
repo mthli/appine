@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/tests.md` for the paired decision history (pre-split decisions D5, D8, and the test portions of D9, D12–D14, D16, D19 and D23–D32 remain in `.agents/decisions/android/native.md`).
 >
 > Verified: 2026-12-31 (full refresh: 14 claims + 2 extra spot-checks independently verified — 16 confirmed, 0 partial, 0 refuted)
+>
+> Maintained: 2027-01-01 (targeted verification only since the full mapping; latest change: `NativeExecTest#nativePhantomProcessBudgetUnderStockAndroidLimit` adapts assertions for disabled Android child-process restrictions)
 
 ## Responsibilities
 
@@ -52,7 +54,7 @@ Outside the module: runtime implementations belong to their owning `android/*` a
 - `nativePoolSaturationFallsBackCleanlyToDbtAndReclaimsSlots` (60 s timeout): checks `APPINE_NATIVE_ZYGOTE=0` direct fork+execve, saturates `APPINE_NATIVE_MAX_PROCS=2` across 4 concurrent `APPINE_NATIVE_EXEC=1 /bin/busybox sh` workers reading `/proc/self/maps` via shell built-in `IFS= read -r`, asserts 4 completions with 1..2 native helpers, verifies post-exit slot reclamation, null `Native.bklStall`, and empty `Native.takeKills`.
 - `nativeFaultIsolationUnderArtLibsigchain` (60 s timeout): executes 64 KiB-aligned static AArch64 ELFs (`T3_NULL_SEGV`, `T3_UDF_SIGILL`) under `APPINE_NATIVE_EXEC=1`, asserts `-SIGSEGV`/`-SIGILL`, zero kernel kills, null `bklStall`, intact ART GC + `StackOverflowError`, and continued native execution.
 - `nativeConcurrentForkAndTrimMemoryRecovery` (60 s timeout): runs a sleeping native FIFO waiter (`console = -1`) plus 6 waves of concurrent native `awk` and `/proc/self/maps` checks across 5 `Native.trimMemory` calls, wakes the FIFO waiter, calls `Native.trimMemory` again (dropping `ExecMemfdCache`) to verify fresh native launch, and checks null `bklStall` and empty kills.
-- `nativePhantomProcessBudgetUnderStockAndroidLimit` (120 s timeout): stresses the default Android 16-slot native cap (under stock `max_phantom_processes = 32`) with 3 waves of 24 concurrent `APPINE_NATIVE_EXEC=1 /bin/busybox sh` workers (each checking `/proc/self/maps` and running `busybox awk`), asserts all 24 complete cleanly with 1..16 native helpers per wave, verifies post-wave slot availability, null `bklStall`, and empty kills.
+- `nativePhantomProcessBudgetUnderStockAndroidLimit` (120 s timeout): stresses default Android native pool sizing with 3 waves of 24 concurrent `APPINE_NATIVE_EXEC=1 /bin/busybox sh` workers (each checking `/proc/self/maps` and running `busybox awk`), asserts all 24 complete cleanly with `1..16` native helpers per wave under stock Android 12+ restrictions or `24` native helpers when child-process monitoring is disabled (`SDK_INT < 31` or `sys`/`persist.sys.fflag.override.settings_enable_monitor_phantom_procs == "false"`), verifies post-wave slot availability, null `bklStall`, and empty kills.
 
 ### Backups, GPU, audio, and Wayland display
 

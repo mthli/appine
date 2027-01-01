@@ -1,5 +1,6 @@
 package io.github.mthli.appine
 
+import android.os.Build
 import android.system.Os
 import android.system.OsConstants
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -397,16 +398,34 @@ class NativeExecTest {
         }
     }
 
+    private fun androidPhantomKillerDisabled(): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return true
+        fun readProp(key: String): String {
+            val p = ProcessBuilder("/system/bin/getprop", key).start()
+            return try {
+                p.inputStream.bufferedReader().use { it.readText() }.trim()
+            } finally {
+                p.waitFor()
+            }
+        }
+        val sys = readProp("sys.fflag.override.settings_enable_monitor_phantom_procs")
+        val effective = sys.ifEmpty {
+            readProp("persist.sys.fflag.override.settings_enable_monitor_phantom_procs")
+        }
+        return effective.equals("false", ignoreCase = true)
+    }
+
     @Test(timeout = 120_000)
     fun nativePhantomProcessBudgetUnderStockAndroidLimit() {
         assumeTrue(Settings.isTier3Supported())
+        val unrestricted = androidPhantomKillerDisabled()
         withTempAlpineStore("native-exec-phantom-test") { store ->
             val machine = Native.start(store.path, 3, false)
             try {
-                // Stress default Android APPINE_NATIVE_MAX_PROCS=16 with 24 concurrent guest
-                // processes across 3 waves (exceeding the native pool cap while staying well under
-                // Android's stock max_phantom_processes=32) and verify zero phantom kills, zero
-                // worker failures, and full slot reclamation.
+                // Stress default Android native pool sizing with 24 concurrent guest processes
+                // across 3 waves: stock Android 12+ caps at 16 (staying safely under
+                // max_phantom_processes=32), while disabling child process restrictions lifts the
+                // default cap to 2048 so all 24 workers run natively.
                 val out = checkedShell(
                     machine,
                     """
@@ -450,10 +469,18 @@ class NativeExecTest {
                     val nativeCount = parts[2].toInt()
                     val totalCount = parts[3].toInt()
                     assertEquals("expected all 24 workers alive and clean in $w:\n$out", 24, totalCount)
-                    assertTrue(
-                        "expected 1..16 native helpers under default Android cap in $w, got $nativeCount:\n$out",
-                        nativeCount in 1..16,
-                    )
+                    if (unrestricted) {
+                        assertEquals(
+                            "expected all 24 workers native when phantom killer is disabled in $w:\n$out",
+                            24,
+                            nativeCount,
+                        )
+                    } else {
+                        assertTrue(
+                            "expected 1..16 native helpers under default Android cap in $w, got $nativeCount:\n$out",
+                            nativeCount in 1..16,
+                        )
+                    }
                 }
                 val afterMaps = checkedShell(
                     machine,

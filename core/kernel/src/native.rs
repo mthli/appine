@@ -284,10 +284,13 @@ const BOOT_CMD_GO: u32 = 3;
 const ZYGOTE_MAGIC: u32 = 0x4150_5A47;
 const ZYGOTE_CMD_SPAWN: u32 = 1;
 
-#[cfg(target_os = "android")]
-const DEFAULT_MAX_NATIVE_PROCS: usize = 16;
-#[cfg(not(target_os = "android"))]
-const DEFAULT_MAX_NATIVE_PROCS: usize = 2048;
+const UNRESTRICTED_MAX_NATIVE_PROCS: usize = 2048;
+/// Conservative steady-state native helper cap on stock Android 12+ where ActivityManager's
+/// Phantom Process Killer enforces a global `max_phantom_processes = 32` child-process ceiling.
+const ANDROID_PHANTOM_MAX_NATIVE_PROCS: usize = 16;
+/// First Android API level (Android 12) that enforces the Phantom Process Killer.
+#[cfg(any(target_os = "android", test))]
+const ANDROID_PHANTOM_KILLER_MIN_SDK: u32 = 31;
 
 /// Host Linux kernel page size (4 KiB, 16 KiB, or 64 KiB) used by the native helper.
 #[inline]
@@ -1007,8 +1010,12 @@ fn resolve_env<T>(
     )
 }
 
+fn trim_c_ascii(val: &[u8]) -> &[u8] {
+    val.strip_suffix(b"\0").unwrap_or(val).trim_ascii()
+}
+
 fn parse_mode(val: &[u8]) -> Option<NativeMode> {
-    let val = val.strip_suffix(b"\0").unwrap_or(val).trim_ascii();
+    let val = trim_c_ascii(val);
     if val == b"1"
         || val.eq_ignore_ascii_case(b"true")
         || val.eq_ignore_ascii_case(b"on")
@@ -1375,8 +1382,94 @@ pub(crate) fn should_scan_fast_svc_lib(path: Option<&[u8]>) -> bool {
 }
 
 fn parse_max_procs(val: &[u8]) -> Option<usize> {
-    let val = val.strip_suffix(b"\0").unwrap_or(val).trim_ascii();
-    std::str::from_utf8(val).ok()?.parse::<usize>().ok()
+    std::str::from_utf8(trim_c_ascii(val))
+        .ok()?
+        .parse::<usize>()
+        .ok()
+}
+
+fn parse_explicit_max_procs(val: &[u8]) -> Option<Option<usize>> {
+    parse_max_procs(val).map(Some)
+}
+
+/// Determines whether Android's Phantom Process Killer is disabled from:
+/// - `sdk_level`: parsed `ro.build.version.sdk` (`1..31` predates Phantom Process Killer),
+/// - `sys_override`: `sys.fflag.override.settings_enable_monitor_phantom_procs`,
+/// - `persist_override`: `persist.sys.fflag.override.settings_enable_monitor_phantom_procs`.
+///
+/// Mirrors AOSP `FeatureFlagUtils.isEnabled` property precedence (`sys.fflag.override.*` before
+/// `persist.sys.fflag.override.*`) and fails closed (missing, empty, or unrecognized values are
+/// treated as restricted) so stock Android 12+ stays below `max_phantom_processes = 32`.
+#[cfg(any(target_os = "android", test))]
+fn android_phantom_killer_disabled_from(
+    sdk_level: Option<u32>,
+    sys_override: Option<&[u8]>,
+    persist_override: Option<&[u8]>,
+) -> bool {
+    if sdk_level.is_some_and(|sdk| sdk > 0 && sdk < ANDROID_PHANTOM_KILLER_MIN_SDK) {
+        return true;
+    }
+    let effective = sys_override
+        .map(trim_c_ascii)
+        .filter(|v| !v.is_empty())
+        .or_else(|| persist_override.map(trim_c_ascii).filter(|v| !v.is_empty()));
+    matches!(effective, Some(v) if v.eq_ignore_ascii_case(b"false"))
+}
+
+#[cfg(target_os = "android")]
+fn read_android_sysprop(name: &CStr) -> Option<([u8; libc::PROP_VALUE_MAX as usize], usize)> {
+    let mut buf = [0u8; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: `name` is NUL-terminated and `buf` has `PROP_VALUE_MAX` bytes as required by Bionic.
+    let len = unsafe { libc::__system_property_get(name.as_ptr(), buf.as_mut_ptr().cast()) };
+    (len > 0).then(|| (buf, (len as usize).min(buf.len())))
+}
+
+#[cfg(target_os = "android")]
+fn android_sdk_level() -> Option<u32> {
+    static SDK: OnceLock<Option<u32>> = OnceLock::new();
+    *SDK.get_or_init(|| {
+        let (buf, len) = read_android_sysprop(c"ro.build.version.sdk")?;
+        std::str::from_utf8(trim_c_ascii(&buf[..len]))
+            .ok()?
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v > 0)
+    })
+}
+
+fn android_phantom_restricted() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let sdk = android_sdk_level();
+        if sdk.is_some_and(|level| level < ANDROID_PHANTOM_KILLER_MIN_SDK) {
+            return false;
+        }
+        let sys = read_android_sysprop(c"sys.fflag.override.settings_enable_monitor_phantom_procs");
+        let persist = read_android_sysprop(
+            c"persist.sys.fflag.override.settings_enable_monitor_phantom_procs",
+        );
+        !android_phantom_killer_disabled_from(
+            sdk,
+            sys.as_ref().map(|(b, l)| &b[..*l]),
+            persist.as_ref().map(|(b, l)| &b[..*l]),
+        )
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+const fn default_max_native_procs_for(android_restricted: bool) -> usize {
+    if android_restricted {
+        ANDROID_PHANTOM_MAX_NATIVE_PROCS
+    } else {
+        UNRESTRICTED_MAX_NATIVE_PROCS
+    }
+}
+
+fn default_max_native_procs() -> usize {
+    default_max_native_procs_for(android_phantom_restricted())
 }
 
 #[cfg(test)]
@@ -1385,77 +1478,86 @@ fn max_native_procs_with_host(envp: &[Vec<u8>], host_val: Option<&[u8]>) -> usiz
         envp,
         b"APPINE_NATIVE_MAX_PROCS=",
         host_val,
-        parse_max_procs,
-        DEFAULT_MAX_NATIVE_PROCS,
+        parse_explicit_max_procs,
+        None,
     )
+    .unwrap_or_else(default_max_native_procs)
 }
 
-fn max_native_procs(envp: &[Vec<u8>]) -> usize {
+fn explicit_max_native_procs(envp: &[Vec<u8>]) -> Option<usize> {
     resolve_env(
         envp,
         "APPINE_NATIVE_MAX_PROCS",
         b"APPINE_NATIVE_MAX_PROCS=",
-        parse_max_procs,
-        DEFAULT_MAX_NATIVE_PROCS,
+        parse_explicit_max_procs,
+        None,
     )
 }
 
 /// Race-free reservation of one active native helper slot against `APPINE_NATIVE_MAX_PROCS`.
 /// Dropping without calling `commit()` automatically releases the slot.
 pub(crate) struct ProcReservation {
-    cap: usize,
+    /// Explicit `APPINE_NATIVE_MAX_PROCS` override if set; `None` tracks
+    /// [`default_max_native_procs`] dynamically across subsequent `fork()` calls.
+    explicit_cap: Option<usize>,
     committed: bool,
 }
 
-/// Hard ceiling on transient `fork()` burst slots on Android when `cap <= 26`, keeping total
-/// child OS processes (helpers + `--zygote` + `logcat`) safely below stock Android's
+/// Hard ceiling on transient `fork()` burst slots on stock Android 12+ when `cap <= 26`, keeping
+/// total child OS processes (helpers + `--zygote` + `logcat`) safely below stock Android's
 /// `max_phantom_processes = 32`.
-#[cfg(target_os = "android")]
 const ANDROID_FORK_BURST_CEILING: usize = 26;
 
 /// Returns the transient `ACTIVE_PROCS` limit used by `execute_fork` so an already-native process
 /// can still `fork()` (e.g. `fork+execve` where the child drops back to DBT at `execve`) even when
 /// `ACTIVE_PROCS` has reached the steady-state `execve` admission cap `cap`.
-fn fork_burst_cap(cap: usize) -> usize {
+fn fork_burst_cap_with_ceiling(cap: usize, android_restricted: bool) -> usize {
     if cap == 0 {
         return 0;
     }
     let burst = cap.saturating_add(cap.clamp(4, 10));
-    #[cfg(target_os = "android")]
-    if cap <= ANDROID_FORK_BURST_CEILING {
+    if android_restricted && cap <= ANDROID_FORK_BURST_CEILING {
         return burst.min(ANDROID_FORK_BURST_CEILING);
     }
     burst
 }
 
+#[cfg(test)]
+fn fork_burst_cap(cap: usize) -> usize {
+    fork_burst_cap_with_ceiling(cap, android_phantom_restricted())
+}
+
 impl ProcReservation {
-    fn try_acquire(cap: usize) -> Option<Self> {
-        Self::try_acquire_with_limit(cap, cap)
+    fn try_acquire(explicit_cap: Option<usize>) -> Option<Self> {
+        let limit = explicit_cap.unwrap_or_else(default_max_native_procs);
+        Self::try_acquire_with_limit(explicit_cap, limit)
     }
 
     /// Acquires a helper slot for `execute_fork` (runs strictly off-BKL): allows transient burst
-    /// headroom above `cap` via [`fork_burst_cap`] and waits briefly if burst slots are momentarily
-    /// saturated by concurrent `fork+execve` children transitioning back to DBT.
-    fn try_acquire_for_fork(cap: usize) -> Option<Self> {
-        let limit = fork_burst_cap(cap);
-        if let Some(r) = Self::try_acquire_with_limit(cap, limit) {
+    /// headroom above `cap` via [`fork_burst_cap_with_ceiling`] and waits briefly if burst slots
+    /// are momentarily saturated by concurrent `fork+execve` children transitioning back to DBT.
+    fn try_acquire_for_fork(explicit_cap: Option<usize>) -> Option<Self> {
+        let restricted = android_phantom_restricted();
+        let cap = explicit_cap.unwrap_or_else(|| default_max_native_procs_for(restricted));
+        let limit = fork_burst_cap_with_ceiling(cap, restricted);
+        if let Some(r) = Self::try_acquire_with_limit(explicit_cap, limit) {
             return Some(r);
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         while std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
-            if let Some(r) = Self::try_acquire_with_limit(cap, limit) {
+            if let Some(r) = Self::try_acquire_with_limit(explicit_cap, limit) {
                 return Some(r);
             }
         }
         None
     }
 
-    fn try_acquire_with_limit(cap: usize, limit: usize) -> Option<Self> {
+    fn try_acquire_with_limit(explicit_cap: Option<usize>, limit: usize) -> Option<Self> {
         if limit == 0 {
             ACTIVE_PROCS.fetch_add(1, Ordering::AcqRel);
             return Some(Self {
-                cap,
+                explicit_cap,
                 committed: false,
             });
         }
@@ -1472,7 +1574,7 @@ impl ProcReservation {
             ) {
                 Ok(_) => {
                     return Some(Self {
-                        cap,
+                        explicit_cap,
                         committed: false,
                     });
                 }
@@ -1481,8 +1583,8 @@ impl ProcReservation {
         }
     }
 
-    fn cap(&self) -> usize {
-        self.cap
+    fn explicit_cap(&self) -> Option<usize> {
+        self.explicit_cap
     }
 
     fn commit(mut self) {
@@ -1624,8 +1726,9 @@ pub(crate) fn reserve_for_exec(
     {
         return None;
     }
-    let cap = max_native_procs(envp);
-    let Some(reservation) = ProcReservation::try_acquire(cap) else {
+    let explicit_cap = explicit_max_native_procs(envp);
+    let Some(reservation) = ProcReservation::try_acquire(explicit_cap) else {
+        let cap = explicit_cap.unwrap_or_else(default_max_native_procs);
         crate::debug::log(format_args!(
             "native_exec: active cap ({cap}) reached; falling back to DBT"
         ));
@@ -2660,7 +2763,7 @@ pub(crate) struct NativeProc {
     /// Optional race-free `pidfd` (created atomically via `CLONE_PIDFD` in Zygote) so liveness
     /// checks and `SIGKILL` on teardown can never target a reused host PID.
     pidfd: Option<OwnedFd>,
-    max_procs: usize,
+    explicit_max_procs: Option<usize>,
     reaped: AtomicBool,
     slot_released: AtomicBool,
     clean_exit: AtomicBool,
@@ -2699,7 +2802,7 @@ impl NativeProc {
         ctrl: OwnedFd,
         reservation: ProcReservation,
     ) -> Arc<Self> {
-        let max_procs = reservation.cap();
+        let explicit_max_procs = reservation.explicit_cap();
         reservation.commit();
         let mut slots = [false; NATIVE_MAX_SLOTS];
         slots[0] = true;
@@ -2708,7 +2811,7 @@ impl NativeProc {
             live_host_tid: Arc::new(AtomicI32::new(host_pid)),
             direct_child,
             pidfd,
-            max_procs,
+            explicit_max_procs,
             reaped: AtomicBool::new(false),
             slot_released: AtomicBool::new(false),
             clean_exit: AtomicBool::new(false),
@@ -3848,7 +3951,8 @@ pub(crate) fn execute_fork(
     proc: &Arc<NativeProc>,
     slot_idx: usize,
 ) -> Result<(Arc<NativeProc>, i32, ForkFlightGuard), Errno> {
-    let reservation = ProcReservation::try_acquire_for_fork(proc.max_procs).ok_or(Errno::EAGAIN)?;
+    let reservation =
+        ProcReservation::try_acquire_for_fork(proc.explicit_max_procs).ok_or(Errno::EAGAIN)?;
     let child_shm = ShmMapping::create()?;
     let (child_host_ctrl, child_guest_ctrl) = create_ctrl_socketpair()?;
 
@@ -7747,11 +7851,11 @@ mod tests {
 
     #[test]
     fn max_native_procs_parsing() {
-        // Max procs default is platform-specific (16 on Android, 256 on Linux), 0 means unlimited,
-        // last-entry-wins, strips trailing NUL.
+        // Max procs default is platform-specific (16 on stock Android 12+, 2048 when unrestricted
+        // or on non-Android Linux), 0 means unlimited, last-entry-wins, strips trailing NUL.
         assert_eq!(
             max_native_procs_with_host(&[], None),
-            DEFAULT_MAX_NATIVE_PROCS
+            default_max_native_procs()
         );
         assert_eq!(
             max_native_procs_with_host(&[b"APPINE_NATIVE_MAX_PROCS=8".to_vec()], None),
@@ -7779,21 +7883,73 @@ mod tests {
     }
 
     #[test]
+    fn android_phantom_killer_detection_and_default_cap() {
+        let cap_for = |sdk, sys, persist| {
+            default_max_native_procs_for(!android_phantom_killer_disabled_from(sdk, sys, persist))
+        };
+        // Android 11 (API 30) predates Phantom Process Killer.
+        assert!(android_phantom_killer_disabled_from(Some(30), None, None));
+        assert_eq!(cap_for(Some(30), None, None), UNRESTRICTED_MAX_NATIVE_PROCS);
+        // Invalid/zero or missing SDK fails closed on stock properties.
+        assert!(!android_phantom_killer_disabled_from(Some(0), None, None));
+        assert!(!android_phantom_killer_disabled_from(None, None, None));
+        // Stock Android 12+ (API 31..37): empty or "true" stays capped at 16.
+        assert_eq!(
+            cap_for(Some(31), None, None),
+            ANDROID_PHANTOM_MAX_NATIVE_PROCS
+        );
+        assert_eq!(
+            cap_for(Some(37), None, Some(b"true")),
+            ANDROID_PHANTOM_MAX_NATIVE_PROCS
+        );
+        assert_eq!(
+            cap_for(Some(37), None, Some(b"0")),
+            ANDROID_PHANTOM_MAX_NATIVE_PROCS
+        );
+        // Developer Options "Disable child process restrictions" writes persist=false.
+        assert_eq!(
+            cap_for(Some(37), None, Some(b"false")),
+            UNRESTRICTED_MAX_NATIVE_PROCS
+        );
+        assert_eq!(
+            cap_for(Some(34), Some(b"  "), Some(b"FALSE\0")),
+            UNRESTRICTED_MAX_NATIVE_PROCS
+        );
+        // Transient sys.fflag.override takes precedence over persist.sys.fflag.override.
+        assert_eq!(
+            cap_for(Some(37), Some(b"true"), Some(b"false")),
+            ANDROID_PHANTOM_MAX_NATIVE_PROCS
+        );
+        assert_eq!(
+            cap_for(Some(37), Some(b"false"), Some(b"true")),
+            UNRESTRICTED_MAX_NATIVE_PROCS
+        );
+        // Burst ceiling only clamps when Android phantom restrictions are active.
+        assert_eq!(fork_burst_cap_with_ceiling(16, true), 26);
+        assert_eq!(fork_burst_cap_with_ceiling(20, true), 26);
+        assert_eq!(fork_burst_cap_with_ceiling(20, false), 30);
+        assert_eq!(
+            fork_burst_cap_with_ceiling(UNRESTRICTED_MAX_NATIVE_PROCS, false),
+            UNRESTRICTED_MAX_NATIVE_PROCS + 10
+        );
+    }
+
+    #[test]
     fn proc_reservation_enforces_cap_and_releases_on_drop() {
         let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
         let base = ACTIVE_PROCS.load(Ordering::Acquire);
         let cap = base + 2;
-        let r1 = ProcReservation::try_acquire(cap).expect("slot 1");
-        let r2 = ProcReservation::try_acquire(cap).expect("slot 2");
+        let r1 = ProcReservation::try_acquire(Some(cap)).expect("slot 1");
+        let r2 = ProcReservation::try_acquire(Some(cap)).expect("slot 2");
         assert!(
-            ProcReservation::try_acquire(cap).is_none(),
+            ProcReservation::try_acquire(Some(cap)).is_none(),
             "3rd acquisition must gracefully fall back to DBT when cap reached"
         );
         // Unlimited cap=0 still succeeds
-        let r_unlim = ProcReservation::try_acquire(0).expect("unlimited");
+        let r_unlim = ProcReservation::try_acquire(Some(0)).expect("unlimited");
         drop(r_unlim);
         drop(r1);
-        let r3 = ProcReservation::try_acquire(cap).expect("slot freed after drop");
+        let r3 = ProcReservation::try_acquire(Some(cap)).expect("slot freed after drop");
         drop(r2);
         drop(r3);
         assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base);
@@ -7810,7 +7966,7 @@ mod tests {
         // `new_with_reservation` must preserve `SLOT_REQ_READY` on slot 0.
         shm.slot(0).state().store(SLOT_REQ_READY, Ordering::Release);
         let pair = create_ctrl_socketpair().unwrap();
-        let res = ProcReservation::try_acquire(0).unwrap();
+        let res = ProcReservation::try_acquire(Some(0)).unwrap();
         let proc = NativeProc::new_with_reservation(0, false, None, shm, pair.0, res);
         assert_eq!(
             proc.shm.slot(0).state().load(Ordering::Acquire),
@@ -8370,7 +8526,7 @@ VmFlags: rd wr mr mw me ac\n";
     fn make_test_proc(host_pid: i32) -> (Arc<NativeProc>, OwnedFd) {
         let shm = ShmMapping::create().unwrap();
         let (hctrl, gctrl) = create_ctrl_socketpair().unwrap();
-        let res = ProcReservation::try_acquire(0).unwrap();
+        let res = ProcReservation::try_acquire(Some(0)).unwrap();
         let proc = NativeProc::new_with_reservation(host_pid, false, None, shm, hctrl, res);
         (proc, gctrl)
     }
@@ -8877,7 +9033,7 @@ VmFlags: rd wr mr mw me ac\n";
             recv_ctrl_exact(hctrl.as_raw_fd(), &mut b).unwrap();
             assert_eq!(b[0], 0x5A);
 
-            let res = ProcReservation::try_acquire(0).unwrap();
+            let res = ProcReservation::try_acquire(Some(0)).unwrap();
             let proc = NativeProc::new_with_reservation(cpid, false, pidfd, shm, hctrl, res);
             assert!(!helper_exited(&proc));
             child_pids.push(cpid);
@@ -10334,14 +10490,14 @@ SwapPss:            2048 kB\n";
         assert!(fork_burst_cap(2) >= 6);
         assert!(fork_burst_cap(16) <= 26);
 
-        let r1 = ProcReservation::try_acquire(cap).expect("slot 1");
-        let r2 = ProcReservation::try_acquire(cap).expect("slot 2");
+        let r1 = ProcReservation::try_acquire(Some(cap)).expect("slot 1");
+        let r2 = ProcReservation::try_acquire(Some(cap)).expect("slot 2");
         // Steady-state exec admission is now saturated.
-        assert!(ProcReservation::try_acquire(cap).is_none());
+        assert!(ProcReservation::try_acquire(Some(cap)).is_none());
         // An already-native process calling fork() still gets a transient burst slot while
-        // preserving the child's soft cap (`cap`).
-        let rf = ProcReservation::try_acquire_for_fork(cap).expect("fork burst slot");
-        assert_eq!(rf.cap(), cap);
+        // preserving the child's explicit cap (`Some(cap)`).
+        let rf = ProcReservation::try_acquire_for_fork(Some(cap)).expect("fork burst slot");
+        assert_eq!(rf.explicit_cap(), Some(cap));
         assert_eq!(ACTIVE_PROCS.load(Ordering::Acquire), base + 3);
         drop(rf);
         drop(r2);
