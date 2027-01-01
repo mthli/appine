@@ -5701,6 +5701,423 @@ int main(void) {
 }
 
 #[test]
+fn tier3_t9_zygote_seccomp_pipelined_boot_and_fd_hygiene() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping tier3_t9_zygote_seccomp_pipelined_boot_and_fd_hygiene: no C compiler");
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_t9.so");
+    let (_, guest_src_base) = output("tier3_t9_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_t9_bin");
+    let (_, store_dir) = output("tier3_t9_store");
+    let (_, empty_dir) = output("tier3_t9_empty");
+    let (_, tar_base) = output("tier3_t9_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+#define SYS_read          63
+#define SYS_write         64
+#define SYS_exit_group    94
+#define SYS_clock_gettime 113
+#define SYS_getpid        172
+#define SYS_getuid        174
+#define SYS_getgid        176
+#define SYS_munmap        215
+#define SYS_clone         220
+#define SYS_execve        221
+#define SYS_mmap          222
+#define SYS_wait4         260
+
+#define PROT_READ         1
+#define PROT_WRITE        2
+#define PROT_EXEC         4
+#define MAP_PRIVATE       0x02
+#define MAP_ANONYMOUS     0x20
+#define SIGCHLD           17
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                     : "memory", "cc");
+    return x0;
+}
+
+static void write_str(const char *s) {
+    long n = 0;
+    while (s[n]) n++;
+    sc6(SYS_write, 1, (long)s, n, 0, 0, 0);
+}
+
+__attribute__((noreturn)) static void die(const char *msg, int code) {
+    write_str(msg);
+    sc6(SYS_exit_group, code, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static int streq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static void flush_icache(void *addr, unsigned long len) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uint64_t dline = 4ULL << ((ctr >> 16) & 0xf);
+    uint64_t iline = 4ULL << (ctr & 0xf);
+    uint64_t start = (uint64_t)(uintptr_t)addr;
+    uint64_t end = start + len;
+    for (uint64_t p = start & ~(dline - 1ULL); p < end; p += dline) {
+        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uint64_t p = start & ~(iline - 1ULL); p < end; p += iline) {
+        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb ish\nisb" ::: "memory");
+}
+
+/* Executes a raw unpatched `svc #0` from a freshly mmapped RWX page (< 256 GiB) so Fast-SVC
+ * cannot rewrite it; only an actively enforced seccomp-bpf filter intercepts it and returns the
+ * virtual guest PID rather than the host helper PID. */
+static void verify_seccomp_rwx_svc(long expected_pid) {
+    long page = sc6(SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page < 0 || (uint64_t)page >= 0x4000000000ULL) {
+        die("FAIL_RWX_MMAP\n", 10);
+    }
+    uint32_t *code = (uint32_t *)(uintptr_t)page;
+    code[0] = 0xd2801588u; /* movz x8, #172 (SYS_getpid) */
+    code[1] = 0xd4000001u; /* svc #0 */
+    code[2] = 0xd65f03c0u; /* ret */
+    flush_icache(code, 12);
+    long (*fn)(void) = (long (*)(void))(uintptr_t)page;
+    long got = fn();
+    sc6(SYS_munmap, page, 4096, 0, 0, 0, 0);
+    if (got != expected_pid) {
+        die("FAIL_SECCOMP_RWX_PID\n", 11);
+    }
+}
+
+static long spawn_worker(const char *self, char *const envp[]) {
+    long pid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid < 0) die("FAIL_FORK\n", 20);
+    if (pid == 0) {
+        char *argv_w[3] = { (char *)self, (char *)"worker", (char *)0 };
+        sc6(SYS_execve, (long)self, (long)argv_w, (long)envp, 0, 0, 0);
+        sc6(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+    }
+    return pid;
+}
+
+static void wait_ok(long pid, const char *tag) {
+    int st = 0;
+    long w = sc6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0);
+    if (w != pid || (st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0) {
+        write_str(tag);
+        sc6(SYS_exit_group, 30, 0, 0, 0, 0, 0);
+    }
+}
+
+static char g_big_env[24576];
+
+void _start_c(uint64_t *sp) {
+    /* First syscalls verify pre-populated SHM ID cache works immediately on pipelined boot. */
+    long pid = sc6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    long uid = sc6(SYS_getuid, 0, 0, 0, 0, 0, 0);
+    long gid = sc6(SYS_getgid, 0, 0, 0, 0, 0, 0);
+    if (pid <= 0 || uid < 0 || gid < 0) die("FAIL_INIT_IDS\n", 1);
+
+    uint64_t argc = sp[0];
+    char **argv = (char **)(sp + 1);
+    const char *self = (argc > 0 && argv[0]) ? argv[0] : "/t9_guest";
+    const char *mode = (argc > 1 && argv[1]) ? argv[1] : "suite";
+
+    verify_seccomp_rwx_svc(pid);
+
+    if (streq(mode, "hold")) {
+        write_str("READY\n");
+        char b = 0;
+        sc6(SYS_read, 0, (long)&b, 1, 0, 0, 0);
+        sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+
+    if (streq(mode, "worker")) {
+        uint64_t ts[2] = { 0, 0 };
+        if (sc6(SYS_clock_gettime, 1, (long)ts, 0, 0, 0, 0) != 0) {
+            die("FAIL_WORKER_CLOCK\n", 12);
+        }
+        sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+
+    /* 1. Parallel burst of 4 pipelined execve workers sharing ZYGOTE_PREMAP_CACHE. */
+    char *env_fast[2] = { (char *)"APPINE_NATIVE_EXEC=1", (char *)0 };
+    long pids[4];
+    for (int i = 0; i < 4; i++) {
+        pids[i] = spawn_worker(self, env_fast);
+    }
+    for (int i = 0; i < 4; i++) {
+        wait_ok(pids[i], "FAIL_PARALLEL_WORKER\n");
+    }
+    write_str("OK_PARALLEL_PIPELINE\n");
+
+    /* 2. Pipelined large-stack (> 8 KiB) execve worker (vm_write fallback). */
+    g_big_env[0] = 'B'; g_big_env[1] = 'I'; g_big_env[2] = 'G'; g_big_env[3] = '=';
+    for (int i = 4; i < (int)sizeof(g_big_env) - 1; i++) g_big_env[i] = 'X';
+    g_big_env[sizeof(g_big_env) - 1] = '\0';
+    char *env_big[3] = { (char *)"APPINE_NATIVE_EXEC=1", g_big_env, (char *)0 };
+    wait_ok(spawn_worker(self, env_big), "FAIL_LARGE_STACK_WORKER\n");
+    write_str("OK_LARGE_STACK_PIPELINE\n");
+
+    /* 3. Pipelined APPINE_NATIVE_FAST_SVC=0 worker (unpatched [vdso] override). */
+    char *env_nofast[3] = {
+        (char *)"APPINE_NATIVE_EXEC=1",
+        (char *)"APPINE_NATIVE_FAST_SVC=0",
+        (char *)0,
+    };
+    wait_ok(spawn_worker(self, env_nofast), "FAIL_NOFAST_WORKER\n");
+    write_str("OK_NOFAST_OVERRIDE\n");
+
+    sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+}
+
+__asm__(
+    ".global _start\n"
+    "_start:\n"
+    "  mov x0, sp\n"
+    "  b _start_c\n"
+);
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    let cc_status = Command::new(&cc)
+        .args([
+            "-O2",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-fno-stack-protector",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wl,--build-id=none",
+            "-o",
+        ])
+        .arg(&guest_bin_path)
+        .arg(&guest_src_path)
+        .status()
+        .expect("compile t9 guest");
+    assert!(cc_status.success(), "t9 guest compile failed");
+
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::copy(&guest_bin_path, empty_dir.join("t9_guest")).unwrap();
+    let tar_status = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&empty_dir)
+        .arg(".")
+        .status()
+        .expect("tar");
+    assert!(tar_status.success());
+
+    let import = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs", store_dir.to_str().unwrap(), "--import"])
+        .arg(&tar_path)
+        .output()
+        .expect("import store");
+    assert!(import.status.success(), "import: {}", stderr(&import));
+
+    // A. Inspect live host `/proc/<pid>/{status,fd}` for both `--zygote` and its forked child:
+    //    verifies T9-1 (seccomp-bpf pre-installed once in `--zygote`, `Seccomp_filters: 1` on
+    //    both Zygote and child) and T9-3 (no leaked fds >= 5 in Zygote children).
+    {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args([
+                "--tier",
+                "3",
+                "--rootfs",
+                store_dir.to_str().unwrap(),
+                "--native-guest",
+                helper_path.to_str().unwrap(),
+                "--",
+                "/t9_guest",
+                "hold",
+            ])
+            .env("APPINE_NATIVE_EXEC", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hold guest");
+        let appine_pid = child.id() as i32;
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let mut ready = [0u8; 6];
+        stdout_pipe
+            .read_exact(&mut ready)
+            .expect("read READY from hold guest");
+        assert_eq!(&ready, b"READY\n");
+
+        let read_status_field = |pid: i32, key: &str| -> Option<String> {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            text.lines()
+                .find_map(|line| line.strip_prefix(key).map(|rest| rest.trim().to_string()))
+        };
+
+        let helper_name = helper_path.file_name().unwrap().to_str().unwrap();
+        let mut zygote_pid = None;
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            if read_status_field(pid, "PPid:").as_deref() != Some(&appine_pid.to_string()) {
+                continue;
+            }
+            let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                continue;
+            };
+            let cmd_s = String::from_utf8_lossy(&cmd);
+            if cmd_s.contains(helper_name) && cmd_s.contains("--zygote") {
+                zygote_pid = Some(pid);
+                break;
+            }
+        }
+        let zpid = zygote_pid.expect("expected live --zygote helper under appine-run");
+        let appine_filters =
+            read_status_field(appine_pid, "Seccomp_filters:").and_then(|s| s.parse::<u32>().ok());
+        assert_eq!(
+            read_status_field(zpid, "Seccomp:").as_deref(),
+            Some("2"),
+            "--zygote must pre-install seccomp filter mode"
+        );
+        assert_eq!(
+            read_status_field(zpid, "NoNewPrivs:").as_deref(),
+            Some("1"),
+            "--zygote must set NoNewPrivs once"
+        );
+        let z_filters =
+            read_status_field(zpid, "Seccomp_filters:").and_then(|s| s.parse::<u32>().ok());
+        if let (Some(af), Some(zf)) = (appine_filters, z_filters) {
+            assert_eq!(
+                zf,
+                af + 1,
+                "--zygote must stack exactly 1 seccomp filter above appine-run"
+            );
+        }
+
+        let mut helper_child_pid = None;
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            if read_status_field(pid, "PPid:").as_deref() == Some(&zpid.to_string()) {
+                helper_child_pid = Some(pid);
+                break;
+            }
+        }
+        let hpid = helper_child_pid.expect("expected live Zygote-spawned helper child");
+        assert_eq!(
+            read_status_field(hpid, "Seccomp:").as_deref(),
+            Some("2"),
+            "Zygote child must inherit seccomp filter mode"
+        );
+        assert_eq!(
+            read_status_field(hpid, "NoNewPrivs:").as_deref(),
+            Some("1"),
+            "Zygote child must inherit NoNewPrivs"
+        );
+        if let (Some(zf), Some(hf)) = (
+            z_filters,
+            read_status_field(hpid, "Seccomp_filters:").and_then(|s| s.parse::<u32>().ok()),
+        ) {
+            assert_eq!(
+                hf, zf,
+                "Zygote child must inherit --zygote's seccomp filter without stacking another"
+            );
+        }
+
+        let mut open_fds: Vec<u32> = std::fs::read_dir(format!("/proc/{hpid}/fd"))
+            .expect("read helper /proc/pid/fd")
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+            .collect();
+        open_fds.sort_unstable();
+        assert!(
+            open_fds.iter().all(|&fd| fd <= 4),
+            "Zygote child leaked unexpected host fds >= 5: {open_fds:?}"
+        );
+
+        drop(child.stdin.take());
+        let out = child.wait_with_output().expect("wait hold guest");
+        assert!(
+            out.status.success(),
+            "hold guest failed: status={:?}\nstderr:\n{}",
+            out.status,
+            stderr(&out)
+        );
+    }
+
+    // B. Run the full suite under both prewarmed pipelined `--zygote` and direct-spawn fallback.
+    for (label, zygote_val) in [("zygote_pipelined", "1"), ("direct_fallback", "0")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args([
+                "--tier",
+                "3",
+                "--rootfs",
+                store_dir.to_str().unwrap(),
+                "--native-guest",
+                helper_path.to_str().unwrap(),
+                "--",
+                "/t9_guest",
+                "suite",
+            ])
+            .env("APPINE_NATIVE_EXEC", "1")
+            .env("APPINE_NATIVE_ZYGOTE", zygote_val)
+            .output()
+            .expect("run t9 suite");
+        let out_s = stdout(&out);
+        let err_s = stderr(&out);
+        assert!(
+            out.status.success()
+                && out_s.contains("OK_PARALLEL_PIPELINE")
+                && out_s.contains("OK_LARGE_STACK_PIPELINE")
+                && out_s.contains("OK_NOFAST_OVERRIDE"),
+            "tier3_t9 ({label}) failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+            out.status
+        );
+    }
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");

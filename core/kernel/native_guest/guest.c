@@ -2653,8 +2653,10 @@ static long handle_act_clone_thread(const struct GuestStartRegs *regs,
 }
 
 /* Moves shm_fd -> NATIVE_FD_SHM (3) and ctrl_fd -> NATIVE_FD_CTRL (4) without clobbering on
- * collision, then closes all inherited fds >= 5. */
-static void install_helper_fds(int shm_fd, int ctrl_fd, int fail_code) {
+ * collision. When `close_extra_fds != 0`, also closes any inherited fds >= 5 (needed after
+ * guest fork() in case another thread held transient fds, skipped in single-threaded --zygote
+ * children because guest_helper_main already closed fds >= 5 and zygote_loop holds none). */
+static void install_helper_fds(int shm_fd, int ctrl_fd, int close_extra_fds, int fail_code) {
     int tmp_ctrl = ctrl_fd;
     if (tmp_ctrl == NATIVE_FD_SHM) {
         int spare = (shm_fd == 10) ? 11 : 10;
@@ -2674,7 +2676,9 @@ static void install_helper_fds(int shm_fd, int ctrl_fd, int fail_code) {
         }
         sc1(SYS_close, tmp_ctrl);
     }
-    close_fds_from(5u);
+    if (close_extra_fds) {
+        close_fds_from(5u);
+    }
 }
 
 static inline void clear_slot_inline_io(struct NativeSlot *slot) {
@@ -2702,7 +2706,7 @@ static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
     g_shm = (struct NativeShm *)0;
     sc2(SYS_munmap, (long)old_shm, (long)page_up(sizeof(struct NativeShm)));
 
-    install_helper_fds(child_shm_fd, child_ctrl_fd, 125);
+    install_helper_fds(child_shm_fd, child_ctrl_fd, 1, 125);
 
     long m = sc6(SYS_mmap, 0, (long)page_up(sizeof(struct NativeShm)),
                  PROT_READ | PROT_WRITE, MAP_SHARED, NATIVE_FD_SHM, 0);
@@ -5427,7 +5431,9 @@ static int32_t boot_map_stack(const struct BootMsg *m) {
     } else {
         /* Large stack fallback: ACK so host can vm_write before sending BOOT_CMD_GO. */
         int32_t ok = 0;
-        send_ctrl(&ok, sizeof(ok));
+        if (send_ctrl(&ok, sizeof(ok)) != (long)sizeof(ok)) {
+            host_exit_group(123);
+        }
     }
     return 0;
 }
@@ -5817,16 +5823,17 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
     g_shm->slots[0].guest_tid = guest_tid;
     __atomic_store_n(&g_shm->slots[0].state, SLOT_IDLE, __ATOMIC_RELEASE);
 
+    int32_t go_st = 0;
     if (!g_zygote_prewarmed) {
         install_signal_handlers();
+        long sec_rc = install_seccomp_ip_filter();
+        if (sec_rc < 0) {
+            boot_fail((int32_t)sec_rc, 126);
+        }
     }
-
-    long sec_rc = install_seccomp_ip_filter();
-    int32_t go_st = (int32_t)sec_rc;
-    if (sec_rc < 0) {
-        boot_fail(go_st, 126);
+    if (send_ctrl(&go_st, sizeof(go_st)) != (long)sizeof(go_st)) {
+        host_exit_group(126);
     }
-    send_ctrl(&go_st, sizeof(go_st));
 
     /* Jump into guest ARM64 code natively! */
     enter_guest_initial(entry, guest_sp);
@@ -5840,8 +5847,9 @@ static __attribute__((noreturn)) void zygote_loop(uint64_t hwcap, uint64_t hwcap
     sc1(SYS_close, NATIVE_FD_SHM);
     sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
 
-    /* Pre-map SIGRET_STUB_VA, slot 0's 256 KiB altstack, and signal handlers once so every
-     * forked helper inherits them via copy-on-write with zero syscalls or I-cache flushes.
+    /* Pre-map SIGRET_STUB_VA, slot 0's 256 KiB altstack, signal handlers, and the IP-filtered
+     * seccomp-bpf program once so every forked helper inherits them via copy-on-write / kernel
+     * refcounting with zero per-exec BPF validation, syscalls, or I-cache flushes.
      * install_signal_handlers() also clears any linker64 signal mask and sets SIGCHLD=SA_NOCLDWAIT. */
     if (map_sigret_stub() != 0) {
         host_exit_group(125);
@@ -5852,6 +5860,9 @@ static __attribute__((noreturn)) void zygote_loop(uint64_t hwcap, uint64_t hwcap
     }
     register_altstack(t0);
     install_signal_handlers();
+    if (install_seccomp_ip_filter() < 0) {
+        host_exit_group(126);
+    }
     g_zygote_prewarmed = 1u;
 
     for (;;) {
@@ -5909,8 +5920,9 @@ static __attribute__((noreturn)) void zygote_loop(uint64_t hwcap, uint64_t hwcap
             fpid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
         }
         if (fpid == 0) {
-            /* Move shm_fd -> 3 and ctrl_fd -> 4 safely (replacing inherited zygote fd 4). */
-            install_helper_fds(shm_fd, ctrl_fd, 126);
+            /* Move shm_fd -> 3 and ctrl_fd -> 4 safely (replacing inherited zygote fd 4).
+             * Single-threaded --zygote holds no fds >= 5, so skip redundant close_fds_from(5). */
+            install_helper_fds(shm_fd, ctrl_fd, 0, 126);
             guest_bootstrap_and_run(hwcap, hwcap2, host_vdso, expected_ppid,
                                     g_zygote_vdso_premapped);
         }
