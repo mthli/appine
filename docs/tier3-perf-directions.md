@@ -1,9 +1,9 @@
 # Tier 3 Native Execution Performance Optimization Directions
 
 > **Date**: 2027-01-02
-> **Baseline / Revision**: `develop` (post-`d70311c8`, following Tier 3 Gate 1–6 completion in `docs/tier3-native-exec-readiness.md`, two-tier `classify_auto_exec` routing, and completed Phase 1–5 optimizations T1–T10 incl. T6-b)
-> **Scope**: Concrete performance headroom in Appine's Tier 3 ARM64 native execution backend (`kernel/native`), covering completed Phase 1–5 work (T1–T10, including T6-b multi-threaded direct host-vDSO dispatch) across short-lived process startup, `fork()`, guest `[vdso]` clocks, and high-frequency syscall/RPC paths without compromising `seccomp-bpf` isolation, Android SELinux compatibility, or `auto` routing discipline
-> **Key references**: `docs/proot-benchmark.md`, `docs/tier3-native-exec-readiness.md`, `core/kernel/src/native.rs`, `core/kernel/src/syscall/{fast,fs,proc}.rs`, `core/kernel/native_guest/{guest.c,guest_asm.S,protocol.h}`, and `.agents/{maps,decisions}/kernel/native.md`
+> **Baseline / Revision**: `develop` (post-`1553630a`, following Tier 3 Gate 1–6 completion in `docs/tier3-native-exec-readiness.md`, two-tier `classify_auto_exec` routing, and completed Phase 1–5 optimizations T1–T10 incl. T6-b)
+> **Scope**: Concrete performance headroom in Appine's Tier 3 ARM64 native execution backend (`kernel/native`), covering completed Phase 1–5 work (T1–T10, including T6-b multi-threaded direct host-vDSO dispatch) and post-Phase-5 Track IV directions (T11–T14) across regular-file I/O concurrency, `openat`/`close` overhead, inline SHM transfer windows, and background `--zygote` pre-forking without compromising `seccomp-bpf` isolation, Android SELinux compatibility, or `auto` routing discipline
+> **Key references**: `docs/proot-benchmark.md`, `docs/tier3-native-exec-readiness.md`, `core/kernel/src/{native,fd,kernel}.rs`, `core/kernel/src/syscall/{fast,fs,proc}.rs`, `core/kernel/src/vfs/store.rs`, `core/kernel/native_guest/{guest.c,guest_asm.S,protocol.h}`, and `.agents/{maps,decisions}/kernel/native.md`
 
 ---
 
@@ -47,6 +47,10 @@ Adding `git` to `ALWAYS_DBT_EXACT` in `core/kernel/src/native.rs` would save onl
 | **T8** *(Completed)* | Optimize native `fork()` path & SHM reuse zeroing (`sys-fork-cow`) | Extra `RPC_FORK_DONE ↔ ACT_RESUME` round-trip + child BKL re-acquisition on plain `fork()`, full 9.7 KiB `NativeSlot` zeroing in `reset_for_reuse`, and full 128-slot/`g_tid_hint` walks in ST `fork_child_reinit` *(done: zero-handshake `FORK_OPT_FAST_RESUME`, 87% smaller `1,280 B` slot zeroing + O(1) `lseek(SEEK_DATA)` tail check, ST `fork_child_reinit`; `sys-fork-cow` `28.4–32.2 ms` / `t3-all` `28.8 ms` — remaining ~290 µs/fork floor is fixed Tier 1 `do_clone`/exit + OS `clone`/exit + futex/SHM `mmap`)* | `core/kernel/src/{native.rs,syscall/proc.rs}`, `core/kernel/native_guest/{guest.c,protocol.h}` | `sys-fork-cow`, fork-heavy shells/services, `SHM_POOL` reuse | **Med–High / Low–Med** |
 | **T9** *(Completed)* | Pre-install `seccomp-bpf` once in `--zygote` & pipeline `BootBatch` before `ZygoteReq` | Per-exec `PR_SET_NO_NEW_PRIVS` + `SYS_seccomp` BPF load/verify, 2 serial startup IPC round-trips (`ZygoteReq`/`Resp` then `BootBatch`/`go_st`), duplicate `fstat`, and redundant `close_fds_from(5)` *(done: `sys-spawn` `t3-all` `109.6 ms (4.11×)` → **`94.0 ms (3.65×)`**, `-14.2%`; `sh-spawn-100` `t3-all` `80.7 ms` → **`69.7 ms`**, `-13.6%`; `sh-pipe-50` `t3-all` `81.7 ms` → **`73.6 ms`**, `-9.9%`; `git-status` `5.8 ms (2.43×)` → **`5.1 ms (2.14×)`**, `-12.1%`)* | `core/kernel/src/native.rs`, `core/kernel/native_guest/guest.c` | `sys-spawn` (`t3-all`), `sh-spawn-100`, `git-status`, `go-build`, `node-startup`, `java-startup` | **Medium / Low** |
 | **T10** *(Completed)* | Restore MT `inline_out` for non-destructive syscalls, wire remaining `Fast` syscalls (`tty_write`/`tty_writev`/`ppoll`/`getpeername`/`recvfrom`), and trim `openat`/`close` overhead | MT `read`/`pread64`/`getdents64` `process_vm_writev` contention + `> 4 KiB` cap bailout; unwired `Fast` `tty_write{,v}`/`ppoll`/`getpeername`/`recvfrom`; per-`close` `vec![file]` alloc & O(N) `ro_regs` rescan *(done: `git-grep` `1.71×` → **`1.64×`** / `t3-all` `1.69×` → **`1.59×`**, `find-usr` `1.25×` → **`1.19×`** / `t3-all` `1.17×` → **`1.07×`**, `java-startup` `1.30×` → **`1.17×`**, `sqlite-file` `1.28×` → **`1.19×`**, `developer` geomean `1.18×` → **`1.14×`**, `sys-open-close` Tier 1 `2.52×` → **`2.41×`** / Tier 2 `2.68×` → **`2.52×`**)* | `core/kernel/native_guest/{guest.c,protocol.h}`, `core/kernel/src/{native,kernel,fd,unix}.rs`, `core/kernel/src/syscall/{fast,fs,aio}.rs` | `git-grep`, `find-usr`, `go-build`, `java-startup`, `sqlite-file`, `sys-open-close`, interactive TTY/event loops | **Medium / Low–Med** |
+| **T11** *(Proposed)* | Off-BKL regular-file I/O (**T11-a**: skip dead `write_regular_zero_copy` on native + fuse `pread+vm_write` / `vm_read+pwrite` off-BKL; **T11-b**: BKL-free read-only regular-file `pread64`/`read` via `Fast.ro_regs`) | Dead `write_regular_zero_copy` probe on native writes; `> 4 KiB` `process_vm_{readv,writev}` executed while holding global BKL; multi-threaded `read`/`pread64` BKL serialization (`git-grep` `1.64×` vs. Tier 1 `1.31×`, `go-build` `1.42×`) | `core/kernel/src/{native,fd,kernel}.rs`, `core/kernel/src/syscall/{fast,fs,inotify}.rs`, `core/kernel/src/vfs/store.rs` | `git-grep`, `go-build`, `node-startup`, `java-startup`, `sqlite-file`, `tar-cp-rm` | **High / Medium** |
+| **T12** *(Proposed)* | Clean read-only object `Arc<File>` LRU cache, off-BKL host `close`, lazy `display_path`, and BKL-free `fcntl(F_GETFD/F_GETFL)` (cross-tier + Tier 3) | Host `open_at` and `drop(File)` `close(fd)` inside global BKL on every read-only `openat`/`close` (83% of `sys-open-close`'s `46.4 ms` is cross-tier `core/kernel` time), eager `display_path` `Rc<[u8]>` alloc, and BKL `fcntl` queries | `core/kernel/src/vfs/store.rs`, `core/kernel/src/{fd,native,machine,oom}.rs`, `core/kernel/src/syscall/{fs,fast}.rs` | `sys-open-close` (Tier 1/2/3), `git-grep`, `git-status`, `go-build`, `node-startup`, `java-startup` | **High / Medium** |
+| **T13** *(Proposed)* | Expand `NativeSlot` inline I/O & boot stack windows (`4 KiB` → `16–32 KiB`) and trim hot-path RPC slot overhead | `> 4 KiB` `read`/`write`/`getdents64` (8–32 KiB glibc/Go buffers & `git-grep` source files) spilling to `process_vm_{readv,writev}`; `> 8 KiB` env stacks spilling off inline boot; eager `aux0..3` loads and extra `dmb ish` fence audit in `rpc_exchange` | `core/kernel/native_guest/{protocol.h,guest.c}`, `core/kernel/src/{native,kernel}.rs` | `git-grep`, `go-build`, `find-usr`, `sqlite-file`, `node-startup`, `java-startup`, large-env `execve` | **Med–High / Low** |
+| **T14** *(Proposed, Optional)* | Background 1-slot warm-spare pre-fork in `--zygote` (non-constrained hosts only) | Synchronous `ZygoteReq` → `SYS_clone` (~60–100 µs) → `ZygoteResp` remaining on `execve` critical path (`sys-spawn` `=1` `88.6 ms / 3.35×`, `git-status` `5.4 ms / 2.07×`) | `core/kernel/src/native.rs`, `core/kernel/native_guest/{guest.c,protocol.h}` | `sys-spawn` (`=1`), `sh-spawn-100` (`=1`), `git-status`, `go-build` tool spawns | **Medium / Medium** |
 
 ---
 
@@ -307,16 +311,124 @@ After Phase 1–4, `sys-spawn` (`t3-all`) stood at `109.6 ms (4.11×)`, `sh-spaw
 
 ---
 
-## 6. Deliberate Constraints and Diminishing Returns
+## 6. Track IV: Post-Phase-5 Optimization Directions (T11–T14)
 
-- **Multi-threaded `SYS_gettid` in `.Lfind_tctx_mt` (`core/kernel/native_guest/guest_asm.S`)**:
-  Once `g_ever_multithreaded != 0`, every Fast-SVC call executes a real host `SYS_gettid` (`svc #0`) to look up `ThreadCtx` in `g_tid_hint`. This is an intentional security boundary (`.agents/decisions/kernel/native.md`, D1): because guest code shares the helper's address space and can freely overwrite `sp` and `tpidr_el0`, using an unforgeable kernel TID prevents one thread from spoofing another thread's `ThreadCtx` or racing on its `NativeSlot`. Do not replace this with a `tpidr_el0` lookup unless per-slot atomic ownership guards and full threat-model review prove equivalence.
-- **Pure CPU compute & multi-process GUI PSS**:
-  Integer/compute workloads (`0.99–1.18×`) and Chromium/VS Code memory footprint (`-34%` to `-51%` PSS) are already near theoretical parity; further tuning effort should prioritize Tracks I and II above.
+After Phase 1–5 (`1553630a`), compute-bound builds (`gcc` `0.98–1.05×`), `[vdso]` clocks (`20–21 ns`), and `sys-stat` (`0.86×`) are at or ahead of native parity. Remaining measurable Tier 3 headroom concentrates in four concrete areas: **multi-threaded regular-file I/O BKL serialization** (`git-grep` `1.64×` vs. Tier 1 `1.31×`, `go-build` `1.42×`), **cross-tier BKL host `openat`/`close` cost** (`sys-open-close` `46.4–47.7 ms`, 83% inside `core/kernel`), **`> 4 KiB` inline buffer spills** onto `process_vm_{readv,writev}`, and **remaining synchronous `SYS_clone` latency** in `--zygote` spawns (`sys-spawn` `=1` `88.6 ms`, `git-status` `5.4 ms`).
+
+### T11. Off-BKL Regular-File I/O and BKL-Free Read-Only `pread64`/`read`
+
+#### Current Cost
+
+1. **Unnecessary `write_regular_zero_copy` probe on native writes**: While T10 added `!cx.mm().is_native()` before `read_regular_zero_copy` in `read_file_inner` (`core/kernel/src/syscall/fs.rs`), `write_file_inner` still enters `write_regular_zero_copy` on native `Mm`, invokes `pin_user_io` → `cx.mm().pin_io` (which always returns `len == 0, !faulted` for Tier 3), and falls back to the `IoScratch` loop on every non-append regular-file write (`go-build` `.o`/`.a` outputs, `sqlite-file`, `tar-cp-rm`).
+2. **BKL-held `process_vm_{readv,writev}` on `> 4 KiB` regular-file I/O**: Whenever a native `read`/`pread64` or `write`/`pwrite64` exceeds `NATIVE_INLINE_{IN,OUT}_MAX` (`4096 B`) or misses inline staging:
+   - `read_file_inner` releases the BKL in `unlocked_io` for host `pread`, **re-acquires the global BKL**, and then executes `cx.write_user_partial` → `native::vm_write` (`libc::process_vm_writev`) **while holding the global BKL**.
+   - `write_file_inner` executes `cx.read_user` → `native::vm_read` (`libc::process_vm_readv`) **while holding the global BKL** before releasing the BKL for host `pwrite`.
+   Under multi-threaded workloads (`git-grep` with 8 worker threads, parallel `go-build` compilers), cross-process memory copies serialize every concurrent worker on the global BKL.
+3. **BKL serialization on read-only regular-file `read`/`pread64`**: Even when `<= 4 KiB` fits in `inline_out`, every `read` and `pread64` on a read-only regular file acquires the global BKL twice (on entry and on return from `unlocked_io`), whereas `fstat(80)` on the exact same `Fast.ro_regs` descriptors already runs BKL-free.
+
+#### Proposed Changes
+
+1. **T11-a: Skip `write_regular_zero_copy` on native `Mm` and move `vm_read`/`vm_write` off-BKL**
+   - Guard `RegularWriteMode::ZeroCopy` in `write_file_inner` with `!cx.mm().is_native()`, matching `read_file_inner`.
+   - For native regular-file transfers exceeding `inline_out` / `inline_in` (`len > NATIVE_INLINE_OUT_MAX` or inline miss, non-sparse store regular files without active `seals`/`O_APPEND`/tmpfs quota), fuse `pread` + `native::vm_write` (and `native::vm_read` + `pwrite`) inside a single `cx.unlocked(...)` call while holding `PosGuard` (`pos_busy`) and the open `File` alive:
+     - Capture `host_pid = cx.mm().native_pid()` and the raw host fd under the BKL; perform chunked `pread` into `IoScratch` followed immediately by `native::vm_write` (or `native::vm_read_partial` followed by `pwrite`) while unlocked, then re-acquire the BKL once to advance `file.pos`, update `atime` / `object_modified`, and emit `inotify::IN_ACCESS` / `IN_MODIFY`.
+     - Preserve exact Linux partial-copy and `EFAULT` semantics: on partial `vm_write` fault, fall back to page-by-page `vm_write` off-BKL and advance `file.pos` only by bytes actually written to guest memory (returning `EFAULT` if zero bytes copied).
+2. **T11-b: BKL-free read-only regular-file `pread64` (67) and `read` (63) via `Fast.ro_regs`**
+   - Extend `FastRoReg` (`core/kernel/src/fd.rs`) for non-`O_PATH`, non-ephemeral/non-sparse, read-only `ROOT_MOUNT` regular files to carry a lightweight weak/shared handle (`SyncWeak` or `Arc`) to the host `File` (and an atomic/tiny-locked position state for `read`, while `pread64` needs no position state at all).
+   - Add cheap atomic gates checked off-BKL before entering the fast path:
+     - No active inotify watchers on regular files (an atomic active-watch counter maintained by `core/kernel/src/syscall/inotify.rs`).
+     - `fd_epoch` / `ro_reg_epoch` unchanged, `native_fast_allowed(task)`, and no pending `atime` update required (`O_NOATIME`, `MS_NOATIME`/`MS_RDONLY`, or `Store::relatime_is_fresh` already cached for `ino`).
+     - For `read(63)`, fall back to BKL whenever `pos_busy` is contended or `lseek`/concurrent positioned I/O is active on a shared open file description.
+   - Wire `SYS_pread64` (67) and regular-file fallback inside `SYS_read` (63) in `is_fast_inline_syscall` (`core/kernel/src/native.rs`):
+     - When `len <= NATIVE_INLINE_OUT_MAX` and the slot carries a valid `INLINE_OUT_CAP_{STATELESS,PROBED,MT_NONSTREAM}` capability, `pread` directly into a stack scratch buffer and reply via `slot.write_inline_resume` with **zero BKL acquisitions and zero `process_vm_writev` calls**.
+     - When `len > NATIVE_INLINE_OUT_MAX`, run `pread` + `native::vm_write` completely off-BKL in parallel across all host cores.
+   - **Expected effect**: Cuts `git-grep` sharply (targeting parity with or beating Tier 1 `33.8 ms / 1.31×`) and trims BKL contention across `go-build`, `node-startup`, `java-startup`, and `sqlite-file`.
 
 ---
 
-## 7. Recommended Phasing and Verification
+### T12. Clean Read-Only Object `Arc<File>` LRU Cache and `openat`/`close` Overhead Reduction
+
+#### Current Cost
+
+- `sys-open-close` (20k `openat("/etc/alpine-release", O_RDONLY)` + `close`) takes `46.4–47.7 ms (2.89–2.98×)` on Tier 3 versus `38.6 ms (2.41×)` on Tier 1 and `16.0 ms` native. Only ~`390 ns` per open+close pair (`~8 ms`) is Tier 3's two cross-process RPCs; **~83% (`1,930 ns/pair`) is cross-tier `core/kernel` overhead**.
+- In `core/kernel/src/syscall/fs.rs`, `FileKind::Regular` **never relies on the host fd's kernel seek offset** (`appine_hal::read`/`write` are used only for `IoPath::Host`; all regular-file reads and writes use `pread`/`pwrite` with Appine's `OpenFile.pos`). Yet:
+  1. `open_store_with` (`fs.rs`) calls `store.open_object(ino, false)` → `appine_hal::open_at(objects_dir, "<obj>", O_RDONLY)` **while holding the global BKL**.
+  2. `close` (`fs.rs`) drops `OpenFile` → `std::fs::File` → host `close(fd)` **while holding the global BKL**.
+  3. `open_path_with` eagerly allocates `display_path` (`Rc<[u8]>`) on every `openat`, even though short-lived descriptors (`sys-open-close`, `git-grep`, `ld-musl` probes) rarely query `/proc/self/fd/<n>`.
+  4. Frequent read-only `fcntl(F_GETFD)` / `fcntl(F_GETFL)` calls from `ld-musl`, Go, Node, OpenJDK, and SQLite always acquire the global BKL.
+
+#### Proposed Changes
+
+1. **Bounded clean read-only `Arc<File>` LRU cache in `Store` (`core/kernel/src/vfs/store.rs`, `fd.rs`)**
+   - Change `FileKind::Regular { file }` from owned `std::fs::File` to `Arc<std::fs::File>` (or an enum `Owned(File) | SharedRo(Arc<File>)` so writable/CoW/reopened handles remain uniquely owned).
+   - Add a bounded host-FD LRU cache (`clamp(fd_limit() / 16, 16, 128)` entries) keyed by `(ino, object)` for strictly read-only, non-`O_TRUNC`, non-`O_CREAT`, non-ephemeral store opens satisfying `can_reuse_readonly_mapping_fd(ino)` (sole store user, clean non-dirty object, `nlink > 0`, `held.is_none()`, not in `writable_maps`).
+   - Evict affected entries immediately on `make_private`, `object_modified`, `object_changed`, `unlink`/rename-over, `Store::drop`, `Machine::trim_memory`, and `oom::reclaim_dbt_memory`. Because `OpenFile` holds an `Arc<File>`, an already-open read-only handle remains valid across eviction, and `prepare_write` / `reback_private_file_memfds` continue to isolate writable opens cleanly.
+   - **Bonus**: Repeating `openat` + `close` on clean files becomes `Arc::clone` + `Arc::drop` with **zero host `open_at` / `close` syscalls** across Tier 1, Tier 2, and Tier 3, and naturally feeds T11-b's `FastRoReg` shared read-only `Arc<File>`.
+2. **Off-BKL drop of cold host `File` handles on `close`**
+   - When `close` / `dup3` drops the final reference to a non-cached `std::fs::File` (or an evicted `Arc<File>`), return or stash the host `File` to drop **after** releasing the BKL (similar to `kernel/hostmem`'s BKL-deferred unmap), keeping host `close(fd)` latency out of the global BKL critical section.
+3. **Reduce `openat` `display_path` allocation overhead & wire BKL-free `fcntl(F_GETFD/F_GETFL)`**
+   - Audit `display_path` in `open_path_with` (`core/kernel/src/syscall/fs.rs`): for clean canonical `ROOT_MOUNT` paths with `no_links`, cache/intern recently opened immutable path slices (or store `(dir_ino, leaf)` lazily when safe) so tight `openat`/`close` loops avoid repeated heap allocations.
+   - Wire `fcntl(F_GETFD)` / `fcntl(F_GETFL)` into `Fast` (`core/kernel/src/syscall/fast.rs`) and `is_fast_inline_syscall` (`core/kernel/src/native.rs`) behind `fd_epoch` validation.
+   - **Expected effect**: Cuts `sys-open-close` across all three tiers (Tier 1, Tier 2, Tier 3) and reduces BKL hold time on `git-grep`, `git-status`, `go-build`, `node-startup`, and `java-startup`.
+
+---
+
+### T13. Expand `NativeSlot` Inline I/O & Boot Stack Windows and Trim Hot-Path Slot Overhead
+
+#### Current Cost
+
+- `NATIVE_INLINE_IN_MAX` and `NATIVE_INLINE_OUT_MAX` are currently `4096 B` (`core/kernel/native_guest/protocol.h`), and `BOOT_INLINE_STACK_MAX` is `8192 B` (`inline_in + inline_out`).
+- Real workloads routinely issue `8–32 KiB` I/O calls: `git-grep` reads multi-kilobyte source files, Go's `bufio`/`os.ReadFile` and OpenJDK/V8 read `8–32 KiB` chunks, glibc `getdents64` passes a `32 KiB` buffer, and `sqlite-file` reads/writes `4–16 KiB` pages. Every transfer `> 4096 B` spills out of `inline_in`/`inline_out` and pays a host `process_vm_{readv,writev}` syscall.
+- In `guest.c`:
+  - `handle_rpc_loop_regs` unconditionally loads `slot->aux0..aux3` (touching Cache Lines 1–2) even on simple `ACT_RESUME` replies that only read `action` and `ret` from Cache Line 0.
+  - `rpc_exchange` inserts an explicit `__atomic_thread_fence(__ATOMIC_SEQ_CST)` (`dmb ish`) between `__atomic_store_n(&slot->state, ..., __ATOMIC_SEQ_CST)` (`stlr`) and `__atomic_load_n(&slot->host_wait, __ATOMIC_SEQ_CST)` (`ldar`), which may emit a redundant full barrier on ARMv8/v8.3+.
+
+#### Proposed Changes
+
+1. **Expand `NATIVE_INLINE_OUT_MAX` (to `16 KiB` or `32 KiB`) and optionally `NATIVE_INLINE_IN_MAX` (`16 KiB`)**
+   - Because T8 narrowed `ShmMapping::reset_for_reuse` to zero only `0..1280 B` per used slot (skipping payload buffers completely) and Linux `memfd` backs unused slots sparsely on demand, raising `NATIVE_INLINE_OUT_MAX` to `16 KiB` (or `32 KiB`) adds **zero** `reset_for_reuse` overhead and faults only `+12–28 KiB` RSS on single-threaded processes (reused across spawns via `SHM_POOL`).
+   - `BOOT_INLINE_STACK_MAX` automatically grows to `32–48 KiB`, keeping large-environment `execve` calls (`node`, CI shells, Android envp) on the single-datagram inline boot path without `vm_write`.
+   - Keep `NativeInlineIo` lazily heap-allocated on first BKL fallback (as today) and verify total SHM size / Android `SHM_POOL` memory budget on multi-threaded workloads (`128` slots × `32 KiB` = `4 MiB` virtual, sparse; 8 active threads ≈ `256 KiB` RSS). Bump `NATIVE_SHM_VERSION` and keep all `_Static_assert` / Rust `offset_of!` layout checks in lockstep.
+2. **Hot-path slot micro-trim in `guest.c`**
+   - Defer loading `aux_u32` and `aux0..aux3` in `handle_rpc_loop_regs` until the `action` branch (`ACT_DELIVER_SIG`, `ACT_MAP_FD`, `RPC_FORK_DONE`, etc.) actually needs them, so common `ACT_RESUME` fast returns stay on Cache Line 0 (+ `inline_flags` only when needed).
+   - Inspect compiler-generated assembly (`objdump -d`) for `rpc_exchange` and host `wake_guest_slot` / `wait_slot_req` across GCC 14, Clang 19, and Android NDK Clang to verify whether removing the redundant `__atomic_thread_fence(__ATOMIC_SEQ_CST)` between `stlr` and `ldar` preserves ARMv8 Dekker ordering (`STLR` → `LDAR` is ordered on AArch64; verify no `LDAPR` weakening is emitted).
+
+---
+
+### T14. Background 1-Slot Warm-Spare Pre-Fork in `--zygote` *(Optional)*
+
+#### Current Cost
+
+- After T1–T3 and T9, `sys-spawn` (`=1`, 200× `posix_spawn` `/bin/true`) dropped `4.54×` from `402.2 ms` to **`88.6 ms (3.35×)`** (`~443 µs`/exec, beating PRoot by ~25%), and `git-status` dropped to **`5.4 ms (2.07×)`** (only `1.1 ms` behind Tier 1 across two `git` spawns).
+- T9 eliminated serial `BootBatch` waiting, but every native `execve` still pays synchronous `ZygoteReq` → `--zygote` `SYS_clone(SIGCHLD | CLONE_PIDFD)` (~60–100 µs) → `ZygoteResp` on the critical path.
+
+#### Proposed Changes
+
+1. **1-slot asynchronous spare child in `zygote_loop` (gated to non-constrained hosts)**
+   - Gate strictly on `!android_phantom_restricted()` (and explicit `cap == 0 || cap > 32`) so stock Android's 32-process phantom ceiling is never tightened by an idle spare process.
+   - After serving a spawn (or right after `ZYGOTE_CMD_PREMAP_VDSO`), `--zygote` forks **one** warm spare child in the background (waiting on an internal `SOCK_SEQPACKET` handoff channel) and stores its `(spare_pid, spare_pidfd, spare_sock)`.
+   - On the next `ZygoteReq`, `--zygote` hands `(shm_fd, ctrl_fd)` directly to the already-forked spare, immediately replies `ZygoteResp(spare_pid, spare_pidfd)` without waiting for `SYS_clone`, and asynchronously forks the replacement spare after replying.
+   - Tear down any idle spare cleanly on `--zygote` exit, `Machine::trim_memory`, and `oom::reclaim_dbt_memory` (and fall back cleanly to synchronous `SYS_clone` if the spare died or burst spawns outpace refill).
+2. **Priority note**: Lower priority than T11–T13 because T11 + T12 already reduce `git-status` and `go-build` dynamic-link/open/read costs; pursue T14 only if post-T11–T13 `sys-spawn` (`=1`) or `git-status` still warrant the extra `--zygote` state-machine complexity.
+
+---
+
+## 7. Deliberate Constraints and Diminishing Returns
+
+- **Multi-threaded `SYS_gettid` in `.Lfind_tctx_mt` (`core/kernel/native_guest/guest_asm.S`)**:
+  Once `g_ever_multithreaded != 0`, every Fast-SVC call executes a real host `SYS_gettid` (`svc #0`) to look up `ThreadCtx` in `g_tid_hint`. This is an intentional security boundary (`.agents/decisions/kernel/native.md`, D1): because guest code shares the helper's address space and can freely overwrite `sp` and `tpidr_el0`, using an unforgeable kernel TID prevents one thread from spoofing another thread's `ThreadCtx` or racing on its `NativeSlot`. Do not replace this with a `tpidr_el0` lookup unless per-slot atomic ownership guards and full threat-model review prove equivalence.
+- **Pure CPU compute, `[vdso]` clocks, `sys-stat`, and multi-process GUI PSS**:
+  Integer/compute workloads (`0.97–1.08×`), ST/MT `[vdso]` clocks (`20–21 ns`, `0.16×`), `sys-stat` (`0.86×`), and Chromium/VS Code memory footprint (`-34%` to `-51%` PSS) are already at or beyond parity.
+- **Empirical architectural floors (`sys-fork-cow`, `sys-pipe-rw`, `fsbench-fsync`)**:
+  - `sys-fork-cow` (`31–32 ms` / ~`290 µs/fork`): T8 scaling measurements (`mb=0/1/16`) proved the remaining cost is fixed Tier 1 `do_clone`+exit (~138 µs) + real host `SYS_clone`+`exit_mm` (~60 µs) + futex/SHM `mmap`, not CoW faults or helper bookkeeping.
+  - `sys-pipe-rw` (`24.7 ms / 1.41×`, ~`247 ns/RPC`): near the cross-process SHM cache-line bounce floor; bypassing `core/kernel` with direct host pipes would break `epoll`, `inotify`, `SIGPIPE`, and sandbox semantics.
+  - `fsbench-fsync` (`307 ms / 2.56×`): cross-tier crash-consistency cost (flushing both backing object and SQLite WAL), not a Tier 3 bottleneck.
+- **Benchmark & physical-device refresh**:
+  `docs/proot-benchmark.md` still reports Phase 3 (`cc01afa5`) numbers; after completing the next wave (or before cutting a release), refresh the full suite and run physical Android device A/B validation (startup latency, real apps, idle wakeups, and thermal/power behavior).
+
+---
+
+## 8. Recommended Phasing and Verification
 
 | Phase | Items | Expected Effect | Key Regression Checks |
 |---|---|---|---|
@@ -325,6 +437,9 @@ After Phase 1–4, `sys-spawn` (`t3-all`) stood at `109.6 ms (4.11×)`, `sh-spaw
 | **Phase 3 (Advanced)** *(Completed)* | **T1-b** *(Done)* (pre-patched PIC sealed `memfd` for `ld-musl`/`ld-linux`/`libc.so`/static PIE), **T4-b** *(Done)* (assembly/vDSO clock & yield fast path) | T1-b cut `sys-spawn` (`t3-all`) `202.6 ms (8.02×)` → **`109.3 ms (4.40×)`** (`-46.1%`), `sh-spawn-100` (`t3-all`) `-38.5%`, `sh-pipe-50` (`t3-all`) `-25.3%`, `git-status` `6.4 ms (2.72×)` → **`5.8 ms (2.28×)`**, and `syscalls_spawn` (`t3-all`) geomean `1.46×` → **`1.29×`**; T4-b cut `sys-clock` `38.1 ms (1.25×)` → **`4.8 ms (0.16×)`** and `syscalls_spawn` (`t3`) geomean `1.16×` → **`0.92–0.93×`** | `tier3_cache_coherence_*`, `tier3_prepatched_exec_memfd_pic_island_and_fallbacks`, `tier3_fast_clock_vdso_and_yield_assembly_fast_path`, `HDR_FLAG_TIME_NS_OFFSETS`, `APPINE_NATIVE_FAST_SVC=0`, physical-device A/B |
 | **Phase 4 (vDSO Clocks, RPC & `fork`)** *(Completed)* | **T6-a** *(Done)* (Fast-SVC guest `[vdso]` clocks), **T7** *(Done)* (lazy GPR + deferred `cntvct` + `run_loop` fast path + stateless `inline_out`), **T8** *(Done)* (zero-handshake plain `fork()` + 1.3 KiB SHM reset + ST `fork_child_reinit`) | Cut 100k `[vdso]` `clock_gettime` `73.0 ms` → **`2.10 ms` (`34.8×`)**, `go-build` `6.91 s (2.05×)` → **`5.02 s (1.50×)`** (`t3-all` **`4.91 s / 1.46×`**, `-27.3%`), `java-startup` `33.1 ms (1.49×)` → **`27.9 ms (1.22×)`** (`t3-all` **`26.5 ms / 1.16×`**), `developer` geomean `1.26×` → **`1.19×`** (`t3-all` **`1.18×`**), `sys-stat` `18.0 ms (1.08×)` → **`15.7 ms (0.90×)`** (faster than native), `git-status` `5.9 ms` → **`5.3 ms (2.19×)`**, and `git-grep` `50.5 ms` → **`42.7 ms (1.75×)`** (`t3-all` **`41.4 ms / 1.70×`**) | `tier3_fast_svc_guest_vdso_clocks_and_mremap`, `tier3_lazy_gprs_signal_restart_and_fast_fork`, 1,145 kernel unit tests, 17/17 `tier3_*` CLI tests, GCC 14 + Clang 19 + NDK `:app:buildNativeGuestDebug`, `difftest -t 3` (21/21 runnable), `ltp -t 3` (75 PASS, 0 regressions) |
 | **Phase 5 (Startup Pipelining, MT I/O & MT vDSO)** *(Completed)* | **T9** *(Done)* (`--zygote` pre-installed `seccomp-bpf` + pipelined `BootBatch` + per-file `fstat` dedup + Zygote fd hygiene), **T10** *(Done)* (MT `inline_out` cap flags + `g_shared_va_ever` + `Fast` `tty_write{,v}`/`ppoll`/`getpeername`/`recvfrom` + `unix::released_one` + O(1) `ro_regs`), **T6-b** *(Done)* (`native_fast_vdso_entry` MT host-vDSO dispatch) | T9 cut `sys-spawn` (`t3-all`) `109.6 ms` → **`94.0 ms`** (`-14.2%`) and `git-status` `5.8 ms` → **`5.1 ms`**; T10 cut `git-grep` `1.71×` → **`1.64×`** (`t3-all` **`1.59×`**), `find-usr` `1.25×` → **`1.19×`** (`t3-all` **`1.07×`**), `java-startup` `1.30×` → **`1.17×`**, `sqlite-file` `1.28×` → **`1.19×`**, `sys-spawn` (`t3-all`) → **`88.6 ms (3.35×)`**, and `sys-open-close` Tier 1/2 `-4.4%`/`-6.0%`; T6-b cut 100k MT `[vdso]` `clock_gettime` `74.3 ms` → **`1.98–2.00 ms` (`37.2×`)** and `go-build` `4.92 s (1.46×)` → **`4.79 s (1.42×)`** (`t3-all` **`4.78 s / 1.42×`**) | `tier3_t9_*`, `tier3_t10_*`, extended `tier3_fast_svc_guest_vdso_clocks_and_mremap`, 1,147 kernel unit tests, 19/19 `tier3_*` CLI tests, GCC + Clang + NDK `:app:buildNativeGuestDebug`, `difftest -t 3` (29/29), `ltp -t 3` (96+6 PASS, 0 regressions) |
+| **Phase 6 (Off-BKL Regular I/O & Wider Inline Window)** *(Proposed)* | **T11-a** (native `write_regular_zero_copy` skip + off-BKL `pread+vm_write`/`vm_read+pwrite`), **T11-b** (BKL-free `FastRoReg` `pread64`/`read`), **T13** (`16–32 KiB` inline I/O & boot stack window + slot micro-trim) | Targets `git-grep` parity with or faster than Tier 1 (`1.64×` → `~1.25–1.35×`), cuts `go-build`, `find-usr`, `node-startup`, `java-startup`, `sqlite-file`, and `tar-cp-rm` | Partial-fault `EFAULT`/`f_pos` rollback, `IN_ACCESS`/`IN_MODIFY`, `relatime`/`O_NOATIME`, `O_APPEND`/seals/sparse `memfd`, MT `mprotect` races, `SHM_POOL` RSS & `NATIVE_SHM_VERSION` assertions, `difftest -t 3` (`io`/`fs`/`inotify`), `ltp -t 3` (`read*`/`pread*`/`write*`/`pwrite*`/`getdents*`) |
+| **Phase 7 (`openat`/`close` Cross-Tier Fast Path)** *(Proposed)* | **T12** (clean RO object `Arc<File>` LRU cache, off-BKL cold `File` drop, `display_path` overhead trim, BKL-free `fcntl(F_GETFD/F_GETFL)`) | Cuts `sys-open-close` across Tier 1/2/3 and further lowers BKL hold time on `git-grep`, `git-status`, `go-build`, `node-startup`, `java-startup` | `make_private`/CoW/unlink/rename-over cache invalidation, `trim_memory`/OOM drain, host `RLIMIT_NOFILE` headroom, `/proc/<pid>/fd/<n>` `readlink` parity, `difftest -t 3` (`fs`/`procfs`/`overlay`), `ltp -t 3` (`open*`/`close*`/`fcntl*`) |
+| **Phase 8 (`--zygote` Warm Spare, Optional)** *(Proposed)* | **T14** (1-slot background pre-forked helper in `--zygote` on non-constrained hosts) | Shaves `~60–100 µs/exec` off `sys-spawn` (`=1`), `sh-spawn-100` (`=1`), `git-status`, and `go-build` tool spawns | `android_phantom_restricted()` gating, spare death/burst fallback, clean `trim_memory`/OOM/shutdown reap, `tier3_*` CLI tests, `difftest -t 3`, `ltp -t 3` |
 
 Measure every phase A/B with:
 
