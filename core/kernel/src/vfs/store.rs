@@ -11758,6 +11758,8 @@ mod tests {
         );
 
         // Reader::relatime_is_fresh tracks relatime updates and invalidates on mutation.
+        // Wait past one coarse filesystem timestamp tick so `atime > mtime/ctime`.
+        std::thread::sleep(Duration::from_millis(25));
         let _ = s.accessed(b, Some(&*rb3), true).unwrap();
         assert!(
             s.meta().reader().unwrap().relatime_is_fresh(b),

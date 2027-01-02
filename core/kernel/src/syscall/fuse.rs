@@ -413,12 +413,12 @@ pub(super) fn remove(
     let (key, dkey) = (fuse::key(child), fuse::key(dir));
     inotify::unlinked(k, key, dkey, name);
     if rmdir {
-        inotify::deleted(k, key, dkey, name);
+        inotify::deleted(k, key);
         inotify::dir_event(k, dkey, name, inotify::IN_DELETE | inotify::IN_ISDIR, 0);
     } else {
         inotify::path_event(k, key, None, inotify::IN_ATTRIB);
         if last {
-            inotify::deleted(k, key, dkey, name);
+            inotify::deleted(k, key);
         }
         inotify::dir_event(k, dkey, name, inotify::IN_DELETE, 0);
     }
@@ -1689,7 +1689,7 @@ pub(super) fn rename_at(
         Some((d, dir, last)) => {
             inotify::path_event(k, fuse::key(d), None, inotify::IN_ATTRIB);
             if dir || last {
-                inotify::deleted(k, fuse::key(d), tk, new);
+                inotify::deleted(k, fuse::key(d));
             }
         }
         None => {}

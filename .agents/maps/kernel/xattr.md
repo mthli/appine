@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/xattr.md` for the paired decision history.
 >
 > Verified: 2026-12-29 (Phase 1 research across xattr perms/routing, POSIX ACLs, and file capabilities; Phase 2 verification 7 confirmed, 3 partial patched, 2 confirmed FUSE bug items recorded)
+>
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: f*xattr validates closed/O_PATH fds with EBADF before flags/name/value and listxattr resolves node_of once)
 
 ## Responsibilities
 
@@ -33,7 +35,7 @@ Linux extended-attribute syscalls (`setxattr`, `lsetxattr`, `fsetxattr`, `getxat
 
 ### Argument checks and target resolution
 
-- `setxattr` rejects flags outside `XATTR_CREATE | XATTR_REPLACE` (`EINVAL`), reads/validates `name` (`<= 255` B non-empty `ERANGE`, allowed prefix `EOPNOTSUPP`), checks `size <= 65536` (`E2BIG`), and reads guest `value` (`EFAULT`) *before* calling `node_of`.
+- `setxattr`, `getxattr`, and `removexattr` call `check_target_fd` first so `Target::Fd` rejects closed and `O_PATH` descriptors with `EBADF` before `flags`, `name`, or `value` checks (matching Linux 6.12 `fdget`); `setxattr` then validates `flags` (`EINVAL`), `name` (`<= 255` B non-empty `ERANGE`, allowed prefix `EOPNOTSUPP`), `size <= 65536` (`E2BIG`), and guest `value` (`EFAULT`) *before* `node_of` (`EOPNOTSUPP` on non-FS fds). `listxattr` calls `node_of` once at entry.
 - `node_of` resolves `Path` via `lookup_at` or `Fd` via `OpenFile::node()` (`O_PATH` -> `EBADF`, non-FS fd kinds -> `EOPNOTSUPP`; `memfd_create` maps to `Node::Store(ROOT_MOUNT, ino)`).
 
 ### Permission model and `security.capability`
@@ -73,7 +75,7 @@ Linux extended-attribute syscalls (`setxattr`, `lsetxattr`, `fsetxattr`, `getxat
 - **Stored kernel IDs & raw internal copies**: `Store` and `Stat` store kernel UIDs/GIDs for ACLs and v3 `security.capability`; user-ns translation happens only at syscall `setxattr`/`getxattr` (`acl_from_user` / `xattr_to_store` / `xattr_for_reader`), while `Overlays::upper_of`, `Store::adopt_tmpfile`, and `vfs/export.rs` read raw bytes via `Store::get_xattr`.
 - **Pre-copy-up validation & empty-ACL overlay probe**: Overlay `setxattr`, `removexattr`, and `change_acl` validate permissions, `PROTECTED`, `valid_xattr`, `xattr_to_store`, `acl_valid`, and absent lower ACLs (`!clear_sgid`) before triggering `copy_up`.
 - **`memfd_create` xattr routing**: Because `OpenFile::node()` maps `memfd_create` fds to `Node::Store(ROOT_MOUNT, ino)`, `f*xattr` succeeds on memfds, checks `ROOT_MOUNT` read-only status, and gets `backing_tmpfs_dev == None` in `change_acl`.
-- **Value read before `node_of` & `listxattr` double lookup**: `setxattr` reads guest `value` before `node_of` (`EFAULT` before `ENOENT`/`EBADF`/`EOPNOTSUPP`); `listxattr` calls `node_of` twice on non-FUSE targets. `Node::Pseudo` ACL writes validate `acl_from_user` before `shown.ok_or(EOPNOTSUPP)`.
+- **Value read before `node_of`**: For `Target::Path` and valid non-`O_PATH` fds, `setxattr` reads guest `value` before `node_of` (`EFAULT` before `ENOENT`/`EOPNOTSUPP`), while closed and `O_PATH` fds fail `EBADF` first via `check_target_fd`. `Node::Pseudo` ACL writes validate `acl_from_user` before `shown.ok_or(EOPNOTSUPP)`.
 - **Persistent `chmod` SQLite lag & ACL mask invariant**: Persistent `Store::set_mode` leaves the `xattrs` SQLite table untouched; `query_row_with_target` (`apply_mode(..., false)`) and `Store::get_xattr` (`attrs().access_acl`) preserve consistency for `acl::allows`, which reads `(st.mode >> 3) & 7`.
 - **FUSE vs Store permission/capability asymmetries**: FUSE `listxattr` does not filter `trusted.*`, and FUSE `fallocate`, `FUSE_ATOMIC_O_TRUNC`, and `FUSE_CREATE` with `O_TRUNC` do not invoke `remove_file_caps`.
 

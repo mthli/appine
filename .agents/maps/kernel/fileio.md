@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-20 (full refresh: 15 claims independently verified — 15 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: Tier 3 off-BKL read_regular_native/write_regular_native, FastRoPos BKL coordination, and pre-existing O_APPEND pwrite bug noted)
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: regular-file append EOF resolved directly in local_write and write room/seal checks, dropping redundant regular_append_offset/append_inode_offset)
 
 ## Responsibilities
 
@@ -46,8 +46,8 @@ In `core/kernel/src/syscall/fs.rs`, `kernel/fileio` owns `write_at`, `clone_rang
 ### Scalar writes, append, limits and privilege removal
 
 - `write_file_inner` clamps to `MAX_COPY`, checks `positional`/`writable()`, locks `PosGuard`, and runs `fsize_allowed_flags` (rejecting `IMMUTABLE` with `EPERM`, clamping to `RLIMIT_FSIZE`, or sending `SIGXFSZ` + `EFBIG`).
-- Append resolution: `regular_append_offset` substitutes `regular_size` (`max(host, memfd_size)`) on positioned `Regular` appends; `append_offset` substitutes `st_size` on explicit-offset `host_regular` `Host`/`HostOwned` writes (`!noappend`). On nonempty vectors with `RWF_NOAPPEND`, `rwf & RWF_APPEND != 0` returns `EINVAL` (even on reads) and `write && O_APPEND` rejects `inode_flags::APPEND` (`EPERM`); FUSE serializes append size query under node `with_io` and clears `O_APPEND` when suppressed.
-- `RegularWriteMode::NativeOffBkl` (`write_regular_native`, selected on native `Mm` for non-append, non-tmpfs, unsealed `Regular` writes) consumes `inline_in` directly when covered (`Cx::has_native_inline_in`), else fuses `native::vm_read_partial` + host `pwrite` in `2 MiB` `cx.unlocked` batches (pre-reading chunk 0 off-BKL when `cow || may_remove_privs` to preserve `EFAULT` before `prepare_write`/`remove_privs`). `RegularWriteMode::BklHeld` (`write_regular_bkl`) handles append/tmpfs regular writes, copying chunk 0 *before* tmpfs/seal checks (`EFAULT`/`FUSE_RETRY` before `ENOSPC`/`EPERM`), and rechecking `checked_write_flags`/`eff_offset`/`fsize_room_for_write`/`tmpfs_write_room`/`check_write_seals` after `prepare_write` if `cow`. Generic `IoScratch` loops consume `prechecked_flags.take()` on chunk 0 only; `write_local` only rechecks `tmpfs_write_room` (`cow && tmpfs.is_some()`) after `prepare_write`.
+- Append resolution: `local_write`, `fsize_room_for_write`, `tmpfs_write_room`, and `check_write_seals` all select live `regular_size` (`max(host, memfd_size)`) whenever `append` is true (leaving `f.pos` unchanged when `offset.is_some()`, so `pwrite`, `write_bytes`, and post-`prepare_write` `write_regular_bkl` honor live EOF without redundant pre-lock `fstat`s); `append_offset` substitutes `st_size` on explicit-offset `host_regular` `Host`/`HostOwned` writes (`!noappend`). On nonempty vectors with `RWF_NOAPPEND`, `rwf & RWF_APPEND != 0` returns `EINVAL` (even on reads) and `write && O_APPEND` rejects `inode_flags::APPEND` (`EPERM`); FUSE serializes append size query under node `with_io` and clears `O_APPEND` when suppressed. Note musl 1.2.5+ `pwrite()` calls `pwritev2(..., RWF_NOAPPEND)`, matching Linux 6.9+ POSIX behavior (which causes legacy LTP `pwrite04`/`pwrite04_64` to fail on musl).
+- `RegularWriteMode::NativeOffBkl` (`write_regular_native`, selected on native `Mm` for non-append, non-tmpfs, unsealed `Regular` writes) consumes `inline_in` directly when covered (`Cx::has_native_inline_in`), else fuses `native::vm_read_partial` + host `pwrite` in `2 MiB` `cx.unlocked` batches (pre-reading chunk 0 off-BKL when `cow || may_remove_privs` to preserve `EFAULT` before `prepare_write`/`remove_privs`). `RegularWriteMode::BklHeld` (`write_regular_bkl`) handles append/tmpfs regular writes, copying chunk 0 *before* tmpfs/seal checks (`EFAULT`/`FUSE_RETRY` before `ENOSPC`/`EPERM`), and rechecking `checked_write_flags`/`fsize_room_for_write`/`tmpfs_write_room`/`check_write_seals` after `prepare_write` if `cow`. Generic `IoScratch` loops consume `prechecked_flags.take()` on chunk 0 only; `write_local` only rechecks `tmpfs_write_room` (`cow && tmpfs.is_some()`) after `prepare_write`.
 - `remove_privs` skips non-`S_IFREG` and fast-paths without a transaction when `!has_setid && !has_file_caps`; without `capable_wrt(st, CAP_FSETID)`, clears `S_ISUID` and clears `S_ISGID` when group-executable (`0o010`) or `!in_group(st.gid)`, while `Store::remove_privs` unconditionally removes `security.capability` when present.
 
 ### Device and synthetic byte paths
@@ -95,11 +95,10 @@ Syscall dispatch, `kernel/files` (clones, `O_TRUNC`), `coredump` (`write_at`), `
 
 - Drop `OpenFile` borrows before blocking or `cx.unlocked`; thread `pos_held` across nested helpers; keep `IO_SCRATCH` sliced strictly to populated bytes.
 - Run `truncating` before `host.set_len` and `punch_tmpfs_maps` before tmpfs hole punches (`change_file_maps` skips mutably borrowed `Mm`s).
-- `write_regular_zero_copy` and `write_regular_bkl` re-validate flags/seals (and `write_regular_bkl` also `eff_offset`/`fsize_room`/`tmpfs_write_room`) after `prepare_write` drops BKL, whereas `write_local` only rechecks `tmpfs_write_room` (`cow && tmpfs.is_some()`).
+- `write_regular_zero_copy` and `write_regular_bkl` re-validate flags/seals (and `write_regular_bkl` also `fsize_room`/`tmpfs_write_room`) after `prepare_write` drops BKL, whereas `write_local` only rechecks `tmpfs_write_room` (`cow && tmpfs.is_some()`).
 
 ## Confirmed bugs / technical debt
 
-- `local_write` checks `Some(off)` before `append`, so positional `pwrite`/`pwrite64` on an `O_APPEND` regular file writes at `off` instead of appending at EOF (LTP `pwrite04`/`pwrite04_64` on both Tier 1 and Tier 3).
 - On `FileKind::Host`/`HostOwned` regular stdio lacking host `O_APPEND`, `pwritev2(..., -1, RWF_APPEND)` passes `offset = None` through `append_offset` and writes at the current host fd position instead of EOF.
 - `try_share` switches `dst` before best-effort `rehome` (skipped busy/failed reopens keep old fds); `opens_of` silently skips mutably borrowed handles.
 - Logical memfd tails support descriptor reads and seeks, while writes and mappings still require host-representable backing.

@@ -4507,7 +4507,12 @@ impl Vfs {
 
     /// `node` is in a read-only mount or filesystem: changing it is EROFS.
     pub(crate) fn readonly(&self, node: &Node) -> bool {
-        self.mount_flags(node).is_some_and(|f| f & ms::RDONLY != 0) || self.sb_readonly_node(node)
+        self.readonly_mount(node.mnt())
+    }
+
+    /// Mount `mnt` or its underlying filesystem is read-only: changing it is EROFS.
+    pub(crate) fn readonly_mount(&self, mnt: MountId) -> bool {
+        self.with_mount(mnt, |m| m.flags & ms::RDONLY != 0 || self.sb_readonly(m)) == Some(true)
     }
 
     /// `node`'s filesystem instance itself is read-only (Linux's `sb_rdonly`), regardless of the

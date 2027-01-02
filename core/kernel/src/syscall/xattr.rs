@@ -46,6 +46,7 @@ pub(super) fn setxattr(
     size: usize,
     flags: u32,
 ) -> SysResult {
+    check_target_fd(cx, target)?;
     if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -103,6 +104,7 @@ pub(super) fn getxattr(
     value: u64,
     size: usize,
 ) -> SysResult {
+    check_target_fd(cx, target)?;
     let name = read_name(cx, name)?;
     let node = node_of(cx, target)?;
     if let Node::Fuse(_, f) = node {
@@ -158,8 +160,9 @@ pub(super) fn getxattr(
 }
 
 pub(super) fn listxattr(cx: &mut Cx<'_>, target: Target, list: u64, size: usize) -> SysResult {
+    let node = node_of(cx, target)?;
     // A FUSE daemon's list is passed on as it is (6.1's fuse_listxattr)
-    if let Node::Fuse(_, f) = node_of(cx, target)? {
+    if let Node::Fuse(_, f) = node {
         let vfs = cx.vfs()?;
         vfs.fuse_permission(&cx.cred(), f, 0)?;
         let size = size.min(XATTR_SIZE_MAX);
@@ -168,7 +171,7 @@ pub(super) fn listxattr(cx: &mut Cx<'_>, target: Target, list: u64, size: usize)
             Ok(v) => reply(cx, list, size, &v),
         };
     }
-    let names = match node_of(cx, target)? {
+    let names = match node {
         Node::Store(_, ino) => cx.vfs()?.store().list_xattr(ino)?,
         Node::Pseudo(..) | Node::Fuse(..) => Vec::new(),
         // The overlay's own attributes are not listed (Linux's ovl_listxattr)
@@ -194,6 +197,7 @@ pub(super) fn listxattr(cx: &mut Cx<'_>, target: Target, list: u64, size: usize)
 }
 
 pub(super) fn removexattr(cx: &mut Cx<'_>, target: Target, name: u64) -> SysResult {
+    check_target_fd(cx, target)?;
     let name = read_name(cx, name)?;
     let node = node_of(cx, target)?;
     if let Node::Fuse(_, f) = node {
@@ -381,6 +385,18 @@ fn read_name(cx: &Cx<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
         return Err(Errno::EOPNOTSUPP);
     }
     Ok(name)
+}
+
+/// Validates a descriptor target (`fdget`): closed and `O_PATH` descriptors fail with `EBADF`
+/// before `flags`, `name`, or `value` checks, matching Linux 6.12's `f*xattr` syscalls.
+fn check_target_fd(cx: &Cx<'_>, target: Target) -> Result<(), Errno> {
+    if let Target::Fd(fd) = target {
+        let file = cx.fds().get(fd)?;
+        if file.borrow().flags & oflags::O_PATH != 0 {
+            return Err(Errno::EBADF);
+        }
+    }
+    Ok(())
 }
 
 /// Finds the object's node; EOPNOTSUPP for files not in a filesystem.
@@ -769,6 +785,66 @@ mod tests {
             assert_eq!(
                 call_getxattr(cx, addr, b"/merged/bin", XATTR_NAME_CAPS),
                 Err(Errno::EINVAL)
+            );
+        });
+    }
+
+    #[test]
+    fn fd_xattr_rejects_opath_and_bad_fd_before_name_flags_and_value() {
+        use super::listxattr;
+        use crate::fd::oflags;
+        use crate::syscall::fs::openat;
+        with_guest(0, |cx, addr, _| {
+            write_cstr(cx, addr, b"/tmp");
+            write_cstr(cx, addr + 128, b"foo"); // invalid xattr namespace prefix
+            write_cstr(cx, addr + 192, b"user.ok");
+            let opath = openat(cx, super::AT_FDCWD, addr, oflags::O_PATH, 0).unwrap() as i32;
+            for fd in [opath, 9999] {
+                assert_eq!(
+                    getxattr(cx, Target::Fd(fd), addr + 128, 0, 0),
+                    Err(Errno::EBADF)
+                );
+                assert_eq!(
+                    setxattr(cx, Target::Fd(fd), addr + 128, 1, 1, 99),
+                    Err(Errno::EBADF)
+                );
+                assert_eq!(
+                    setxattr(cx, Target::Fd(fd), addr + 128, addr + 256, 1, 0),
+                    Err(Errno::EBADF)
+                );
+                assert_eq!(
+                    removexattr(cx, Target::Fd(fd), addr + 128),
+                    Err(Errno::EBADF)
+                );
+                assert_eq!(listxattr(cx, Target::Fd(fd), 0, 0), Err(Errno::EBADF));
+            }
+            // Valid non-filesystem fd (anonymous pipe) still validates flags/value/name before
+            // returning EOPNOTSUPP.
+            crate::syscall::fs::pipe2(cx, addr + 512, 0).unwrap();
+            let mut pipe_fds = [0u8; 8];
+            cx.mm()
+                .read(UserSlice::new(addr + 512, 8), &mut pipe_fds)
+                .unwrap();
+            let pipe_fd = i32::from_le_bytes(pipe_fds[..4].try_into().unwrap());
+            assert_eq!(
+                setxattr(cx, Target::Fd(pipe_fd), addr + 192, addr + 256, 1, 99),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(
+                setxattr(cx, Target::Fd(pipe_fd), addr + 192, 1, 1, 0),
+                Err(Errno::EFAULT)
+            );
+            assert_eq!(
+                getxattr(cx, Target::Fd(pipe_fd), addr + 128, 0, 0),
+                Err(Errno::EOPNOTSUPP)
+            );
+            assert_eq!(
+                getxattr(cx, Target::Fd(pipe_fd), addr + 192, 0, 0),
+                Err(Errno::EOPNOTSUPP)
+            );
+            assert_eq!(
+                listxattr(cx, Target::Fd(pipe_fd), 0, 0),
+                Err(Errno::EOPNOTSUPP)
             );
         });
     }

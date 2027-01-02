@@ -3467,21 +3467,6 @@ pub(super) fn append_offset(
     Ok(offset)
 }
 
-fn regular_append_offset(
-    cx: &Cx<'_>,
-    file: &OpenFile,
-    offset: Option<u64>,
-    append: bool,
-) -> Result<Option<u64>, Errno> {
-    if offset.is_some()
-        && append
-        && let FileKind::Regular { ino, file, .. } = &file.kind
-    {
-        return Ok(Some(regular_size(&*cx.vfs()?, *ino, file)?));
-    }
-    Ok(offset)
-}
-
 /// splice: moves data between a pipe and another file (or two pipes). Copies through a host
 /// buffer, not zero-copy. When to wait follows Linux 6.1's `do_splice`: between two pipes, for data
 /// and then for room unless `SPLICE_F_NONBLOCK` or either end's `O_NONBLOCK`; from a pipe, for
@@ -4136,11 +4121,6 @@ fn vectored_inner(
         io.for_write(&file.borrow(), noappend)
     } else {
         io
-    };
-    let offset = if write && !noappend {
-        regular_append_offset(cx, &file.borrow(), offset, io.append)?
-    } else {
-        offset
     };
     let vecs = iovecs(cx, iov, count)?;
     let empty = vecs.iter().all(|v| v.1 == 0);
@@ -5470,22 +5450,6 @@ fn read_regular_native(
     Ok(!fallback)
 }
 
-/// For positional writes to an `FS_APPEND_FL` inode, resolves the effective write offset to the
-/// current file size; otherwise returns `offset` unchanged.
-fn append_inode_offset(
-    cx: &Cx<'_>,
-    f: &OpenFile,
-    offset: Option<u64>,
-    flags: u32,
-) -> Result<Option<u64>, Errno> {
-    if offset.is_some() && flags & inode_flags::APPEND != 0 {
-        let (ino, host, _) = f.regular_backing().ok_or(Errno::EBADF)?;
-        Ok(Some(regular_size(&*cx.vfs()?, ino, host)?))
-    } else {
-        Ok(offset)
-    }
-}
-
 /// Checks memfd write/grow seals for a write of `len` bytes at `offset` (or EOF when `append`).
 fn check_write_seals(
     cx: &Cx<'_>,
@@ -5495,10 +5459,10 @@ fn check_write_seals(
     append: bool,
 ) -> Result<(), Errno> {
     check_seals(cx, f, true, |size| {
-        let pos = match offset {
-            Some(off) => off,
-            None if append => size,
-            None => f.pos,
+        let pos = if append {
+            size
+        } else {
+            offset.unwrap_or(f.pos)
         };
         size.max(pos + len as u64)
     })
@@ -5813,7 +5777,6 @@ fn write_regular_bkl(
     file: &FileRef,
     ino: Ino,
     cow: bool,
-    flags: u32,
     mut append: bool,
     buf: u64,
     len: usize,
@@ -5821,7 +5784,6 @@ fn write_regular_bkl(
     defer_sync: bool,
 ) -> SysResult {
     let mut done = 0;
-    let mut eff_offset = offset;
     let mut allowed = len;
     let mut tmpfs = None;
     let mut chunk = IoScratch::take(len.min(IO_CHUNK));
@@ -5838,24 +5800,21 @@ fn write_regular_bkl(
             return Err(e);
         }
         if !prepped {
-            eff_offset = append_inode_offset(cx, &file.borrow(), offset, flags)?;
-            let (room, before) = tmpfs_write_room(cx, &file.borrow(), eff_offset, len, append)?;
+            let (room, before) = tmpfs_write_room(cx, &file.borrow(), offset, len, append)?;
             allowed = room;
             tmpfs = before;
-            check_write_seals(cx, &file.borrow(), eff_offset, allowed, append)?;
+            check_write_seals(cx, &file.borrow(), offset, allowed, append)?;
             if cow {
                 prepare_write(cx, file, None)?;
-                // `make_private` released the BKL; refresh flags, append state, offset, tmpfs room
-                // and seals.
+                // `make_private` released the BKL; refresh flags, append state, tmpfs room and
+                // seals.
                 let flags = checked_write_flags(cx, &file.borrow())?;
                 append = append || flags & inode_flags::APPEND != 0;
-                eff_offset = append_inode_offset(cx, &file.borrow(), offset, flags)?;
-                allowed = fsize_room_for_write(cx, &file.borrow(), eff_offset, len, append, flags)?;
-                let (room, before) =
-                    tmpfs_write_room(cx, &file.borrow(), eff_offset, allowed, append)?;
+                allowed = fsize_room_for_write(cx, &file.borrow(), offset, len, append, flags)?;
+                let (room, before) = tmpfs_write_room(cx, &file.borrow(), offset, allowed, append)?;
                 tmpfs = before;
                 allowed = room;
-                check_write_seals(cx, &file.borrow(), eff_offset, allowed, append)?;
+                check_write_seals(cx, &file.borrow(), offset, allowed, append)?;
             }
             remove_privs(cx, ino)?;
             prepped = true;
@@ -5864,7 +5823,7 @@ fn write_regular_bkl(
         if n == 0 {
             break;
         }
-        let chunk_off = eff_offset.map(|o| o + done as u64);
+        let chunk_off = offset.map(|o| o + done as u64);
         match local_write(cx, &mut file.borrow_mut(), &chunk[..n], chunk_off, append) {
             Ok(k) => {
                 done += k;
@@ -6026,7 +5985,6 @@ pub(super) fn write_file_with(
     io: IoFlags,
 ) -> SysResult {
     let io = io.for_write(&file.borrow(), false);
-    let offset = regular_append_offset(cx, &file.borrow(), offset, io.append)?;
     write_file_inner(cx, file, buf, len, offset, io, false, false)
 }
 
@@ -6072,20 +6030,9 @@ fn write_file_inner(
     let (len, mut prechecked_flags) =
         fsize_allowed_flags(cx, &file.borrow(), offset, len, io.append)?;
     enum RegularWriteMode {
-        ZeroCopy {
-            ino: Ino,
-            cow: bool,
-        },
-        NativeOffBkl {
-            ino: Ino,
-            cow: bool,
-        },
-        BklHeld {
-            ino: Ino,
-            cow: bool,
-            flags: u32,
-            append: bool,
-        },
+        ZeroCopy { ino: Ino, cow: bool },
+        NativeOffBkl { ino: Ino, cow: bool },
+        BklHeld { ino: Ino, cow: bool, append: bool },
     }
     let mut done = 0;
     let mode = if len > 0 {
@@ -6105,7 +6052,6 @@ fn write_file_inner(
                     Some(RegularWriteMode::BklHeld {
                         ino: *ino,
                         cow: *cow,
-                        flags,
                         append,
                     })
                 } else if !cx.kr().seals.contains_key(ino) {
@@ -6148,15 +6094,8 @@ fn write_file_inner(
             }
             prechecked_flags = None;
         }
-        Some(RegularWriteMode::BklHeld {
-            ino,
-            cow,
-            flags,
-            append,
-        }) => {
-            return write_regular_bkl(
-                cx, file, ino, cow, flags, append, buf, len, offset, defer_sync,
-            );
+        Some(RegularWriteMode::BklHeld { ino, cow, append }) => {
+            return write_regular_bkl(cx, file, ino, cow, append, buf, len, offset, defer_sync);
         }
         None => {}
     }
@@ -6863,7 +6802,6 @@ fn write_local(
         None => checked_write_flags(cx, &file.borrow())?,
     };
     let append = append || flags & inode_flags::APPEND != 0;
-    let offset = append_inode_offset(cx, &file.borrow(), offset, flags)?;
     let data =
         &data[..fsize_room_for_write(cx, &file.borrow(), offset, data.len(), append, flags)?];
     let (n, mut tmpfs) = tmpfs_write_room(cx, &file.borrow(), offset, data.len(), append)?;
@@ -7278,11 +7216,10 @@ fn fsize_room_for_write(
     if limit == u64::MAX || len == 0 {
         return Ok(len);
     }
-    let pos = match offset {
-        _ if flags & inode_flags::APPEND != 0 => regular_size(&*cx.vfs()?, *ino, file)?,
-        Some(off) => off,
-        None if append => regular_size(&*cx.vfs()?, *ino, file)?,
-        None => f.pos,
+    let pos = if append || flags & inode_flags::APPEND != 0 {
+        regular_size(&*cx.vfs()?, *ino, file)?
+    } else {
+        offset.unwrap_or(f.pos)
     };
     if pos >= limit {
         return Err(file_too_big(cx));
@@ -7299,10 +7236,10 @@ fn local_write(
 ) -> Result<usize, Errno> {
     match &f.kind {
         FileKind::Regular { file, ino, .. } => {
-            let pos = match offset {
-                Some(off) => off,
-                None if append => regular_size(&*cx.vfs()?, *ino, file)?,
-                None => f.pos,
+            let pos = if append {
+                regular_size(&*cx.vfs()?, *ino, file)?
+            } else {
+                offset.unwrap_or(f.pos)
             };
             let n = file.write_at(data, pos).map_err(host_errno)?;
             if offset.is_none() {
@@ -9821,10 +9758,10 @@ fn unlink(cx: &mut Cx<'_>, dirfd: i32, path: &[u8], flags: u32) -> Result<(), Er
     if inotify::active(cx.kr()) {
         let k = cx.kr();
         if rmdir {
-            inotify::deleted(k, ino, dir, name);
+            inotify::deleted(k, ino);
             inotify::dir_event(k, dir, name, inotify::IN_DELETE | inotify::IN_ISDIR, 0);
         } else {
-            unlinked_events(cx, store, ino, (dir, name));
+            unlinked_events(cx, store, ino);
             inotify::dir_event(k, dir, name, inotify::IN_DELETE, 0);
         }
     }
@@ -9930,12 +9867,12 @@ fn unlink_overlay(
     let notify_removed = |target: Ino, dir: Ino, gone: bool| {
         inotify::unlinked(k, target, dir, name);
         if rmdir {
-            inotify::deleted(k, target, dir, name);
+            inotify::deleted(k, target);
             inotify::dir_event(k, dir, name, inotify::IN_DELETE | inotify::IN_ISDIR, 0);
         } else {
             inotify::path_event(k, target, None, inotify::IN_ATTRIB);
             if gone {
-                inotify::deleted(k, target, dir, name);
+                inotify::deleted(k, target);
             }
             inotify::dir_event(k, dir, name, inotify::IN_DELETE, 0);
         }
@@ -10433,7 +10370,7 @@ pub(super) fn renameat2(
                 inotify::path_event(k, replaced, None, inotify::IN_ATTRIB | isdir);
                 inotify::path_event(k, src.0, None, inotify::IN_MOVE_SELF);
                 if isdir != 0 || vfs.store().stat(replaced).map_or(0, |st| st.nlink) == 0 {
-                    inotify::deleted(k, replaced, new_dir, new_name);
+                    inotify::deleted(k, replaced);
                 }
             }
             None => inotify::path_event(k, src.0, None, inotify::IN_MOVE_SELF),
@@ -10601,7 +10538,7 @@ fn rename_overlay(
                     inotify::path_event(k, d, None, inotify::IN_ATTRIB | isdir(st));
                     inotify::path_event(k, s, None, inotify::IN_MOVE_SELF);
                     if st.is_dir() || gone {
-                        inotify::deleted(k, d, new.0, new.1);
+                        inotify::deleted(k, d);
                     }
                 }
                 None => inotify::path_event(k, s, None, inotify::IN_MOVE_SELF),
@@ -10755,14 +10692,13 @@ fn used_store_dirs(cx: &Cx<'_>) -> std::collections::HashSet<Ino> {
     used
 }
 
-/// Link `name` of file `ino` was unlinked: the link count changed (IN_ATTRIB), and
-/// IN_DELETE_SELF when the last link is gone too. Both events are reported only to the file
-/// itself.
-fn unlinked_events(cx: &Cx<'_>, store: &Store, ino: Ino, (dir, name): (Ino, &[u8])) {
+/// A link of file `ino` was unlinked: the link count changed (IN_ATTRIB), and IN_DELETE_SELF
+/// when the last link is gone too. Both events are reported only to the file itself.
+fn unlinked_events(cx: &Cx<'_>, store: &Store, ino: Ino) {
     let k = cx.kr();
     inotify::path_event(k, ino, None, inotify::IN_ATTRIB);
     if store.attrs(ino).map_or(0, |st| st.nlink) == 0 {
-        inotify::deleted(k, ino, dir, name);
+        inotify::deleted(k, ino);
     }
 }
 
@@ -10877,21 +10813,26 @@ impl Attrs {
     fn of_fd(cx: &Cx<'_>, fd: i32) -> Result<Attrs, Errno> {
         let file = cx.fds().get(fd)?;
         let f = file.borrow();
+        if f.flags & oflags::O_PATH != 0 {
+            return Err(Errno::EBADF);
+        }
         if let Some(target) = Self::anonymous(cx, &f) {
             return Ok(target);
         }
         match &f.kind {
-            FileKind::Pty(end)
-                if !end.master && end.dev_ino.is_none() && f.flags & oflags::O_PATH == 0 =>
-            {
+            FileKind::Pty(end) if !end.master && end.dev_ino.is_none() => {
+                if end.pin && cx.vfs().is_ok_and(|vfs| vfs.readonly_mount(end.mnt)) {
+                    return Err(Errno::EROFS);
+                }
                 return Ok(Attrs::Pts(end.tty.clone()));
             }
-
-            FileKind::MessageQueue(q) => return Ok(Attrs::Mq(q.clone())),
+            FileKind::MessageQueue(q) => {
+                if !f.pseudo && cx.vfs().is_ok_and(|vfs| vfs.readonly_mount(f.mnt)) {
+                    return Err(Errno::EROFS);
+                }
+                return Ok(Attrs::Mq(q.clone()));
+            }
             _ => {}
-        }
-        if f.flags & oflags::O_PATH != 0 {
-            return Err(Errno::EBADF);
         }
         let node = f.node().ok_or(Errno::EBADF)?;
         match node {
@@ -12775,10 +12716,10 @@ fn tmpfs_write_room(
     if len == 0 || vfs.tmpfs_room(dev, own)?.is_none() {
         return Ok((len, Some(t)));
     }
-    let pos = match offset {
-        Some(off) => off,
-        None if append => t.size,
-        None => f.pos,
+    let pos = if append {
+        t.size
+    } else {
+        offset.unwrap_or(f.pos)
     };
     let end = pos.saturating_add(len as u64);
     loop {
@@ -18142,6 +18083,126 @@ pub(super) mod tests {
             // Release and reacquire the BKL so deferred `signal_later` wakes flush to `timers`.
             cx.unlocked(|| {});
             assert!(cx.shared.timers.is_signaled());
+        });
+    }
+
+    #[test]
+    fn append_positional_writes_use_eof_unless_rwf_noappend() {
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let tmp = vfs
+                .store()
+                .lookup(crate::vfs::store::ROOT, b"tmp")
+                .unwrap()
+                .unwrap();
+            let (ino, _) = vfs.store().create_file(tmp, b"app", 0o644, 0, 0).unwrap();
+            write_cstr(cx, addr, b"/tmp/app");
+            let fd =
+                openat(cx, AT_FDCWD, addr, oflags::O_RDWR | oflags::O_APPEND, 0).unwrap() as i32;
+            let file = cx.fds().get(fd).unwrap();
+
+            // Direct write_bytes with explicit offset appends to EOF without advancing f.pos.
+            assert_eq!(write_bytes(cx, &file, b"aaaa", Some(0)), Ok(4));
+            assert_eq!(file.borrow().pos, 0);
+            assert_eq!(write_bytes(cx, &file, b"bbbb", Some(0)), Ok(4));
+            assert_eq!(file.borrow().pos, 0);
+
+            // Raw pwrite(2) on an O_APPEND fd appends to EOF without advancing f.pos.
+            cx.mm()
+                .write(UserSlice::new(addr + 64, 4), b"cccc")
+                .unwrap();
+            assert_eq!(pwrite(cx, fd, addr + 64, 4, 0), Ok(4));
+            assert_eq!(file.borrow().pos, 0);
+
+            // pwritev2 with RWF_NOAPPEND overrides O_APPEND and writes at the given offset.
+            let iov_addr = addr + 128;
+            let data_addr = addr + 192;
+            cx.mm()
+                .write(UserSlice::new(data_addr, 4), b"ZZZZ")
+                .unwrap();
+            let mut iov = [0u8; 16];
+            iov[..8].copy_from_slice(&data_addr.to_le_bytes());
+            iov[8..].copy_from_slice(&4u64.to_le_bytes());
+            cx.mm().write(UserSlice::new(iov_addr, 16), &iov).unwrap();
+            assert_eq!(
+                pvectored(cx, fd, iov_addr, 1, 0, Some(RWF_NOAPPEND), true),
+                Ok(4)
+            );
+            assert_eq!(file.borrow().pos, 0);
+
+            let mut out = [0u8; 16];
+            let got = read_bytes(cx, &file, &mut out, Some(0)).unwrap();
+            assert_eq!(&out[..got], b"ZZZZbbbbcccc");
+            assert_eq!(vfs.store().stat(ino).unwrap().size, 12);
+            close(cx, fd).unwrap();
+        });
+    }
+
+    #[test]
+    fn attrs_of_fd_enforces_opath_and_readonly_mount_for_pts_and_mqueue() {
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            vfs.store()
+                .mkdir(crate::vfs::store::ROOT, b"mq_ro", 0o755, 0, 0)
+                .unwrap();
+            vfs.store()
+                .mkdir(crate::vfs::store::ROOT, b"pts_ro", 0o755, 0, 0)
+                .unwrap();
+
+            // Mount mqueue read-only and create a queue via mq_open (pseudo=true).
+            write_cstr(cx, addr, b"mqueue");
+            write_cstr(cx, addr + 32, b"/mq_ro");
+            crate::syscall::mount::mount(cx, addr, addr + 32, addr, crate::vfs::ms::RDONLY, 0)
+                .unwrap();
+            write_cstr(cx, addr + 64, b"/q1");
+            let fd_mq_int = crate::syscall::mqueue::mq_open(
+                cx,
+                addr + 64,
+                oflags::O_CREAT | oflags::O_RDWR,
+                0o600,
+                0,
+            )
+            .unwrap() as i32;
+            // Internal mq_open descriptor is not bound to the read-only mount.
+            assert_eq!(fchmod(cx, fd_mq_int, 0o644), Ok(0));
+
+            // Opening the same queue through the read-only mqueue mount fails with EROFS,
+            // while an O_PATH descriptor fails with EBADF.
+            write_cstr(cx, addr + 96, b"/mq_ro/q1");
+            let fd_mq_ro = openat(cx, AT_FDCWD, addr + 96, oflags::O_RDONLY, 0).unwrap() as i32;
+            assert_eq!(fchmod(cx, fd_mq_ro, 0o644), Err(Errno::EROFS));
+            assert_eq!(fchown(cx, fd_mq_ro, 0, 0), Err(Errno::EROFS));
+            let fd_mq_opath = openat(cx, AT_FDCWD, addr + 96, oflags::O_PATH, 0).unwrap() as i32;
+            assert_eq!(fchmod(cx, fd_mq_opath, 0o644), Err(Errno::EBADF));
+
+            // Mount a new devpts instance read-write, open a PTY pair, remount read-only, and
+            // verify fchmod/fchown on the pinned slave fd fail with EROFS.
+            write_cstr(cx, addr + 128, b"devpts");
+            write_cstr(cx, addr + 160, b"/pts_ro");
+            write_cstr(cx, addr + 192, b"newinstance,ptmxmode=0666");
+            crate::syscall::mount::mount(cx, addr + 128, addr + 160, addr + 128, 0, addr + 192)
+                .unwrap();
+            write_cstr(cx, addr + 256, b"/pts_ro/ptmx");
+            let master = openat(cx, AT_FDCWD, addr + 256, oflags::O_RDWR, 0).unwrap() as i32;
+            cx.mm()
+                .write(UserSlice::new(addr + 320, 4), &0i32.to_le_bytes())
+                .unwrap();
+            ioctl(cx, master, 0x4004_5431 /* TIOCSPTLCK */, addr + 320).unwrap();
+            write_cstr(cx, addr + 352, b"/pts_ro/0");
+            let slave = openat(cx, AT_FDCWD, addr + 352, oflags::O_RDWR, 0).unwrap() as i32;
+            crate::syscall::mount::mount(
+                cx,
+                0,
+                addr + 160,
+                0,
+                libc::MS_REMOUNT | crate::vfs::ms::RDONLY,
+                0,
+            )
+            .unwrap();
+            assert_eq!(fchmod(cx, slave, 0o620), Err(Errno::EROFS));
+            assert_eq!(fchown(cx, slave, 0, 0), Err(Errno::EROFS));
+            let slave_opath = openat(cx, AT_FDCWD, addr + 352, oflags::O_PATH, 0).unwrap() as i32;
+            assert_eq!(fchmod(cx, slave_opath, 0o620), Err(Errno::EBADF));
         });
     }
 }

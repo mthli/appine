@@ -15,16 +15,17 @@
 //!   and, as on Linux, events still go to the original directory.
 //! - `IN_CLOSE_*` is reported when the last reference to the open file is released ([`Opened`]
 //!   dropped), the same as Linux's fput.
-//! - `IN_DELETE_SELF` is reported when the last link is removed; while files opened through the
-//!   removed name are still open, it is reported after they have all closed ([`deleted`]), the
-//!   same as Linux reporting it when the last reference to the dentry is released.
+//! - `IN_DELETE_SELF` is reported when the last link is removed; while any file description for
+//!   the inode is still open, it is reported after they have all closed ([`deleted`]), the same
+//!   as Linux reporting it when the last reference to the inode is released.
 //! - Events on directories carry `IN_ISDIR`; `IN_DELETE_SELF` and `IN_MOVE_SELF` do not, as
 //!   inotify always has (Linux leaves it out deliberately for compatibility with old programs).
 //! - In an overlay, watches and events are on the overlay's nodes (Linux's overlay inodes and
 //!   dentries), registered under their [`crate::vfs::overlay::key`]: what is done through the
 //!   overlay is reported to the node and its overlay directory, not to the layers' inodes behind
 //!   it, which copying up changes. Linux's overlay also changes the upper layer through the VFS,
-//!   which reports there too; here only creations are also reported to the upper directory.
+//!   which reports there too; here upper-layer copy-up, creation, link, unlink, rename, and
+//!   attribute changes are reported to upper watches before the overlay's own watches.
 //! - Watches can be added on synthetic filesystems, but only cgroup2 files and directories get
 //!   events ([`kernfs_modified`]).
 //! - As on Linux: an event identical to the unread event at the tail of the queue is merged; once
@@ -398,30 +399,34 @@ pub(super) fn inotify_add_watch(cx: &mut Cx<'_>, fd: i32, path: u64, mask: u32) 
             (ino, internal(vfs.dev_of(&node)))
         }
     };
-    // A cgroup2 file, or a cgroup's directory, starts being looked at for changes
-    match &node {
-        Node::Pseudo(_, PseudoNode::Cgroup(id, b"", 0)) => {
-            crate::cgroup::observe_all(cx.k(), *id);
+    let (ns_instance, is_unpinned_ns) = match &node {
+        Node::Pseudo(_, PseudoNode::NsFile(_, id)) => {
+            match cx.kr().inotify.borrow().stashed_ns(*id) {
+                Some(inst) => (inst, false),
+                None => (0, true),
+            }
         }
-        Node::Pseudo(_, PseudoNode::Cgroup(id, name, _)) => {
-            crate::cgroup::observe(cx.k(), *id, name);
-        }
-        _ => {}
-    }
-    let ns_instance = match &node {
-        Node::Pseudo(_, PseudoNode::NsFile(_, id)) => cx.kr().inotify.borrow_mut().ns_instance(*id),
-        _ => 0,
+        _ => (0, false),
     };
-    let watch = Watch {
+    let mut watch = Watch {
         node,
         mask: mask & (IN_ALL_EVENTS | IN_EXCL_UNLINK | IN_ONESHOT),
         ino,
         sdev,
         ns_instance,
     };
+    let cgroup_obs = match &watch.node {
+        Node::Pseudo(_, PseudoNode::Cgroup(id, b"", 0)) => Some((*id, None)),
+        Node::Pseudo(_, PseudoNode::Cgroup(id, name, _)) => Some((*id, Some(*name))),
+        _ => None,
+    };
     let mut i = inotify.borrow_mut();
-    // The same object already has a watch: change its mask (merged with IN_MASK_ADD)
-    if let Some((&wd, w)) = i.watches.iter_mut().find(|(_, w)| w.same_inode(&watch)) {
+    // The same object already has a watch: change its mask (merged with IN_MASK_ADD).
+    // An unpinned nsfs inode always gets a fresh monotonic instance and never matches an existing
+    // watch.
+    if !is_unpinned_ns
+        && let Some((&wd, w)) = i.watches.iter_mut().find(|(_, w)| w.same_inode(&watch))
+    {
         if mask & IN_MASK_CREATE != 0 {
             return Err(Errno::EEXIST);
         }
@@ -439,6 +444,9 @@ pub(super) fn inotify_add_watch(cx: &mut Cx<'_>, fd: i32, path: u64, mask: u32) 
         return Err(Errno::ENOSPC);
     }
     i.last_wd = i.last_wd.checked_add(1).ok_or(Errno::ENOSPC)?;
+    if is_unpinned_ns {
+        watch.ns_instance = r.alloc_ns_instance();
+    }
     r.watches.users.entry(i.uid).or_default().1 += 1;
     let wd = i.last_wd;
     if let Some(ino) = key_of(&watch.node) {
@@ -450,6 +458,17 @@ pub(super) fn inotify_add_watch(cx: &mut Cx<'_>, fd: i32, path: u64, mask: u32) 
         r.watches.sync_active();
     }
     i.watches.insert(wd, watch);
+    drop(r);
+    drop(i);
+    // Start observing a cgroup2 file or directory only after the watch is committed.
+    if let Some((id, name)) = cgroup_obs {
+        match name {
+            None => crate::cgroup::observe_all(cx.k(), id),
+            Some(name) => {
+                crate::cgroup::observe(cx.k(), id, name);
+            }
+        }
+    }
     Ok(wd as u64)
 }
 
@@ -659,11 +678,11 @@ impl Registry {
         NsPin(inner)
     }
 
-    fn ns_instance(&mut self, ns_id: u64) -> u64 {
+    fn stashed_ns(&self, ns_id: u64) -> Option<u64> {
         self.ns_stashed
             .get(&ns_id)
             .and_then(Weak::upgrade)
-            .map_or_else(|| self.alloc_ns_instance(), |existing| existing.instance)
+            .map(|existing| existing.instance)
     }
 
     fn for_each_open(&mut self, ino: Ino, mut visit: impl FnMut(u32, &mut OpenRecord)) {
@@ -1301,23 +1320,25 @@ pub(crate) fn renamed(
     }
 }
 
-/// The last link `name` of `ino` in directory `dir` was removed: report `IN_DELETE_SELF`. While
-/// files opened through this name are still open, it is reported after they have all closed.
-pub(crate) fn deleted(k: &Kernel, ino: Ino, dir: Ino, name: &[u8]) {
+/// The last link of `ino` was removed: report `IN_DELETE_SELF`. While any file description for
+/// `ino` (even one opened through a different hard link or `/proc/<pid>/fd/<n>`) is still open,
+/// defer `IN_DELETE_SELF` until they have all closed.
+pub(crate) fn deleted(k: &Kernel, ino: Ino) {
     let mut registry = k.inotify.borrow_mut();
     if !registry.watches(ino) {
         return;
     }
-    let mut open = Vec::new();
-    registry.for_each_open(ino, |slot, f| {
-        if f.at(dir, name) {
-            open.push(slot);
-        }
-    });
-    if open.is_empty() {
+    if !registry.has_open(ino) {
         registry.watches.notify(ino, None, IN_DELETE_SELF, false);
-    } else {
-        registry.watches.doomed.entry(ino).or_default().extend(open);
+        return;
+    }
+    let mut open = Vec::new();
+    registry.for_each_open(ino, |slot, _| open.push(slot));
+    let doomed = registry.watches.doomed.entry(ino).or_default();
+    for slot in open {
+        if !doomed.contains(&slot) {
+            doomed.push(slot);
+        }
     }
 }
 
@@ -1361,7 +1382,7 @@ pub(crate) fn host_change(k: &Kernel, c: &Change) {
             ino,
             is_dir: true,
         } => {
-            deleted(k, *ino, *dir, name);
+            deleted(k, *ino);
             dir_event(k, *dir, name, IN_DELETE | IN_ISDIR, 0);
         }
         Change::Removed { dir, name, ino, .. } => {
@@ -1372,7 +1393,7 @@ pub(crate) fn host_change(k: &Kernel, c: &Change) {
                 .and_then(|v| v.store().stat(*ino).ok())
                 .map_or(0, |st| st.nlink);
             if nlink == 0 {
-                deleted(k, *ino, *dir, name);
+                deleted(k, *ino);
             }
             dir_event(k, *dir, name, IN_DELETE, 0);
         }
@@ -1505,9 +1526,16 @@ mod tests {
             )
         };
         let (a, b) = (open(), open());
-        let other_name = Opened::new(registry, 7, Some((1, b"alias".to_vec())), 0, false);
+        let other_name = Opened::new(
+            registry,
+            7,
+            Some((2, b"alias".to_vec())),
+            IN_CLOSE_WRITE,
+            false,
+        );
+        unlinked(&k, 7, 2, b"alias");
         unlinked(&k, 7, 1, b"f");
-        deleted(&k, 7, 1, b"f");
+        deleted(&k, 7);
         // An exec through a still-open fd gets a new open after unlink.
         let exe = open();
         drop(a);
@@ -1517,18 +1545,22 @@ mod tests {
         // Reuse a released slot before the final doomed file closes.
         let unrelated = Opened::new(registry, 8, None, 0, false);
         drop(exe);
+        // Hard-linked alias open still keeps IN_DELETE_SELF deferred until it closes too.
+        assert_eq!(events(&i), vec![(wd, IN_CLOSE_NOWRITE, vec![])]);
+        assert!(!registry.borrow().watches.doomed.is_empty());
+        assert!(registry.borrow().has_open(7));
+        drop(other_name);
         assert_eq!(
             events(&i),
             vec![
-                (wd, IN_CLOSE_NOWRITE, vec![]),
+                (wd, IN_CLOSE_WRITE, vec![]),
                 (wd, IN_DELETE_SELF, vec![]),
                 (wd, IN_IGNORED, vec![]),
             ]
         );
         assert!(registry.borrow().watches.doomed.is_empty());
-        assert!(registry.borrow().has_open(7));
-        drop((unrelated, other_name));
         assert!(!registry.borrow().has_open(7));
+        drop(unrelated);
     }
 
     #[test]
@@ -1801,7 +1833,10 @@ mod tests {
             mask: IN_ALL_EVENTS,
             ino: ns_id,
             sdev: crate::vfs::Fs::Nsfs.dev(),
-            ns_instance: registry.borrow_mut().ns_instance(ns_id),
+            ns_instance: {
+                let mut r = registry.borrow_mut();
+                r.stashed_ns(ns_id).unwrap_or_else(|| r.alloc_ns_instance())
+            },
         };
 
         // Unpinned: each lookup allocates a distinct nsfs inode instance and does not stash.
@@ -1847,5 +1882,21 @@ mod tests {
         assert!(w7.same_inode(&w8));
         drop(pin3);
         assert!(registry.borrow().ns_stashed.is_empty());
+    }
+
+    #[test]
+    fn failed_add_watch_does_not_allocate_ns_instance() {
+        use crate::syscall::fs::tests::{with_guest, write_cstr};
+        with_guest(0, |cx, addr, _| {
+            let fd = inotify_init1(cx, 0).unwrap() as i32;
+            write_cstr(cx, addr, b"/proc/self/ns/net");
+            cx.kr().inotify.borrow_mut().max_watches = 0;
+            let before = cx.kr().inotify.borrow().next_ns_instance;
+            assert_eq!(
+                inotify_add_watch(cx, fd, addr, IN_ALL_EVENTS),
+                Err(Errno::ENOSPC)
+            );
+            assert_eq!(cx.kr().inotify.borrow().next_ns_instance, before);
+        });
     }
 }

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 7 confirmed bugs)
 >
-> Maintained: 2026-12-28 (targeted verification only since the full mapping; latest change: cached FIEMAP reservation support and added tmpfs cluster headroom check on TmpfsMapping)
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: Attrs::of_fd checks O_PATH first and enforces Vfs::readonly_mount on pinned devpts slaves and mounted mqueue fds)
 
 ## Responsibilities
 
@@ -47,7 +47,7 @@ Path resolution, mount-flag checks, tmpfs instances/accounting, `/dev` setup, `/
 
 ### Mount flags and atime
 
-- `Vfs::readonly` combines mount `MS_RDONLY` and superblock `RDONLY`. `open_store_with` checks `O_TRUNC`/RO-sb write (`EROFS`) before DAC, RO bind over writable sb after DAC + `O_NOATIME`. `open_overlay` checks `readonly` early; memfd reopen and `FS_IOC_SETFLAGS` on memfd skip `readonly`. `NODEV` blocks char/block opens; `NOEXEC` blocks exec (exempting memfds) and executable regular `mmap` (`EPERM` now, `EACCES` on `mprotect`); `NOSUID` suppresses set-id/caps. `file_accessed` / `Vfs::accessed` respect `O_NOATIME`, `RDONLY`, `NOATIME`, `NODIRATIME` (dirs only), `RELATIME`, returning `bool` so callers (`file_accessed`, `getdents64`, `exec`) invalidate `OverlayStatCache` when guest atime actually updates. `statfs_flags` encodes `ST_VALID`, mount flags, and sb `RDONLY|SYNCHRONOUS|MANDLOCK`.
+- `Vfs::readonly` delegates to `Vfs::readonly_mount(mnt)`, combining mount `MS_RDONLY` and superblock `RDONLY`. `open_store_with` checks `O_TRUNC`/RO-sb write (`EROFS`) before DAC, RO bind over writable sb after DAC + `O_NOATIME`. `open_overlay` checks `readonly` early; memfd reopen and `FS_IOC_SETFLAGS` on memfd skip `readonly`. `NODEV` blocks char/block opens; `NOEXEC` blocks exec (exempting memfds) and executable regular `mmap` (`EPERM` now, `EACCES` on `mprotect`); `NOSUID` suppresses set-id/caps. `file_accessed` / `Vfs::accessed` respect `O_NOATIME`, `RDONLY`, `NOATIME`, `NODIRATIME` (dirs only), `RELATIME`, returning `bool` so callers (`file_accessed`, `getdents64`, `exec`) invalidate `OverlayStatCache` when guest atime actually updates. `statfs_flags` encodes `ST_VALID`, mount flags, and sb `RDONLY|SYNCHRONOUS|MANDLOCK`.
 
 ### Tmpfs instances, options, accounting and eviction
 
@@ -61,7 +61,7 @@ Path resolution, mount-flag checks, tmpfs instances/accounting, `/dev` setup, `/
 - `stat_at` resolves + stats in one `Store::snapshot` (`AT_EMPTY_PATH` uses `file_stat_attrs` + `mnt_id`); `owner_out` maps `uid`/`gid` (`65534` overflow). `encode_statx_attrs` sets `STATX_BASIC_STATS`, `STATX_MNT_ID_UNIQUE` vs `STATX_MNT_ID`, `STATX_BTIME`, and store/overlay `IMMUTABLE|APPEND|NODUMP`. `statfs_of`/`fstatfs` cover store/tmpfs/overlay/FUSE/synthetic (`MQUEUE_MAGIC`, `PIPEFS_MAGIC`, `NSFS_MAGIC`).
 - `faccessat`/`faccessat2` validate flags pre-path-copy; use `for_access()` without `AT_EACCESS`. FUSE checks `access_noexec`, `fuse::access` (even `F_OK`), then `readonly`; non-FUSE checks `noexec`, `IMMUTABLE` on `W_OK`, sysctl/own-proc/DAC, then `readonly`.
 - `fileattr_ioctl` (`FS_IOC_GETFLAGS`/`SETFLAGS`) exposes `IMMUTABLE|APPEND|NODUMP|NOATIME`; `SET` checks `readonly` (except memfd), owner/`CAP_FOWNER`, init-ns `CAP_LINUX_IMMUTABLE`, copies up overlay, and calls `set_flags_open`. `IMMUTABLE`/`APPEND` block writes, truncates, `fallocate`, mutations, `O_APPEND` clearing, `RWF_NOAPPEND`, and shared writable `mmap`.
-- `Attrs::{of, of_chmod, of_fd, at, at_with}` route `fchmod*`, `fchown*`, and `utimensat` across `Store`, `Overlay` (copy-up), `Pts`, `Anon` (`Vfs::anon` + `anon_pipe_target` fast-time flush), `Mq`/`MqDir`, `Cgroup` (`pseudo::gone` -> `ENODEV`), and `Fuse`.
+- `Attrs::{of, of_chmod, of_fd, at, at_with}` route `fchmod*`, `fchown*`, and `utimensat` across `Store`, `Overlay` (copy-up), `Pts`, `Anon` (`Vfs::anon` + `anon_pipe_target` fast-time flush), `Mq`/`MqDir`, `Cgroup` (`pseudo::gone` -> `ENODEV`), and `Fuse`. `Attrs::of_fd` rejects `O_PATH` (`EBADF`) first and checks `Vfs::readonly_mount` (`EROFS`) for pinned devpts slaves (`end.pin`) and mount-opened `MessageQueue` fds (`!f.pseudo`).
 
 ### Creating, removing, renaming and `getdents64`
 
@@ -92,7 +92,6 @@ Path resolution, mount-flag checks, tmpfs instances/accounting, `/dev` setup, `/
 
 ## Confirmed bugs / technical debt
 
-- `Attrs::of_fd` matches node-less devpts slaves and `MessageQueue` fds before `O_PATH` (`EBADF`) and mount `readonly` checks (`fchmod`/`fchown`/NULL-path `utimensat` can pass where path forms return `EROFS`).
 - `file_in_use`/`dead_store_inodes` omit AIO `PendingPoll`, and unlink-time `file_in_use` treats unborrowable `OpenFile`s as unused, letting live unlinked tmpfs regulars lose quota charges early.
 - Removed tmpfs dirs/FIFOs/devices stay in the ephemeral store until collection; `used_store_dirs` misses `SCM_RIGHTS` dir fds, bind roots, and overlay dirs; `dead_store_inodes` omits ordinary dir/FIFO/device descriptions.
 - `RESOLVE_CACHED` can do store I/O or FUSE lookups; `statx` lacks `STATX_DIOALIGN`.

@@ -98,23 +98,24 @@ release build):
 
 | Workload | Tier 1 | Tier 2 | Tier 3 | PRoot (`seccomp`, `-l`) |
 |---|---:|---:|---:|---:|
-| `gcc -O2` (`-j4`, 15 C files) | 2.9× | 2.1× | 1.0× | 1.0× |
-| `go build` (cold build) | 2.7× | 2.0× | 2.0× | fails\* |
-| `node` compute (V8 JIT) | 2.1× | 1.9× | 1.2× | 1.3× |
-| `python3` sieve + JSON | 2.7× | 2.3× | 1.1× | 1.5× |
+| `gcc -O2` (`-j4`, 15 C files) | 2.9× | 2.2× | 1.0× | 1.0× |
+| `go build` (cold build) | 2.7× | 2.0× | 1.5× | fails\* |
+| `node` compute (V8 JIT) | 2.0× | 1.7× | 1.2× | 1.2× |
+| `python3` sieve + JSON | 2.8× | 2.3× | 1.1× | 1.5× |
 | `gzip` (16 MiB) | 1.7× | 1.4× | 1.7×† | 1.0× |
-| `tar` + `cp -r` + `rm -rf` (1,023 files) | 2.3× | 2.3× | 2.2× | 23.7× |
-| `git status` (1,023-file repo) | 1.5× | 1.8× | 2.3× | 21.6× |
-| `find /usr -type f` | 1.2× | 1.2× | 1.2× | 40.2× |
-| Shell spawning (`100× /bin/true`) | 1.4× | 1.3× | 1.4× | 4.3× |
+| `tar` + `cp -r` + `rm -rf` (1,023 files) | 2.5× | 2.6× | 2.5× | 24.3× |
+| `git status` (1,023-file repo) | 1.5× | 1.9× | 2.3× | 22.6× |
+| `find /usr -type f` | 1.2× | 1.3× | 1.3× | 42.1× |
+| Shell spawning (`100× /bin/true`) | 1.5× | 1.4× | 1.6× | 4.2× |
 
-On Tier 3, `gcc`, `lua`, `python3`, `node`, `sqlite`, and `java` run at
-1.0–1.5× native speed, while shell pipelines, `find`, and `tar`/`cp`/`rm` stay
-at Tier 1 speed because Tier 3's default `auto` policy keeps short-lived shells
-and BusyBox utilities in-process (on Alpine, `gzip` is BusyBox, so it runs on
-Tier 1 by default; forcing native execution gives `1.1×`, †). Short-lived
-native commands such as `git status` pay ~2 ms of helper-process startup
-(`5.9 ms` vs `3.9 ms` on Tier 1), still ~9× faster than PRoot (`54.6 ms`).
+On Tier 3, `gcc`, `lua`, `python3`, `node`, `sqlite`, `java`, and `go build`
+run at 1.0–1.5× native speed, while shell pipelines, `find`, and `tar`/`cp`/`rm`
+stay at Tier 1 speed because Tier 3's default `auto` policy keeps short-lived
+shells and BusyBox utilities in-process (on Alpine, `gzip` is BusyBox, so it
+runs on Tier 1 by default; forcing native execution gives `1.1×`, †).
+Short-lived native commands such as `git status` pay ~2 ms of helper-process
+startup (`5.9 ms` vs `4.0 ms` on Tier 1), still ~10× faster than PRoot
+(`58.2 ms`).
 
 PRoot is run with `seccomp` acceleration enabled and `-l` (`--link2symlink`),
 matching Android usage where hard links are restricted. Because Appine runs as

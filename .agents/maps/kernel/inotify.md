@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-20 (full refresh: 3 research concerns, 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: atomic Watches::active flag shared with Shared::inotify_active to gate BKL-free reads, plus pre-existing hardlink deleted() bug noted)
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: hardlink-safe deleted() deferral across all inode opens, post-validation cgroup/nsfs watch side effects, and doc comment sync)
 
 ## Responsibilities
 
@@ -43,7 +43,7 @@ Outside the module: VFS stores, tmpfs, overlay, and FUSE node lifetimes (`kernel
 
 - `inotify_init1(flags)` accepts only `O_CLOEXEC | O_NONBLOCK` (`EINVAL`), enforces `users[euid].0 < max_instances` (`EMFILE`), snapshots `Registry::max_queued` into `Inotify::max_queued`, wraps `FileKind::Inotify` (`O_RDONLY | (flags & O_NONBLOCK)`), and drops cleanly to return the instance count if `install_fd` fails.
 - `inotify_add_watch(fd, path, mask)` rejects empty `mask & IN_ALL_EVENTS` or simultaneous `IN_MASK_ADD | IN_MASK_CREATE` (`EINVAL`), resolves `lookup_at(..., mask & IN_DONTFOLLOW == 0)`, unwraps `PseudoNode::OpenFd` (to `ovl`, `regular_backing()`, or `source.node()`) and `PseudoNode::OpenExe` (to `Node::Fuse` or `exe.backing()`), enforces `IN_ONLYDIR` (`ENOTDIR`), and checks `MAY_READ` on `Store`/`Overlay`/`Fuse` (skipping permission checks on `Pseudo`).
-- Device and key encoding: `sdev = (major << 20) | minor` (`NsFile` forces `Fs::Nsfs.dev()`). `key_of` uses disjoint 64-bit namespaces: `Store < 1 << 62` (durable `< 1 << 61`, ephemeral `[1 << 61, 1 << 62)`), cgroup `01` (`1 << 62 | ...`), overlay `10` (`1 << 63 | ...`), FUSE `11` (`3 << 62 | ...`); other `PseudoNode`s return `None` (registered only on `Inotify::watches`, receiving only `IN_IGNORED`). Watching a cgroup triggers `cgroup::observe` / `observe_all`; `NsFile` calls `Registry::ns_instance` (reusing an active stashed `NsPin` instance or allocating a fresh `next_ns_instance` without inserting into `ns_stashed`).
+- Device and key encoding: `sdev = (major << 20) | minor` (`NsFile` forces `Fs::Nsfs.dev()`). `key_of` uses disjoint 64-bit namespaces: `Store < 1 << 62` (durable `< 1 << 61`, ephemeral `[1 << 61, 1 << 62)`), cgroup `01` (`1 << 62 | ...`), overlay `10` (`1 << 63 | ...`), FUSE `11` (`3 << 62 | ...`); other `PseudoNode`s return `None` (registered only on `Inotify::watches`, receiving only `IN_IGNORED`). `NsFile` peeks `Registry::stashed_ns` read-only for matching, only allocating `alloc_ns_instance` and enabling `cgroup::observe` / `observe_all` after `IN_MASK_CREATE` (`EEXIST`), `max_watches` (`ENOSPC`), and `last_wd` checks pass.
 - Matching `same_inode` updates the watch mask (`IN_MASK_CREATE` -> `EEXIST`; `IN_MASK_ADD` ORs into `mask & (IN_ALL_EVENTS | IN_EXCL_UNLINK | IN_ONESHOT)`) and returns existing `wd`. New watches enforce `users[uid].1 < max_watches` and `last_wd.checked_add(1)` (`ENOSPC`, monotonic never wrapping).
 - `inotify_rm_watch` removes `wd` (`EINVAL` if missing), emits `(wd, IN_IGNORED, 0, [])`, uncharges user watch count, and prunes `by_ino`/`doomed`. `Inotify::drop` uses `registry.try_borrow_mut()` to uncharge instances/watches and prune dead weak watchers.
 - `/proc/sys/fs/inotify/*` reads/writes `Registry::{max_queued, max_instances, max_watches}` (`<= i32::MAX`); `max_queued` affects newly initialized instances only, while instance/watch caps apply immediately. `Inotify::fdinfo` formats watches in `BTreeMap` order with `fhandle` bytes for `Node::Store`.
@@ -88,11 +88,8 @@ Outside the module: VFS stores, tmpfs, overlay, and FUSE node lifetimes (`kernel
 ## Confirmed bugs / technical debt
 
 - **Missing `MAY_READ` check on `Node::Pseudo` (`syscall/inotify.rs` `inotify_add_watch`)**: Synthetic files without read permissions (e.g. write-only sysctls/cgroups or restricted `/proc/<pid>/mem`) can still be watched.
-- **Pre-validation side effects in `inotify_add_watch`**: `cgroup::observe` / `observe_all` and `Registry::ns_instance` mutate cgroup observation state and `next_ns_instance` before `IN_MASK_CREATE` (`EEXIST`), `max_watches` (`ENOSPC`), and `last_wd` overflow checks.
 - **Borrow-conflict leak in `Inotify::drop` / `NsPinInner::drop`**: If `try_borrow_mut()` on `Registry` ever fails during `drop`, per-user counts and dead weak entries in `by_ino` leak (or stale `Weak` remains in `ns_stashed` until the next `pin_ns`).
 - **Second-order memfd `/proc/<pid>/fd/<n>` reopen flips `unlinked`**: First non-`O_PATH` reopen of a `memfd_create` fd preserves `unlinked = false` via `source.pseudo == true`, but the resulting `OpenFile` sets `pseudo = false`, so a second `/proc/<pid>/fd/<m>` reopen marks `unlinked = true`.
-- **Hardlink `deleted()` premature `IN_DELETE_SELF`**: `deleted(k, ino, dir, name)` collects open slots matching `f.at(dir, name)` rather than any open slot on `ino`, so unlinking the second hard link of a file opened via the first link fires `IN_DELETE_SELF` + `IN_IGNORED` immediately instead of deferring until `close` (`difftest` `inotify` section 5).
-- **Stale doc comment in `syscall/inotify.rs`**: Module header still claims only creations are reported to the overlay upper directory.
 
 ## Open questions
 
