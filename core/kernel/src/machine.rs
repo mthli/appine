@@ -868,6 +868,7 @@ impl Machine {
         crate::direct_arena::trim_idle_superblocks();
         crate::native::clear_exec_cache();
         crate::native::clear_shm_pool();
+        crate::native::drop_zygote_spare();
         crate::bug::host_call("Machine::trim_memory", || {
             let k = self.shared.lock();
             k.file_maps.clear();
@@ -1058,6 +1059,7 @@ impl Machine {
         if let Some(display) = display {
             display.shutdown();
         }
+        crate::native::drop_zygote_spare();
     }
 
     /// Takes the shutdown request the guest sent to the built-in init (busybox's reboot, halt,

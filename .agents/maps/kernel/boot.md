@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-29 (targeted verification only since the full refresh; latest change: added MachineOptions::dbt_cache_dir override for Kernel::dbt_cache in start_kernel)
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: Machine::kill_all and Machine::trim_memory synchronously drop any idle --zygote warm spare)
 
 ## Responsibilities
 
@@ -126,8 +126,8 @@ terminal bridge behaviour (`kernel/tty`).
   (reboot requests also end the run) and `wait(pid)`; without `init`, `wait(pid)` is followed by
   `kill_all`. The terminal bridge thread is joined before returning `RunReport`.
 - `kill_all` sets `k.stopping = true`, invokes `signal::group_exit` with `SIGKILL` on every live
-  group, waits for `k.tasks.is_empty()`, and calls `AudioCard::shutdown()` and
-  `DisplayBackend::shutdown()` outside the BKL.
+  group, waits for `k.tasks.is_empty()`, and calls `AudioCard::shutdown()`,
+  `DisplayBackend::shutdown()`, and `native::drop_zygote_spare()` outside the BKL.
 - `Drop for Machine` runs `kill_all()`, calls `DbtDiskCache::wait_background_loads()` and
   `DbtDiskCache::flush_pending()` if `k.dbt_cache` is set, calls `sync()`, sets `k.shutting_down =
   true`, calls `k.close_all_consoles()` and `request_wake()`, joins `timers`, and stops `watchdog`
@@ -150,7 +150,7 @@ terminal bridge behaviour (`kernel/tty`).
 - `kernel/time`: `machine::timers` worker lifetime; `kernel/exec`: `loader::{prepare,
   load_prepared}`, `read_executable`, `interp_label`, `label_image`; `kernel/native`:
   `resolve_helper_launch`, `reserve_for_exec`, `fast_svc_enabled`, `spawn_and_load`,
-  `NativeThread::new_main`, `STACK_TOP`/`STACK_SIZE`; `kernel/tty`: `terminal::{attach, detach}`,
+  `drop_zygote_spare`, `NativeThread::new_main`, `STACK_TOP`/`STACK_SIZE`; `kernel/tty`: `terminal::{attach, detach}`,
   `Winsize`, `terminal::bridge`.
 - `kernel/signal`: `SigHandlers`, `SigInfo`, `signal::{send_to_group, group_exit}`.
 - `kernel/vfs` / `kernel/store`: `Vfs::open_with_devices`, `Offline::Boot`, store waker,

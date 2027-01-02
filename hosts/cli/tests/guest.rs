@@ -7002,6 +7002,649 @@ void _start(void) {
     }
 }
 
+fn proc_status_field(pid: i32, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix(key).map(|rest| rest.trim().to_string()))
+}
+
+fn proc_children_of(ppid: i32) -> Vec<i32> {
+    let ppid_s = ppid.to_string();
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if proc_status_field(pid, "PPid:").as_deref() == Some(ppid_s.as_str()) {
+            out.push(pid);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn wait_for_children_count(ppid: i32, expected: usize) -> Vec<i32> {
+    let mut kids = Vec::new();
+    for _ in 0..50 {
+        kids = proc_children_of(ppid);
+        if kids.len() == expected {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    kids
+}
+
+fn find_zygote_child(parent_pid: i32, helper_name: &str) -> i32 {
+    for pid in proc_children_of(parent_pid) {
+        let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let cmd_s = String::from_utf8_lossy(&cmd);
+        if cmd_s.contains(helper_name) && cmd_s.contains("--zygote") {
+            return pid;
+        }
+    }
+    panic!("expected live --zygote helper under parent pid {parent_pid}");
+}
+
+#[test]
+fn tier3_t14_zygote_warm_spare_lifecycle_gating_recovery_and_reclaim() {
+    use std::time::Duration;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping tier3_t14_zygote_warm_spare: no C compiler");
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_t14.so");
+    let (_, guest_src_base) = output("tier3_t14_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_t14_bin");
+    let (_, store_dir) = output("tier3_t14_store");
+    let (_, empty_dir) = output("tier3_t14_empty");
+    let (_, tar_base) = output("tier3_t14_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+#define SYS_mkdirat      34
+#define SYS_mount        40
+#define SYS_openat       56
+#define SYS_close        57
+#define SYS_read         63
+#define SYS_write        64
+#define SYS_exit_group   94
+#define SYS_getpid       172
+#define SYS_clone        220
+#define SYS_execve       221
+#define SYS_mmap         222
+#define SYS_wait4        260
+
+#define AT_FDCWD         (-100)
+#define O_WRONLY         1
+#define PROT_READ        1
+#define PROT_WRITE       2
+#define MAP_PRIVATE      0x02
+#define MAP_ANONYMOUS    0x20
+#define SIGCHLD          17
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                     : "memory", "cc");
+    return x0;
+}
+
+static void write_str(const char *s) {
+    long n = 0;
+    while (s[n]) n++;
+    sc6(SYS_write, 1, (long)s, n, 0, 0, 0);
+}
+
+static int streq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static long spawn_mode(const char *self, const char *arg, char *const envp[]) {
+    long pid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid < 0) sc6(SYS_exit_group, 20, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        char *argv_w[3] = { (char *)self, (char *)arg, (char *)0 };
+        sc6(SYS_execve, (long)self, (long)argv_w, (long)envp, 0, 0, 0);
+        sc6(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+    }
+    return pid;
+}
+
+static void wait_ok(long pid) {
+    int st = 0;
+    long w = sc6(SYS_wait4, pid, (long)&st, 0, 0, 0, 0);
+    if (w != pid || (st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0) {
+        write_str("WAIT_FAIL\n");
+        sc6(SYS_exit_group, 30, 0, 0, 0, 0, 0);
+    }
+}
+
+void _start_c(uint64_t *sp) {
+    uint64_t argc = sp[0];
+    char **argv = (char **)(sp + 1);
+    const char *self = (argc > 0 && argv[0]) ? argv[0] : "/t14_guest";
+    const char *mode = (argc > 1 && argv[1]) ? argv[1] : "worker";
+
+    if (streq(mode, "worker")) {
+        if (sc6(SYS_getpid, 0, 0, 0, 0, 0, 0) <= 0) {
+            sc6(SYS_exit_group, 2, 0, 0, 0, 0, 0);
+        }
+        sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+
+    if (streq(mode, "hold_child")) {
+        write_str("CHILD_READY\n");
+        char b = 0;
+        sc6(SYS_read, 0, (long)&b, 1, 0, 0, 0);
+        sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+
+    if (streq(mode, "hold")) {
+        write_str("READY\n");
+        char *env_native[2] = { (char *)"APPINE_NATIVE_EXEC=1", (char *)0 };
+        for (;;) {
+            char cmd = 0;
+            long r = sc6(SYS_read, 0, (long)&cmd, 1, 0, 0, 0);
+            if (r <= 0 || cmd == 'q') break;
+            if (cmd == 'h') {
+                /* Spawn a holding child sharing stdin so host can observe spare PID takeover. */
+                long cpid = spawn_mode(self, "hold_child", env_native);
+                /* Wait for child to finish once host sends 'c' (read by child) or closes. */
+                wait_ok(cpid);
+                write_str("CHILD_DONE\n");
+            } else if (cmd == 'w') {
+                long cpid = spawn_mode(self, "worker", env_native);
+                wait_ok(cpid);
+                write_str("WORKER_OK\n");
+            } else if (cmd == 'b') {
+                long pids[6];
+                for (int i = 0; i < 6; i++) {
+                    pids[i] = spawn_mode(self, "worker", env_native);
+                }
+                for (int i = 0; i < 6; i++) {
+                    wait_ok(pids[i]);
+                }
+                write_str("BURST_OK\n");
+            } else if (cmd == 'o') {
+                /* Trigger cgroup memory.high -> handle_memory_high -> reclaim_dbt_memory ->
+                 * drop_zygote_spare_nonblocking() under the BKL. */
+                sc6(SYS_mkdirat, AT_FDCWD, (long)"/cg", 0755, 0, 0, 0);
+                long mr = sc6(SYS_mount, (long)"cgroup2", (long)"/cg", (long)"cgroup2", 0, 0, 0);
+                if (mr < 0) {
+                    write_str("CG_MOUNT_FAIL\n");
+                    sc6(SYS_exit_group, 41, 0, 0, 0, 0, 0);
+                }
+                int fd = (int)sc6(SYS_openat, AT_FDCWD, (long)"/cg/cgroup.subtree_control", O_WRONLY, 0, 0, 0);
+                if (fd >= 0) {
+                    sc6(SYS_write, fd, (long)"+memory", 7, 0, 0, 0);
+                    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+                }
+                sc6(SYS_mkdirat, AT_FDCWD, (long)"/cg/sub", 0755, 0, 0, 0);
+                fd = (int)sc6(SYS_openat, AT_FDCWD, (long)"/cg/sub/cgroup.procs", O_WRONLY, 0, 0, 0);
+                if (fd < 0) {
+                    write_str("CG_PROCS_FAIL\n");
+                    sc6(SYS_exit_group, 42, 0, 0, 0, 0, 0);
+                }
+                sc6(SYS_write, fd, (long)"0", 1, 0, 0, 0);
+                sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+                /* Touch 1 MiB private anon so child cgroup usage > 4096 B triggers memory.high. */
+                long p = sc6(SYS_mmap, 0, 1048576, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p > 0) {
+                    volatile uint8_t *buf = (volatile uint8_t *)(uintptr_t)p;
+                    for (long off = 0; off < 1048576; off += 4096) buf[off] = 1;
+                }
+                fd = (int)sc6(SYS_openat, AT_FDCWD, (long)"/cg/sub/memory.high", O_WRONLY, 0, 0, 0);
+                if (fd < 0) {
+                    write_str("CG_HIGH_FAIL\n");
+                    sc6(SYS_exit_group, 43, 0, 0, 0, 0, 0);
+                }
+                sc6(SYS_write, fd, (long)"4096", 4, 0, 0, 0);
+                sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+                write_str("OOM_HIGH_OK\n");
+            }
+        }
+        sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    }
+
+    sc6(SYS_exit_group, 1, 0, 0, 0, 0, 0);
+}
+
+__asm__(
+    ".global _start\n"
+    "_start:\n"
+    "  mov x0, sp\n"
+    "  b _start_c\n"
+);
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    let cc_status = Command::new(&cc)
+        .args([
+            "-O2",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-fno-stack-protector",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wl,--build-id=none",
+            "-o",
+        ])
+        .arg(&guest_bin_path)
+        .arg(&guest_src_path)
+        .status()
+        .expect("compile t14 guest");
+    assert!(cc_status.success(), "t14 guest compile failed");
+
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::copy(&guest_bin_path, empty_dir.join("t14_guest")).unwrap();
+    let tar_status = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&empty_dir)
+        .arg(".")
+        .status()
+        .expect("tar");
+    assert!(tar_status.success());
+
+    let import = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs", store_dir.to_str().unwrap(), "--import"])
+        .arg(&tar_path)
+        .output()
+        .expect("import store");
+    assert!(import.status.success(), "import: {}", stderr(&import));
+
+    let read_open_fds = |pid: i32| -> Vec<u32> {
+        let mut fds: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        fds.sort_unstable();
+        fds
+    };
+    let helper_name = helper_path.file_name().unwrap().to_str().unwrap();
+
+    // A + B + C + E(OOM memory.high): live warm-spare creation, exact spare PID handoff + refill,
+    // external SIGKILL spare death recovery, 6-way parallel burst fallback, and memory.high drop.
+    {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args([
+                "--tier",
+                "3",
+                "--rootfs",
+                store_dir.to_str().unwrap(),
+                "--native-guest",
+                helper_path.to_str().unwrap(),
+                "--",
+                "/t14_guest",
+                "hold",
+            ])
+            .env("APPINE_NATIVE_EXEC", "1")
+            .env_remove("APPINE_NATIVE_MAX_PROCS")
+            .env_remove("APPINE_NATIVE_ZYGOTE_SPARE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn t14 hold");
+        let appine_pid = child.id() as i32;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read READY");
+        assert_eq!(line, "READY\n");
+
+        let zpid = find_zygote_child(appine_pid, helper_name);
+        let z_filters =
+            proc_status_field(zpid, "Seccomp_filters:").and_then(|s| s.parse::<u32>().ok());
+
+        // Wait up to 500 ms for the background 1-slot warm spare to appear alongside the active helper.
+        let kids = wait_for_children_count(zpid, 2);
+        assert_eq!(
+            kids.len(),
+            2,
+            "expected 1 active helper + 1 warm spare under --zygote, got {kids:?}"
+        );
+        // Active helper has fd 3 (SHM); idle warm spare has only fds 0..2 and 4 (no fd 3!).
+        let spare_pid1 = *kids
+            .iter()
+            .find(|&&p| !read_open_fds(p).contains(&3))
+            .unwrap_or_else(|| panic!("expected idle warm spare without fd 3 among {kids:?}"));
+        let active_pid = *kids.iter().find(|&&p| p != spare_pid1).unwrap();
+        let spare_fds = read_open_fds(spare_pid1);
+        assert!(
+            spare_fds.iter().all(|&fd| fd <= 4),
+            "warm spare leaked host fds >= 5: {spare_fds:?}"
+        );
+        assert_eq!(
+            proc_status_field(spare_pid1, "Seccomp:").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            proc_status_field(spare_pid1, "NoNewPrivs:").as_deref(),
+            Some("1")
+        );
+        if let (Some(zf), Some(sf)) = (
+            z_filters,
+            proc_status_field(spare_pid1, "Seccomp_filters:").and_then(|s| s.parse::<u32>().ok()),
+        ) {
+            assert_eq!(sf, zf, "warm spare must inherit --zygote seccomp filter");
+        }
+
+        // Trigger a holding child spawn: verify spare_pid1 is CONSUMED (gains fd 3!) and a fresh
+        // replacement spare_pid2 != spare_pid1 appears!
+        stdin.write_all(b"h").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).expect("read CHILD_READY");
+        assert_eq!(line, "CHILD_READY\n");
+
+        let kids3 = wait_for_children_count(zpid, 3);
+        assert_eq!(
+            kids3.len(),
+            3,
+            "expected 2 active helpers + 1 replacement warm spare, got {kids3:?}"
+        );
+        assert!(
+            kids3.contains(&spare_pid1) && read_open_fds(spare_pid1).contains(&3),
+            "expected warm spare {spare_pid1} to be handed off and map SHM fd 3 (fds={:?})",
+            read_open_fds(spare_pid1)
+        );
+        let spare_pid2 = *kids3
+            .iter()
+            .find(|&&p| p != active_pid && p != spare_pid1)
+            .expect("expected fresh replacement spare");
+        assert!(!read_open_fds(spare_pid2).contains(&3));
+
+        // Release hold_child (consumes 1 byte from shared stdin).
+        stdin.write_all(b"x").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).expect("read CHILD_DONE");
+        assert_eq!(line, "CHILD_DONE\n");
+
+        // B. Hostile SIGKILL of idle spare_pid2: must auto-reap (no zombie) and next spawn must
+        //    recover cleanly via sync SYS_clone and refill spare_pid3.
+        assert_eq!(unsafe { kill(spare_pid2, 9) }, 0);
+        let mut spare2_gone = false;
+        for _ in 0..50 {
+            if !proc_children_of(zpid).contains(&spare_pid2) {
+                spare2_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            spare2_gone,
+            "killed warm spare {spare_pid2} did not auto-reap"
+        );
+        stdin.write_all(b"w").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).expect("read WORKER_OK");
+        assert_eq!(line, "WORKER_OK\n");
+
+        let kids_after_recover = wait_for_children_count(zpid, 2);
+        assert_eq!(
+            kids_after_recover.len(),
+            2,
+            "expected replacement warm spare after recovery, got {kids_after_recover:?}"
+        );
+
+        // C. 6-way parallel burst spawn: must succeed and settle back to 1 active + 1 spare.
+        stdin.write_all(b"b").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).expect("read BURST_OK");
+        assert_eq!(line, "BURST_OK\n");
+        let kids_after_burst = wait_for_children_count(zpid, 2);
+        assert_eq!(
+            kids_after_burst.len(),
+            2,
+            "expected 1 active + 1 spare after 6-way burst, got {kids_after_burst:?}"
+        );
+
+        // E. Trigger cgroup memory.high -> handle_memory_high -> reclaim_dbt_memory ->
+        //    drop_zygote_spare_nonblocking(): idle warm spare must be reaped while hold stays alive.
+        stdin.write_all(b"o").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).expect("read OOM_HIGH_OK");
+        assert_eq!(line, "OOM_HIGH_OK\n");
+        let after_oom = wait_for_children_count(zpid, 1);
+        assert!(
+            after_oom == vec![active_pid],
+            "expected OOM memory.high reclaim to drop idle warm spare, remaining={after_oom:?}"
+        );
+
+        stdin.write_all(b"q").unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().expect("wait t14 hold");
+        assert!(
+            out.status.success(),
+            "t14 hold failed: status={:?}\nstderr:\n{}",
+            out.status,
+            stderr(&out)
+        );
+    }
+
+    // D. Cap & env gating: caps 16 and 32 and APPINE_NATIVE_ZYGOTE_SPARE=0 must spawn 0 spares;
+    //    caps 33 and 0 must spawn 1 warm spare.
+    for (label, max_procs, spare_env, expect_spare) in [
+        ("cap_16", Some("16"), None, false),
+        ("cap_32", Some("32"), None, false),
+        ("toggle_off", None, Some("0"), false),
+        ("cap_33", Some("33"), None, true),
+        ("cap_0", Some("0"), None, true),
+    ] {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::process::Stdio;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_appine-run"));
+        cmd.args([
+            "--tier",
+            "3",
+            "--rootfs",
+            store_dir.to_str().unwrap(),
+            "--native-guest",
+            helper_path.to_str().unwrap(),
+            "--",
+            "/t14_guest",
+            "hold",
+        ])
+        .env("APPINE_NATIVE_EXEC", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if let Some(v) = max_procs {
+            cmd.env("APPINE_NATIVE_MAX_PROCS", v);
+        } else {
+            cmd.env_remove("APPINE_NATIVE_MAX_PROCS");
+        }
+        if let Some(v) = spare_env {
+            cmd.env("APPINE_NATIVE_ZYGOTE_SPARE", v);
+        } else {
+            cmd.env_remove("APPINE_NATIVE_ZYGOTE_SPARE");
+        }
+        let mut child = cmd.spawn().expect("spawn gating check");
+        let appine_pid = child.id() as i32;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read READY");
+        assert_eq!(line, "READY\n");
+
+        let zpid = find_zygote_child(appine_pid, helper_name);
+        if expect_spare {
+            let kids = wait_for_children_count(zpid, 2);
+            assert_eq!(
+                kids.len(),
+                2,
+                "gating ({label}): expected warm spare, got {kids:?}"
+            );
+        } else {
+            std::thread::sleep(Duration::from_millis(80));
+            let kids = proc_children_of(zpid);
+            assert_eq!(
+                kids.len(),
+                1,
+                "gating ({label}): expected 0 warm spares (1 active helper only), got {kids:?}"
+            );
+        }
+
+        stdin.write_all(b"q").unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().expect("wait gating check");
+        assert!(
+            out.status.success(),
+            "gating ({label}) failed: status={:?}\nstderr:\n{}",
+            out.status,
+            stderr(&out)
+        );
+    }
+
+    // F. Isolated subprocess testing in-process Machine::trim_memory() and Machine::shutdown()
+    //    synchronous warm-spare reaping against the real compiled libappine_native_guest.so.
+    let sub = Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "tier3_t14_inproc_trim_and_shutdown",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("APPINE_T14_HELPER", &helper_path)
+        .env("APPINE_T14_STORE", &store_dir)
+        .output()
+        .expect("run inproc trim/shutdown subtest");
+    assert!(
+        sub.status.success(),
+        "tier3_t14_inproc_trim_and_shutdown failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout(&sub),
+        stderr(&sub)
+    );
+}
+
+#[test]
+#[ignore = "invoked in isolation by tier3_t14_zygote_warm_spare_lifecycle_gating_recovery_and_reclaim"]
+fn tier3_t14_inproc_trim_and_shutdown() {
+    use appine_kernel::{Machine, MachineOptions, Power, Stdio, Tier};
+    use std::time::Duration;
+
+    let helper_path = PathBuf::from(std::env::var_os("APPINE_T14_HELPER").unwrap());
+    let store_dir = PathBuf::from(std::env::var_os("APPINE_T14_STORE").unwrap());
+    let helper_name = helper_path.file_name().unwrap().to_str().unwrap();
+
+    let machine = Machine::start(&MachineOptions {
+        tier: Tier::Native,
+        native_guest: Some(helper_path.clone()),
+        rootfs: Some(store_dir),
+        dbt_cache_dir: None,
+        memory_limit: None,
+        low_port_offset: None,
+        always_map_low_ports: false,
+        exception_trace: false,
+    })
+    .expect("Machine::start Tier::Native");
+    let console = machine.open_console(24, 80).expect("open_console");
+    let _pid = machine
+        .spawn(
+            b"/t14_guest",
+            &[b"/t14_guest".to_vec(), b"hold".to_vec()],
+            &[b"APPINE_NATIVE_EXEC=1".to_vec()],
+            Stdio::Console(console),
+        )
+        .expect("spawn hold");
+
+    let zpid = find_zygote_child(std::process::id() as i32, helper_name);
+    let before_trim = wait_for_children_count(zpid, 2);
+    assert_eq!(
+        before_trim.len(),
+        2,
+        "expected active helper + warm spare before trim_memory, got {before_trim:?}"
+    );
+
+    // 1. Machine::trim_memory() synchronously drops and reaps the idle warm spare.
+    machine.trim_memory();
+    let after_trim = proc_children_of(zpid);
+    assert_eq!(
+        after_trim.len(),
+        1,
+        "expected Machine::trim_memory() to reap warm spare synchronously, got {after_trim:?}"
+    );
+
+    // 2. Spawning a worker refills the 1-slot warm spare.
+    let console2 = machine.open_console(24, 80).expect("open_console 2");
+    let wpid = machine
+        .spawn(
+            b"/t14_guest",
+            &[b"/t14_guest".to_vec(), b"worker".to_vec()],
+            &[b"APPINE_NATIVE_EXEC=1".to_vec()],
+            Stdio::Console(console2),
+        )
+        .expect("spawn worker");
+    let _ = machine.wait(wpid);
+    let after_refill = wait_for_children_count(zpid, 2);
+    assert_eq!(
+        after_refill.len(),
+        2,
+        "expected warm spare refill after post-trim worker spawn, got {after_refill:?}"
+    );
+
+    // 3. Machine::shutdown() synchronously reaps both live helpers and the idle warm spare.
+    machine.shutdown(Power::PowerOff, Duration::from_secs(2));
+    drop(machine);
+    let after_shutdown = proc_children_of(zpid);
+    assert!(
+        after_shutdown.is_empty(),
+        "expected 0 children under --zygote after Machine::shutdown(), got {after_shutdown:?}"
+    );
+}
+
 #[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {

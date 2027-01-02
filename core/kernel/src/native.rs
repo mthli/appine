@@ -441,6 +441,7 @@ const FAST_SVC_STUB_TEMPLATE_INSNS: [u32; 8] = [
 const BOOT_CMD_MAP_SEG: u32 = 1;
 const BOOT_CMD_MAP_STACK: u32 = 2;
 const BOOT_CMD_GO: u32 = 3;
+const BOOT_CMD_ATTACH_SHM: u32 = 4;
 
 const BOOT_BATCH_MAX_MSGS: usize = 68;
 const BOOT_BATCH_MAX_FDS: usize = 64;
@@ -450,6 +451,7 @@ const BOOT_INLINE_STACK_MAX: usize = NATIVE_INLINE_IN_MAX + NATIVE_INLINE_OUT_MA
 const ZYGOTE_MAGIC: u32 = 0x4150_5A47;
 const ZYGOTE_CMD_SPAWN: u32 = 1;
 const ZYGOTE_CMD_PREMAP_VDSO: u32 = 2;
+const ZYGOTE_CMD_FORK_SPARE: u32 = 3;
 
 const UNRESTRICTED_MAX_NATIVE_PROCS: usize = 2048;
 /// Conservative steady-state native helper cap on stock Android 12+ where ActivityManager's
@@ -2297,6 +2299,48 @@ fn zygote_enabled(envp: &[Vec<u8>]) -> bool {
     )
 }
 
+#[cfg(test)]
+fn zygote_spare_enabled_with_host(envp: &[Vec<u8>], host_val: Option<&[u8]>) -> bool {
+    resolve_env_with_host(
+        envp,
+        b"APPINE_NATIVE_ZYGOTE_SPARE=",
+        host_val,
+        parse_toggle,
+        true,
+    )
+}
+
+/// Whether `--zygote` may maintain a 1-slot background warm-spare child on non-constrained hosts
+/// (default `true`; set `APPINE_NATIVE_ZYGOTE_SPARE=0` to disable for A/B benchmarking/debugging).
+fn zygote_spare_enabled(envp: &[Vec<u8>]) -> bool {
+    resolve_env(
+        envp,
+        "APPINE_NATIVE_ZYGOTE_SPARE",
+        b"APPINE_NATIVE_ZYGOTE_SPARE=",
+        parse_toggle,
+        true,
+    )
+}
+
+/// Strict gating for `--zygote`'s 1-slot background warm spare: requires an unconstrained host
+/// (`!android_phantom_restricted()`) AND an unconstrained helper cap (`cap == 0 || cap > 32`) so
+/// stock Android's 32-process phantom ceiling is never tightened by an idle spare process.
+const fn allow_zygote_warm_spare_for(
+    android_restricted: bool,
+    cap: usize,
+    spare_toggle: bool,
+) -> bool {
+    spare_toggle && !android_restricted && !is_constrained_proc_cap(cap)
+}
+
+fn allow_zygote_warm_spare(cap: usize, envp: &[Vec<u8>]) -> bool {
+    allow_zygote_warm_spare_for(
+        android_phantom_restricted(),
+        cap,
+        zygote_spare_enabled(envp),
+    )
+}
+
 /// Maximum steady-state `APPINE_NATIVE_MAX_PROCS` cap treated as a constrained helper pool
 /// (matches Android's stock `max_phantom_processes = 32` budget where `ANDROID_PHANTOM_MAX_NATIVE_PROCS = 16`).
 /// When `cap == 0` (unlimited) or `cap > CONSTRAINED_POOL_MAX_PROCS` (e.g. non-Android Linux,
@@ -3636,7 +3680,11 @@ fn dup_for_map(host_fd: RawFd, readonly_only: bool) -> Result<(OwnedFd, bool), E
     Ok((unsafe { OwnedFd::from_raw_fd(duped) }, enforce_no_write))
 }
 
-fn recv_ctrl_exact_with_optional_fd(sock: RawFd, dst: &mut [u8]) -> Result<Option<OwnedFd>, Errno> {
+fn recv_ctrl_exact_with_fds_flags(
+    sock: RawFd,
+    dst: &mut [u8],
+    extra_flags: libc::c_int,
+) -> Result<(Option<OwnedFd>, Option<OwnedFd>), Errno> {
     #[repr(C, align(8))]
     struct CmsgBuf([u8; 64]);
 
@@ -3650,8 +3698,9 @@ fn recv_ctrl_exact_with_optional_fd(sock: RawFd, dst: &mut [u8]) -> Result<Optio
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.0.as_mut_ptr().cast();
     msg.msg_controllen = cbuf.0.len() as _;
+    let flags = libc::MSG_CMSG_CLOEXEC | extra_flags;
     loop {
-        let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        let n = unsafe { libc::recvmsg(sock, &mut msg, flags) };
         if n < 0 {
             let err = last_errno(libc::EIO);
             if err == Errno::EINTR {
@@ -3659,7 +3708,8 @@ fn recv_ctrl_exact_with_optional_fd(sock: RawFd, dst: &mut [u8]) -> Result<Optio
             }
             return Err(err);
         }
-        let mut received_fd: Option<OwnedFd> = None;
+        let mut fd0: Option<OwnedFd> = None;
+        let mut fd1: Option<OwnedFd> = None;
         let truncated = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
         unsafe {
             let mut cm = libc::CMSG_FIRSTHDR(&msg);
@@ -3679,8 +3729,10 @@ fn recv_ctrl_exact_with_optional_fd(sock: RawFd, dst: &mut [u8]) -> Result<Optio
                                 std::mem::size_of::<RawFd>(),
                             );
                             if fd >= 0 {
-                                if !truncated && received_fd.is_none() {
-                                    received_fd = Some(OwnedFd::from_raw_fd(fd));
+                                if !truncated && fd0.is_none() {
+                                    fd0 = Some(OwnedFd::from_raw_fd(fd));
+                                } else if !truncated && fd1.is_none() {
+                                    fd1 = Some(OwnedFd::from_raw_fd(fd));
                                 } else {
                                     libc::close(fd);
                                 }
@@ -3692,11 +3744,16 @@ fn recv_ctrl_exact_with_optional_fd(sock: RawFd, dst: &mut [u8]) -> Result<Optio
             }
         }
         if truncated || n != dst.len() as isize {
-            drop(received_fd);
+            drop(fd0);
+            drop(fd1);
             return Err(Errno::EIO);
         }
-        return Ok(received_fd);
+        return Ok((fd0, fd1));
     }
+}
+
+fn recv_ctrl_exact_with_optional_fd(sock: RawFd, dst: &mut [u8]) -> Result<Option<OwnedFd>, Errno> {
+    recv_ctrl_exact_with_fds_flags(sock, dst, 0).map(|(fd0, _)| fd0)
 }
 
 #[inline]
@@ -6501,6 +6558,91 @@ enum ZygoteSpawnErr {
     TransportDead(Errno),
 }
 
+fn pidfd_kill(fd: RawFd) {
+    unsafe {
+        libc::syscall(libc::SYS_pidfd_send_signal, fd, libc::SIGKILL, 0usize, 0u32);
+    }
+}
+
+/// Pre-forked direct-handoff warm-spare helper returned by `ZYGOTE_CMD_FORK_SPARE`.
+/// `ctrl_sock` connects directly to the spare child's `NATIVE_FD_CTRL` (fd 4) so the host boots
+/// it with 1 single `BOOT_CMD_ATTACH_SHM + BootBatch` round-trip and zero `--zygote` wakeup on
+/// the `execve` critical path.
+struct WarmSpare {
+    pid: i32,
+    pidfd: Option<OwnedFd>,
+    ctrl_sock: Option<OwnedFd>,
+    armed: bool,
+}
+
+impl WarmSpare {
+    fn new(pid: i32, pidfd: Option<OwnedFd>, ctrl_sock: OwnedFd) -> Self {
+        Self {
+            pid,
+            pidfd,
+            ctrl_sock: Some(ctrl_sock),
+            armed: true,
+        }
+    }
+
+    fn ctrl_fd(&self) -> RawFd {
+        self.ctrl_sock
+            .as_ref()
+            .expect("WarmSpare ctrl_sock present while live")
+            .as_raw_fd()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.pidfd.as_ref().is_some_and(pidfd_is_exited)
+    }
+
+    fn into_parts(mut self) -> (i32, Option<OwnedFd>, OwnedFd) {
+        self.armed = false;
+        let pid = self.pid;
+        let pidfd = self.pidfd.take();
+        let ctrl_sock = self
+            .ctrl_sock
+            .take()
+            .expect("WarmSpare ctrl_sock present on consume");
+        (pid, pidfd, ctrl_sock)
+    }
+
+    /// Synchronously kills and waits for `SA_NOCLDWAIT` reaping via `pidfd` (called OFF-BKL).
+    fn kill_and_reap_sync(mut self) {
+        self.armed = false;
+        drop(self.ctrl_sock.take());
+        if let Some(pfd) = self.pidfd.take() {
+            pidfd_kill(pfd.as_raw_fd());
+            let mut p = libc::pollfd {
+                fd: pfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            for _ in 0..8 {
+                let r = unsafe { libc::poll(&mut p, 1, 50) };
+                if r < 0 && last_errno(0) == Errno::EINTR {
+                    continue;
+                }
+                break;
+            }
+            drop(pfd);
+        }
+    }
+}
+
+impl Drop for WarmSpare {
+    fn drop(&mut self) {
+        if self.armed {
+            drop(self.ctrl_sock.take());
+            if let Some(pfd) = self.pidfd.take() {
+                // Non-blocking race-free SIGKILL via pidfd (safe even under the BKL).
+                pidfd_kill(pfd.as_raw_fd());
+                drop(pfd);
+            }
+        }
+    }
+}
+
 struct ZygoteClient {
     helper: HelperLaunch,
     pid: i32,
@@ -6510,6 +6652,10 @@ struct ZygoteClient {
     /// unkilled (preserving existing children's `PR_SET_PDEATHSIG`) while bypassing `self.sock`
     /// so future spawns fall back directly without stalling or desynchronizing the stream.
     wedged: AtomicBool,
+    /// True while a pipelined `ZYGOTE_CMD_FORK_SPARE` reply (`ZygoteResp` + `[ctrl_sock, pidfd]`)
+    /// is in-flight or queued in `self.sock`'s receive buffer. Must be drained before sending any
+    /// synchronous request on `self.sock`.
+    spare_pending: AtomicBool,
     /// Template `BootHello` returned by `ZYGOTE_CMD_PREMAP_VDSO` once static pages (`[vvar]`,
     /// `[vdso]`, `SIGRET_STUB_VA`, slot 0 altstack, and signal handlers) are pre-mapped in the
     /// Zygote. When `Some`, spawned children skip per-exec `BootHello` and `[vvar]`/`[vdso]` IPC.
@@ -6525,6 +6671,7 @@ impl ZygoteClient {
             sock,
             reaped: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
+            spare_pending: AtomicBool::new(false),
             premap_hello: None,
         }
     }
@@ -6564,6 +6711,7 @@ impl ZygoteClient {
             sock: host_sock,
             reaped: AtomicBool::new(false),
             wedged: AtomicBool::new(false),
+            spare_pending: AtomicBool::new(false),
             premap_hello: None,
         })
     }
@@ -6613,12 +6761,22 @@ impl ZygoteClient {
         Ok(resp.hello)
     }
 
-    /// Starts a fresh `--zygote` process and completes its one-time `ZYGOTE_CMD_PREMAP_VDSO`
-    /// handshake, returning both the live client and its template `BootHello`.
-    fn start_prewarmed(helper: &HelperLaunch, host_page: u64) -> Option<(Self, BootHello)> {
+    /// Starts a fresh `--zygote` process, completes its one-time `ZYGOTE_CMD_PREMAP_VDSO`
+    /// handshake, and (when `want_spare` is true) asynchronously kicks the first background
+    /// `ZYGOTE_CMD_FORK_SPARE` without waiting for it.
+    fn start_prewarmed(
+        helper: &HelperLaunch,
+        host_page: u64,
+        want_spare: bool,
+    ) -> Option<(Self, BootHello)> {
         let mut client = Self::start(helper).ok()?;
         match client.premap_vdso(host_page) {
-            Ok(hello) => Some((client, hello)),
+            Ok(hello) => {
+                if want_spare && client.request_spare_async() {
+                    ZYGOTE_SPARE_ACTIVE.store(true, Ordering::Release);
+                }
+                Some((client, hello))
+            }
             Err(_) => {
                 drop(client);
                 None
@@ -6651,6 +6809,110 @@ impl ZygoteClient {
         }
     }
 
+    /// Enqueues an 8-byte `ZYGOTE_CMD_FORK_SPARE` request non-blocking (`MSG_DONTWAIT`) so
+    /// `--zygote` forks 1 warm spare in the background while the host runs the current guest.
+    fn request_spare_async(&self) -> bool {
+        if self.wedged.load(Ordering::Acquire) || self.spare_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let req = ZygoteReq {
+            magic: ZYGOTE_MAGIC,
+            cmd: ZYGOTE_CMD_FORK_SPARE,
+        };
+        if send_ctrl_fds_flags(
+            self.sock.as_raw_fd(),
+            as_wire_bytes(&req),
+            &[],
+            libc::MSG_DONTWAIT,
+        )
+        .is_ok()
+        {
+            self.spare_pending.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Receives the pending `ZYGOTE_CMD_FORK_SPARE` reply (`ZygoteResp` + `[ctrl_sock, pidfd]`).
+    /// When the spare already finished forking in the background (the common case), returns
+    /// immediately from the kernel socket buffer with zero `--zygote` wakeup.
+    fn take_pending_spare_blocking(&self) -> Result<Option<WarmSpare>, ZygoteSpawnErr> {
+        if self.wedged.load(Ordering::Acquire) {
+            if self.poll_reaped() {
+                return Err(ZygoteSpawnErr::TransportDead(Errno::EPIPE));
+            }
+            return Err(ZygoteSpawnErr::ForkFailed(Errno::ETIMEDOUT));
+        }
+        if !self.spare_pending.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        const MAX_ESTABLISHED_RECV_RETRIES: u32 = 3;
+        let mut eagain_retries = 0u32;
+        let mut resp = ZygoteResp::default();
+        let (ctrl_fd, pidfd) = loop {
+            match recv_ctrl_exact_with_fds_flags(
+                self.sock.as_raw_fd(),
+                as_wire_bytes_mut(&mut resp),
+                0,
+            ) {
+                Ok(fds) => break fds,
+                Err(Errno::EAGAIN) => {
+                    if self.poll_reaped() {
+                        self.spare_pending.store(false, Ordering::Release);
+                        return Err(ZygoteSpawnErr::TransportDead(Errno::EPIPE));
+                    }
+                    if eagain_retries >= MAX_ESTABLISHED_RECV_RETRIES {
+                        self.wedged.store(true, Ordering::Release);
+                        self.spare_pending.store(false, Ordering::Release);
+                        return Err(ZygoteSpawnErr::TimedOutAfterSend);
+                    }
+                    eagain_retries += 1;
+                }
+                Err(err) => {
+                    self.spare_pending.store(false, Ordering::Release);
+                    return Err(ZygoteSpawnErr::TransportDead(err));
+                }
+            }
+        };
+        self.spare_pending.store(false, Ordering::Release);
+        if resp.child_pid > 0 {
+            let Some(ctrl_sock) = ctrl_fd else {
+                return Err(ZygoteSpawnErr::TransportDead(Errno::EIO));
+            };
+            Ok(Some(WarmSpare::new(resp.child_pid, pidfd, ctrl_sock)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Non-blocking attempt to pop an already-arrived `WarmSpare` reply from `self.sock`
+    /// (`MSG_DONTWAIT`, BKL-safe for `oom::reclaim_dbt_memory`).
+    fn try_take_pending_spare_nowait(&self) -> Result<Option<WarmSpare>, Errno> {
+        if self.wedged.load(Ordering::Acquire) || !self.spare_pending.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut resp = ZygoteResp::default();
+        match recv_ctrl_exact_with_fds_flags(
+            self.sock.as_raw_fd(),
+            as_wire_bytes_mut(&mut resp),
+            libc::MSG_DONTWAIT,
+        ) {
+            Ok((ctrl_fd, pidfd)) => {
+                self.spare_pending.store(false, Ordering::Release);
+                if resp.child_pid > 0
+                    && let Some(ctrl_sock) = ctrl_fd
+                {
+                    Ok(Some(WarmSpare::new(resp.child_pid, pidfd, ctrl_sock)))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(Errno::EAGAIN) => Err(Errno::EAGAIN),
+            Err(e) => Err(e),
+        }
+    }
+
     fn spawn(
         &self,
         shm_fd: RawFd,
@@ -6662,6 +6924,12 @@ impl ZygoteClient {
                 return Err(ZygoteSpawnErr::TransportDead(Errno::EPIPE));
             }
             return Err(ZygoteSpawnErr::ForkFailed(Errno::ETIMEDOUT));
+        }
+        // Keep the SOCK_SEQPACKET stream synchronized if a prior spare reply is still queued.
+        if self.spare_pending.load(Ordering::Acquire)
+            && let Some(spare) = self.take_pending_spare_blocking()?
+        {
+            spare.kill_and_reap_sync();
         }
         let req = ZygoteReq {
             magic: ZYGOTE_MAGIC,
@@ -6721,6 +6989,8 @@ impl ZygoteClient {
 
 impl Drop for ZygoteClient {
     fn drop(&mut self) {
+        ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+        ZYGOTE_DEFER_DROP_SPARE.store(false, Ordering::Release);
         let _ = ZYGOTE_HOST_PID.compare_exchange(self.pid, 0, Ordering::AcqRel, Ordering::Relaxed);
         if self.pid > 0 && !self.reaped.swap(true, Ordering::AcqRel) {
             unsafe {
@@ -6742,6 +7012,13 @@ static ZYGOTE_SPAWNER: Mutex<Option<ZygoteClient>> = Mutex::new(None);
 /// Lock-free mirror of the active `--zygote` spawner PID for OOM accounting under the BKL
 /// (never locks `ZYGOTE_SPAWNER`, which can be held across 2 s spawn RPCs).
 static ZYGOTE_HOST_PID: AtomicI32 = AtomicI32::new(0);
+/// Best-effort lock-free indicator that `--zygote` currently has a pending or ready 1-slot warm
+/// spare, letting `Machine::trim_memory`, `Machine::kill_all`, `oom::reclaim_dbt_memory`, and
+/// `try_take_zygote_warm_spare` short-circuit in O(1) when no spare exists.
+static ZYGOTE_SPARE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set by BKL-side `drop_zygote_spare_nonblocking` when `ZYGOTE_SPAWNER` is busy or the spare
+/// reply has not arrived yet so the next `ZYGOTE_SPAWNER` holder suppresses refill.
+static ZYGOTE_DEFER_DROP_SPARE: AtomicBool = AtomicBool::new(false);
 /// Cached `(HelperLaunch, BootHello)` from the active prewarmed `--zygote` so parallel spawns can
 /// build initial stacks and enqueue pipelined `BootBatch` datagrams without serializing on
 /// `ZYGOTE_SPAWNER`.
@@ -6755,10 +7032,149 @@ fn clear_zygote_premap_cache() {
     *lock_unpoison(&ZYGOTE_PREMAP_CACHE) = None;
 }
 
+fn handle_zygote_spare_err(guard: &mut Option<ZygoteClient>, err: ZygoteSpawnErr) {
+    ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+    match err {
+        ZygoteSpawnErr::TimedOutAfterSend => {
+            clear_zygote_premap_cache();
+        }
+        ZygoteSpawnErr::TransportDead(_) => {
+            clear_zygote_premap_cache();
+            *guard = None;
+        }
+        ZygoteSpawnErr::ForkFailed(_) => {
+            if guard
+                .as_ref()
+                .is_some_and(|c| c.wedged.load(Ordering::Acquire))
+            {
+                clear_zygote_premap_cache();
+            }
+        }
+    }
+}
+
+/// Synchronously drains and reaps any idle `--zygote` warm-spare process (called OFF-BKL from
+/// `Machine::trim_memory` and `Machine::kill_all`).
+pub(crate) fn drop_zygote_spare() {
+    if !ZYGOTE_SPARE_ACTIVE.load(Ordering::Acquire)
+        && !ZYGOTE_DEFER_DROP_SPARE.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let mut guard = lock_unpoison(&ZYGOTE_SPAWNER);
+    ZYGOTE_DEFER_DROP_SPARE.store(false, Ordering::Release);
+    let Some(client) = guard.as_ref() else {
+        ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+        return;
+    };
+    if client.wedged.load(Ordering::Acquire) || !client.spare_pending.load(Ordering::Acquire) {
+        ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+        return;
+    }
+    match client.take_pending_spare_blocking() {
+        Ok(Some(spare)) => {
+            ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+            drop(guard);
+            spare.kill_and_reap_sync();
+        }
+        Ok(None) => {
+            ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+        }
+        Err(err) => handle_zygote_spare_err(&mut guard, err),
+    }
+}
+
+/// Non-blocking, BKL-safe teardown of any idle `--zygote` warm-spare process (called from
+/// `oom::reclaim_dbt_memory`). Never blocks on `ZYGOTE_SPAWNER` or waits on `poll`.
+pub(crate) fn drop_zygote_spare_nonblocking() {
+    if !ZYGOTE_SPARE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let guard = match ZYGOTE_SPAWNER.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            ZYGOTE_DEFER_DROP_SPARE.store(true, Ordering::Release);
+            return;
+        }
+    };
+    let spare = match guard.as_ref() {
+        Some(client)
+            if !client.wedged.load(Ordering::Acquire)
+                && client.spare_pending.load(Ordering::Acquire) =>
+        {
+            match client.try_take_pending_spare_nowait() {
+                Ok(sp) => {
+                    ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+                    ZYGOTE_DEFER_DROP_SPARE.store(false, Ordering::Release);
+                    sp
+                }
+                Err(_) => {
+                    ZYGOTE_DEFER_DROP_SPARE.store(true, Ordering::Release);
+                    None
+                }
+            }
+        }
+        _ => {
+            ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+            None
+        }
+    };
+    drop(guard);
+    // `WarmSpare::drop` closes `ctrl_sock` and issues non-blocking `pidfd_send_signal(SIGKILL)`.
+    drop(spare);
+}
+
+/// Pops a pre-forked direct-handoff `WarmSpare` from the active `--zygote` when one is pending
+/// (refilling the next `ZYGOTE_CMD_FORK_SPARE` asynchronously right before releasing the lock).
+fn try_take_zygote_warm_spare(helper: &HelperLaunch, want_spare: bool) -> Option<WarmSpare> {
+    if !ZYGOTE_SPARE_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut guard = lock_unpoison(&ZYGOTE_SPAWNER);
+    let client = guard.as_ref()?;
+    if client.helper != *helper || client.wedged.load(Ordering::Acquire) {
+        return None;
+    }
+    if !client.spare_pending.load(Ordering::Acquire) {
+        ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+        return None;
+    }
+    match client.take_pending_spare_blocking() {
+        Ok(Some(spare)) => {
+            if spare.is_exited() {
+                ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+                drop(guard);
+                drop(spare);
+                return None;
+            }
+            let deferred_drop = ZYGOTE_DEFER_DROP_SPARE.swap(false, Ordering::AcqRel);
+            if want_spare && !deferred_drop && client.request_spare_async() {
+                ZYGOTE_SPARE_ACTIVE.store(true, Ordering::Release);
+            } else {
+                ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+            }
+            Some(spare)
+        }
+        Ok(None) => {
+            ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+            None
+        }
+        Err(err) => {
+            handle_zygote_spare_err(&mut guard, err);
+            None
+        }
+    }
+}
+
 /// Returns the template `BootHello` for a prewarmed `--zygote` matching `helper`, starting and
 /// pre-mapping `--zygote` on cold first use so even the first spawn can pipeline `BootBatch`.
 /// Warm hits read `ZYGOTE_PREMAP_CACHE` without acquiring `ZYGOTE_SPAWNER`.
-fn ensure_zygote_premap_hello(helper: &HelperLaunch, host_page: u64) -> Option<BootHello> {
+fn ensure_zygote_premap_hello(
+    helper: &HelperLaunch,
+    host_page: u64,
+    want_spare: bool,
+) -> Option<BootHello> {
     {
         let cache = lock_unpoison(&ZYGOTE_PREMAP_CACHE);
         if let Some((cached_helper, hello)) = cache.as_ref()
@@ -6778,7 +7194,7 @@ fn ensure_zygote_premap_hello(helper: &HelperLaunch, host_page: u64) -> Option<B
         }
         return None;
     }
-    let (client, hello) = ZygoteClient::start_prewarmed(helper, host_page)?;
+    let (client, hello) = ZygoteClient::start_prewarmed(helper, host_page, want_spare)?;
     *guard = Some(client);
     cache_zygote_premap_hello(helper, hello);
     Some(hello)
@@ -6825,6 +7241,7 @@ struct SpawnedHelper {
 fn spawn_helper_process(
     helper: &HelperLaunch,
     use_zygote: bool,
+    want_spare: bool,
     host_page: u64,
     mut channels: HelperChannels,
     mut pipelined: bool,
@@ -6838,7 +7255,8 @@ fn spawn_helper_process(
             for _attempt in 0..2 {
                 let mut started_fresh = false;
                 if guard.is_none() {
-                    if let Some((client, hello)) = ZygoteClient::start_prewarmed(helper, host_page)
+                    if let Some((client, hello)) =
+                        ZygoteClient::start_prewarmed(helper, host_page, false)
                     {
                         cache_zygote_premap_hello(helper, hello);
                         *guard = Some(client);
@@ -6855,6 +7273,13 @@ fn spawn_helper_process(
                         started_fresh,
                     ) {
                         Ok((child_pid, pidfd)) => {
+                            let deferred_drop =
+                                ZYGOTE_DEFER_DROP_SPARE.swap(false, Ordering::AcqRel);
+                            if want_spare && !deferred_drop && client.request_spare_async() {
+                                ZYGOTE_SPARE_ACTIVE.store(true, Ordering::Release);
+                            } else {
+                                ZYGOTE_SPARE_ACTIVE.store(false, Ordering::Release);
+                            }
                             drop(channels.guest_ctrl);
                             let zygote_hello = client.premap_hello.map(|mut h| {
                                 h.host_pid = child_pid;
@@ -7867,11 +8292,75 @@ fn build_initial_stack_image(
     Ok(stack_img)
 }
 
+fn send_warm_spare_boot_batch(
+    spare_ctrl_fd: RawFd,
+    shm: &ShmMapping,
+    spec: &BootSpec<'_>,
+    stack_img: &loader::NativeStackImage,
+) -> Result<(bool, bool), LoadError> {
+    let mut batch = BootBatchBuilder::new();
+    batch
+        .push_seg_to_sock(
+            Some(spare_ctrl_fd),
+            BootMsg {
+                cmd: BOOT_CMD_ATTACH_SHM,
+                ..Default::default()
+            },
+            BootSegBacking::RawFd(shm.fd.as_raw_fd()),
+        )
+        .map_err(LoadError::Memory)?;
+    let inline_go =
+        populate_boot_batch(Some(spare_ctrl_fd), &mut batch, shm, spec, stack_img, true)?;
+    batch
+        .flush_sock(spare_ctrl_fd, true)
+        .map_err(LoadError::Memory)?;
+    Ok((inline_go, batch.used_exec_memfd))
+}
+
+fn finish_spawned_native(
+    proc: Arc<NativeProc>,
+    host_tid: i32,
+    plan: NativeElfPlan,
+    vdso_layout: GuestVdsoLayout,
+    host_page: u64,
+    stack_img: loader::NativeStackImage,
+    used_exec_memfd: bool,
+) -> SpawnedNative {
+    if used_exec_memfd {
+        sync_memfd_exec_blocked(&proc);
+    }
+    let host_pid = proc.host_pid();
+    let (main_file_segs, interp_file_segs) = collect_plan_file_segs(&plan, host_page);
+    SpawnedNative {
+        proc,
+        host_pid,
+        host_tid,
+        entry: plan.entry,
+        sp: stack_img.sp,
+        main_range: (plan.main_start, plan.main_end),
+        interp: plan
+            .interp_path
+            .zip(plan.interp_range)
+            .map(|(p, (s, e))| (p, s, e)),
+        code: plan.main_code,
+        data: plan.main_data,
+        args_range: stack_img.args,
+        env_range: stack_img.env,
+        auxv: stack_img.auxv,
+        vdso_base: vdso_layout.vdso_base,
+        vdso_len: vdso_layout.vdso_len,
+        vvar_base: vdso_layout.vvar_base,
+        vvar_len: vdso_layout.vvar_len,
+        main_file_segs,
+        interp_file_segs,
+    }
+}
+
 /// Spawns `libappine_native_guest.so`, maps ELF + interpreter segments, builds and writes the
 /// initial stack with real host `AT_HWCAP`/`AT_HWCAP2` (including SME1!), populates the immutable
 /// ID cache, and arms seccomp (plus Fast-SVC load-time ELF `.text` rewriting when enabled).
-/// When `--zygote` is prewarmed, pipelines `BootBatch` onto `host_ctrl` before sending `ZygoteReq`
-/// so the forked child maps segments and boots in parallel with `ZygoteResp`.
+/// When `--zygote` is prewarmed, consumes a direct-handoff warm spare in 1 round-trip when
+/// available, or pipelines `BootBatch` onto `host_ctrl` before sending `ZygoteReq`.
 /// Called OUTSIDE the BKL.
 pub(crate) fn spawn_and_load(
     prepared: &Prepared<'_>,
@@ -7885,6 +8374,10 @@ pub(crate) fn spawn_and_load(
     let host_page = host_page_size();
     let plan: NativeElfPlan = prepared.plan_native_with_page_size(host_page)?;
     let use_zygote = zygote_enabled(args.envp);
+    let cap = reservation
+        .explicit_cap
+        .unwrap_or_else(default_max_native_procs);
+    let want_spare = allow_zygote_warm_spare(cap, args.envp);
     let vdso_layout = guest_vdso_layout(host_page, fast_svc)?;
     let spec = BootSpec {
         plan: &plan,
@@ -7894,10 +8387,10 @@ pub(crate) fn spawn_and_load(
         guest_tid,
     };
 
-    // 1. When `--zygote` is enabled and prewarmed, build the stack image, pre-populate `shm.hdr`
-    //    IDs, and enqueue the single-datagram `BootBatch` onto `host_ctrl` BEFORE `ZygoteReq`.
+    // 1. When `--zygote` is enabled and prewarmed, build the initial stack image up front so
+    //    either the direct-handoff warm spare or the pipelined `BootBatch` path can use it.
     let premap_hello = if use_zygote {
-        ensure_zygote_premap_hello(helper, host_page)
+        ensure_zygote_premap_hello(helper, host_page, want_spare)
     } else {
         None
     };
@@ -7922,6 +8415,57 @@ pub(crate) fn spawn_and_load(
         prebuilt_stack = Some((guest_hwcap, guest_hwcap2, stack_img));
     }
 
+    // 2. Direct-handoff warm-spare fast path: consumes an already-forked helper directly with
+    //    1 single IPC round-trip (`BOOT_CMD_ATTACH_SHM + BootBatch` -> `go_st`), skipping
+    //    `create_ctrl_socketpair()`, `ZygoteReq`/`ZygoteResp`, and `--zygote` wakeup on the
+    //    critical path. Falls through seamlessly on dead spare (`EPIPE`/`ECONNRESET`).
+    if use_zygote
+        && let Some(hello) = premap_hello
+        && let Some(spare) = try_take_zygote_warm_spare(helper, want_spare)
+    {
+        let shm = ShmMapping::acquire().map_err(LoadError::Memory)?;
+        let (_, _, stack_img) = prebuilt_stack
+            .take()
+            .expect("premap_hello implies prebuilt_stack");
+        shm.write_initial_ids(initial_ids, true);
+        match send_warm_spare_boot_batch(spare.ctrl_fd(), &shm, &spec, &stack_img) {
+            Ok((inline_go, used_exec_memfd)) => {
+                let (pid, pidfd, host_ctrl) = spare.into_parts();
+                let proc = NativeProc::new_with_reservation(
+                    pid,
+                    false,
+                    pidfd,
+                    shm,
+                    host_ctrl,
+                    fast_svc,
+                    reservation,
+                );
+                proc.mark_ids_prepopulated(false);
+                if !inline_go {
+                    finish_large_stack_boot(&proc, &spec, &stack_img)?;
+                }
+                return Ok(finish_spawned_native(
+                    proc,
+                    pid,
+                    plan,
+                    vdso_layout,
+                    host_page,
+                    stack_img,
+                    used_exec_memfd,
+                ));
+            }
+            Err(LoadError::Memory(Errno::EPIPE | Errno::ECONNRESET)) => {
+                // Warm spare died concurrently before boot: drop it, restore `prebuilt_stack`,
+                // and fall through to synchronous `--zygote` / direct spawn.
+                drop(spare);
+                drop(shm);
+                prebuilt_stack = Some((hello.hwcap, hello.hwcap2 & !HWCAP2_MASK, stack_img));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // 3. Fallback path: allocate channels, pipeline `BootBatch` if prewarmed, and spawn synchronously.
     let channels = alloc_helper_channels().map_err(LoadError::Memory)?;
     if let Some((_, _, ref stack_img)) = prebuilt_stack {
         channels.shm.write_initial_ids(initial_ids, true);
@@ -7951,8 +8495,10 @@ pub(crate) fn spawn_and_load(
         host_ctrl,
         zygote_hello,
         pipelined_sent,
-    } = spawn_helper_process(helper, use_zygote, host_page, channels, pipelined)
-        .map_err(LoadError::Memory)?;
+    } = spawn_helper_process(
+        helper, use_zygote, want_spare, host_page, channels, pipelined,
+    )
+    .map_err(LoadError::Memory)?;
 
     // Wrap immediately in NativeProc so any early error kills/reaps `pid` and releases the reservation!
     let proc = NativeProc::new_with_reservation(
@@ -8021,35 +8567,15 @@ pub(crate) fn spawn_and_load(
         (hello, stack_img, used_exec_memfd)
     };
 
-    if used_exec_memfd {
-        sync_memfd_exec_blocked(&proc);
-    }
-
-    let (main_file_segs, interp_file_segs) = collect_plan_file_segs(&plan, host_page);
-
-    Ok(SpawnedNative {
+    Ok(finish_spawned_native(
         proc,
-        host_pid: pid,
-        host_tid: hello.host_tid,
-        entry: plan.entry,
-        sp: stack_img.sp,
-        main_range: (plan.main_start, plan.main_end),
-        interp: plan
-            .interp_path
-            .zip(plan.interp_range)
-            .map(|(p, (s, e))| (p, s, e)),
-        code: plan.main_code,
-        data: plan.main_data,
-        args_range: stack_img.args,
-        env_range: stack_img.env,
-        auxv: stack_img.auxv,
-        vdso_base: vdso_layout.vdso_base,
-        vdso_len: vdso_layout.vdso_len,
-        vvar_base: vdso_layout.vvar_base,
-        vvar_len: vdso_layout.vvar_len,
-        main_file_segs,
-        interp_file_segs,
-    })
+        hello.host_tid,
+        plan,
+        vdso_layout,
+        host_page,
+        stack_img,
+        used_exec_memfd,
+    ))
 }
 
 // ---- Main per-thread Native Execution RPC Loop ----
@@ -13193,8 +13719,9 @@ VmFlags: rd wr mr mw me ac\n";
             exe: CString::new(fallback_script.to_str().unwrap()).unwrap(),
         };
         let channels = alloc_helper_channels().unwrap();
-        let spawned = spawn_helper_process(&fb_launch, true, host_page_size(), channels, false)
-            .expect("fallback direct spawn");
+        let spawned =
+            spawn_helper_process(&fb_launch, true, false, host_page_size(), channels, false)
+                .expect("fallback direct spawn");
         assert!(
             spawned.direct_child,
             "expected direct fallback when --zygote exits"
@@ -13334,6 +13861,7 @@ VmFlags: rd wr mr mw me ac\n";
 
     #[test]
     fn trim_memory_clears_exec_memfd_cache() {
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
         let dir = TempDir::new("appine-exec-cache-trim");
         let path = dir.join("trim.so");
         let page = host_page_size();
@@ -15384,8 +15912,9 @@ SwapPss:            2048 kB\n";
                 .try_flush_nonblocking(channels.host_ctrl.as_raw_fd())
                 .unwrap()
         );
-        let spawned = spawn_helper_process(&crash_launch, true, host_page_size(), channels, true)
-            .expect("direct fallback after pipelined zygote crash");
+        let spawned =
+            spawn_helper_process(&crash_launch, true, false, host_page_size(), channels, true)
+                .expect("direct fallback after pipelined zygote crash");
         assert!(spawned.direct_child);
         assert!(!spawned.pipelined_sent);
         assert!(spawned.zygote_hello.is_none());
@@ -15837,5 +16366,174 @@ SwapPss:            2048 kB\n";
             FastNativeRpc::Handled
         ));
         assert_eq!(unsafe { std::ptr::addr_of!((*slot.ptr).ret).read() }, 0);
+    }
+
+    #[test]
+    fn zygote_warm_spare_gating_and_drop_protocol() {
+        let _guard = lock_unpoison(&ACTIVE_PROCS_TEST_LOCK);
+
+        // 1. Toggle env resolution: default true, host override, guest env overrides host.
+        assert!(zygote_spare_enabled_with_host(&[], None));
+        assert!(!zygote_spare_enabled_with_host(&[], Some(b"0")));
+        assert!(!zygote_spare_enabled_with_host(&[], Some(b"false")));
+        assert!(!zygote_spare_enabled_with_host(&[], Some(b"off")));
+        assert!(zygote_spare_enabled_with_host(&[], Some(b"1")));
+        assert!(zygote_spare_enabled_with_host(&[], Some(b"true")));
+        assert!(zygote_spare_enabled_with_host(&[], Some(b"on")));
+        assert!(zygote_spare_enabled_with_host(
+            &[b"APPINE_NATIVE_ZYGOTE_SPARE=1".to_vec()],
+            Some(b"0")
+        ));
+        assert!(!zygote_spare_enabled_with_host(
+            &[b"APPINE_NATIVE_ZYGOTE_SPARE=0".to_vec()],
+            Some(b"1")
+        ));
+
+        // 2. Strict gating: stock Android phantom restriction ALWAYS disables warm spare;
+        //    constrained caps (1..=32) ALWAYS disable warm spare; unconstrained (0 or > 32)
+        //    enables warm spare iff toggle is true.
+        for &cap in &[0usize, 1, 16, 32, 33, 2048] {
+            assert!(
+                !allow_zygote_warm_spare_for(true, cap, true),
+                "android_restricted=true must disable warm spare for cap={cap}"
+            );
+        }
+        for &cap in &[1usize, 16, 32] {
+            assert!(
+                !allow_zygote_warm_spare_for(false, cap, true),
+                "constrained cap={cap} must disable warm spare"
+            );
+        }
+        for &cap in &[0usize, 33, 2048] {
+            assert!(
+                allow_zygote_warm_spare_for(false, cap, true),
+                "unconstrained cap={cap} must allow warm spare"
+            );
+            assert!(
+                !allow_zygote_warm_spare_for(false, cap, false),
+                "toggle=false must disable warm spare for cap={cap}"
+            );
+        }
+
+        // 3. Direct-handoff wire protocol: ZYGOTE_CMD_FORK_SPARE returns [ctrl_sock, pidfd],
+        //    blocking take + non-blocking nowait take + WarmSpare::kill_and_reap_sync.
+        let (host_sock, z_sock) = create_ctrl_socketpair().unwrap();
+        let zpid = unsafe { libc::fork() };
+        assert!(zpid >= 0);
+        if zpid == 0 {
+            drop(host_sock);
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = libc::SIG_IGN;
+                sa.sa_flags = libc::SA_NOCLDWAIT;
+                libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
+            }
+            let fd = z_sock.as_raw_fd();
+            for _ in 0..2 {
+                let mut req = ZygoteReq::default();
+                if recv_ctrl_exact(fd, as_wire_bytes_mut(&mut req)).is_err() {
+                    unsafe { libc::_exit(10) };
+                }
+                if req.magic != ZYGOTE_MAGIC || req.cmd != ZYGOTE_CMD_FORK_SPARE {
+                    unsafe { libc::_exit(11) };
+                }
+                let (p_end, c_end) = create_ctrl_socketpair().unwrap();
+                let cpid = unsafe { libc::fork() };
+                if cpid == 0 {
+                    drop(p_end);
+                    unsafe {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                        libc::close(fd);
+                    }
+                    let mut buf = [0u8; 4];
+                    let _ = unsafe {
+                        libc::recv(c_end.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0)
+                    };
+                    unsafe { libc::_exit(0) };
+                }
+                drop(c_end);
+                let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, cpid, 0u32) } as RawFd;
+                let resp = ZygoteResp {
+                    child_pid: cpid,
+                    err: 0,
+                };
+                if pidfd >= 0 {
+                    let _ = send_ctrl_fds(fd, as_wire_bytes(&resp), &[p_end.as_raw_fd(), pidfd]);
+                    unsafe { libc::close(pidfd) };
+                } else {
+                    let _ = send_ctrl_fds(fd, as_wire_bytes(&resp), &[p_end.as_raw_fd()]);
+                }
+                drop(p_end);
+            }
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        drop(z_sock);
+
+        let helper = HelperLaunch::Direct {
+            exe: CString::new("/usr/libexec/appine/fake-zygote-spare").unwrap(),
+        };
+        let client = ZygoteClient::from_parts(helper, zpid, host_sock);
+        assert!(client.request_spare_async());
+        assert!(!client.request_spare_async()); // already pending
+        let sp1 = client
+            .take_pending_spare_blocking()
+            .expect("take spare 1")
+            .expect("Some(WarmSpare)");
+        assert!(sp1.pid > 0);
+        assert!(!sp1.is_exited());
+        let sp1_pid = sp1.pid;
+        sp1.kill_and_reap_sync();
+        assert_ne!(
+            unsafe { libc::kill(sp1_pid, 0) },
+            0,
+            "kill_and_reap_sync must reap spare child before returning"
+        );
+
+        // Request second spare and pop it non-blocking once ready.
+        assert!(client.request_spare_async());
+        let mut sp2 = None;
+        for _ in 0..100 {
+            match client.try_take_pending_spare_nowait() {
+                Ok(Some(sp)) => {
+                    sp2 = Some(sp);
+                    break;
+                }
+                Err(Errno::EAGAIN) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                other => panic!("unexpected nowait spare result: {}", other.is_err()),
+            }
+        }
+        let sp2 = sp2.expect("nowait spare 2");
+        assert!(sp2.pid > 0 && sp2.pid != sp1_pid);
+        drop(sp2);
+
+        // 4. BKL-safe non-blocking drop defers cleanly when ZYGOTE_SPAWNER is contended.
+        *lock_unpoison(&ZYGOTE_SPAWNER) = None;
+        ZYGOTE_SPARE_ACTIVE.store(true, Ordering::Release);
+        ZYGOTE_DEFER_DROP_SPARE.store(false, Ordering::Release);
+        {
+            let _held = lock_unpoison(&ZYGOTE_SPAWNER);
+            drop_zygote_spare_nonblocking();
+            assert!(
+                ZYGOTE_DEFER_DROP_SPARE.load(Ordering::Acquire),
+                "contended ZYGOTE_SPAWNER must latch ZYGOTE_DEFER_DROP_SPARE instead of blocking"
+            );
+        }
+        // Reset global state cleanly.
+        drop_zygote_spare();
+        assert!(!ZYGOTE_SPARE_ACTIVE.load(Ordering::Acquire));
+        assert!(!ZYGOTE_DEFER_DROP_SPARE.load(Ordering::Acquire));
+
+        // 5. Wedged client refuses spare requests/drops without killing the Zygote.
+        client.wedged.store(true, Ordering::Release);
+        assert!(!client.request_spare_async());
+        assert_eq!(
+            client.take_pending_spare_blocking().err(),
+            Some(ZygoteSpawnErr::ForkFailed(Errno::ETIMEDOUT))
+        );
+        assert_eq!(unsafe { libc::kill(zpid, 0) }, 0);
+        drop(client);
     }
 }

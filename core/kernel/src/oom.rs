@@ -274,6 +274,7 @@ fn reclaim_dbt_memory() {
     appine_engine::unmap_written_code();
     crate::native::clear_exec_cache();
     crate::native::clear_shm_pool();
+    crate::native::drop_zygote_spare_nonblocking();
 }
 
 /// Reclaims droppable pages once per available address space in the subtree, including

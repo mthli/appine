@@ -135,6 +135,7 @@ struct FastSvcPicIslandHdr {
 #define BOOT_CMD_MAP_SEG        1u
 #define BOOT_CMD_MAP_STACK      2u
 #define BOOT_CMD_GO             3u
+#define BOOT_CMD_ATTACH_SHM     4u
 
 /* Batched bootstrap limits & inline stack staging in slots[0] (inline_in + inline_out = 48 KiB) */
 #define BOOT_BATCH_MAX_MSGS     68u /* up to 64 PT_LOAD + vvar + vdso + stack + go */
@@ -146,6 +147,7 @@ struct FastSvcPicIslandHdr {
 #define ZYGOTE_MAGIC            0x41505A47u /* "APZG" */
 #define ZYGOTE_CMD_SPAWN        1u
 #define ZYGOTE_CMD_PREMAP_VDSO  2u
+#define ZYGOTE_CMD_FORK_SPARE   3u
 
 struct ZygoteReq {
     uint32_t magic;

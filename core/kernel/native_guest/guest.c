@@ -73,6 +73,7 @@
 #define SYS_msgrcv          188
 #define SYS_semtimedop      192
 #define SYS_semop           193
+#define SYS_socketpair      199
 #define SYS_accept          202
 #define SYS_sendto          206
 #define SYS_recvfrom        207
@@ -237,6 +238,10 @@
 #define SECCOMP_RET_ALLOW           0x7fff0000U
 #define AUDIT_ARCH_AARCH64          0xc00000b7U
 
+#define AF_UNIX             1
+#define SOCK_SEQPACKET      5
+#define SOCK_CLOEXEC        0x80000
+
 #define SOL_SOCKET          1
 #define SCM_RIGHTS          1
 #define MSG_CTRUNC          0x08u
@@ -253,6 +258,7 @@
 #define EPERM               1
 #define EINTR               4
 #define EIO                 5
+#define EBADF               9
 #define EAGAIN              11
 #define ENOMEM              12
 #define EACCES              13
@@ -1512,34 +1518,44 @@ static long recv_ctrl(void *buf, size_t len, int *fds_out, int max_fds, int *nfd
     return r;
 }
 
-static long send_ctrl_with_fd(const void *buf, size_t len, int fd) {
+static long send_fds_on_sock(int sock, const void *buf, size_t len,
+                             const int *fds, int nfds, uint32_t flags) {
     struct k_iovec iov;
     iov.iov_base = (void *)buf;
     iov.iov_len = len;
 
     _Alignas(size_t) uint8_t cbuf[32];
+    _Static_assert(sizeof(cbuf) >= sizeof(struct k_cmsghdr) + 2u * sizeof(int),
+                   "send_fds_on_sock cbuf must fit 2 FDs");
     memset(cbuf, 0, sizeof(cbuf));
 
     struct k_msghdr msg;
     memset(&msg, 0, sizeof(msg));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
-    if (fd >= 0) {
-        size_t cmsg_len = sizeof(struct k_cmsghdr) + sizeof(int);
+    if (fds && nfds > 0) {
+        size_t cmsg_len = sizeof(struct k_cmsghdr) + (size_t)nfds * sizeof(int);
         size_t cmsg_space = (cmsg_len + sizeof(size_t) - 1u) & ~(sizeof(size_t) - 1u);
+        if (cmsg_space > sizeof(cbuf)) return -EINVAL;
         msg.msg_control = cbuf;
         msg.msg_controllen = cmsg_space;
         struct k_cmsghdr *cm = (struct k_cmsghdr *)cbuf;
         cm->cmsg_level = SOL_SOCKET;
         cm->cmsg_type = SCM_RIGHTS;
         cm->cmsg_len = cmsg_len;
-        memcpy(cbuf + sizeof(struct k_cmsghdr), &fd, sizeof(int));
+        memcpy(cbuf + sizeof(struct k_cmsghdr), fds, (size_t)nfds * sizeof(int));
     }
     long r;
     do {
-        r = sc3(SYS_sendmsg, NATIVE_FD_CTRL, (long)&msg, (long)MSG_NOSIGNAL);
+        r = sc3(SYS_sendmsg, sock, (long)&msg, (long)flags);
     } while (r == -EINTR);
     return r;
+}
+
+static long send_ctrl_with_fd(const void *buf, size_t len, int fd) {
+    return send_fds_on_sock(NATIVE_FD_CTRL, buf, len,
+                            (fd >= 0) ? &fd : (const int *)0,
+                            (fd >= 0) ? 1 : 0, MSG_NOSIGNAL);
 }
 
 static long send_ctrl(const void *buf, size_t len) {
@@ -5512,7 +5528,8 @@ static int32_t boot_map_stack(const struct BootMsg *m) {
     }
     if (m->aux1 > 0) {
         /* Inline stack staged by host in g_shm->slots[0].inline_in..inline_out. */
-        if (m->aux1 > BOOT_INLINE_STACK_MAX ||
+        if (!g_shm ||
+            m->aux1 > BOOT_INLINE_STACK_MAX ||
             m->aux0 < m->vaddr ||
             m->aux0 >= m->vaddr + m->memsz ||
             m->aux1 > (m->vaddr + m->memsz) - m->aux0) {
@@ -5760,19 +5777,11 @@ static void resolve_host_vdso(uint64_t host_vdso) {
     vdso_smoke_test_and_publish(cg_addr, gtod_addr);
 }
 
-static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, uint64_t hwcap2,
-                                                              uint64_t host_vdso,
-                                                              int32_t expected_ppid,
-                                                              uint32_t skip_hello) {
-    /* Die immediately if parent (Appine or Zygote) dies unexpectedly (cleared in forked children). */
-    sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
-    if (expected_ppid > 0 && (int32_t)sc1(SYS_getppid, 0) != expected_ppid) {
-        host_exit_group(126);
-    }
-    /* Allow parent/grandparent Appine process to call process_vm_readv/writev */
-    sc6(SYS_prctl, PR_SET_PTRACER, (long)PR_SET_PTRACER_ANY, 0, 0, 0, 0);
+#define BOOT_RUN_FLAG_SKIP_HELLO (1u << 0)
+#define BOOT_RUN_FLAG_PRCTL_DONE (1u << 1)
+#define BOOT_RUN_FLAG_DEFER_SHM  (1u << 2)
 
-    /* Map shared memory ring (fd 3) above NATIVE_GUEST_VA_LIMIT */
+static void map_boot_shm_fd(void) {
     long shm_map = sc6(SYS_mmap, 0, (long)page_up(sizeof(struct NativeShm)),
                        PROT_READ | PROT_WRITE, MAP_SHARED, NATIVE_FD_SHM, 0);
     if (shm_map < 0 || (uint64_t)shm_map < NATIVE_GUEST_VA_LIMIT) {
@@ -5780,9 +5789,32 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
         host_exit_group(120);
     }
     g_shm = (struct NativeShm *)shm_map;
+}
+
+static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, uint64_t hwcap2,
+                                                              uint64_t host_vdso,
+                                                              int32_t expected_ppid,
+                                                              uint32_t boot_flags) {
+    if (!(boot_flags & BOOT_RUN_FLAG_PRCTL_DONE)) {
+        /* Die immediately if parent (Appine or Zygote) dies unexpectedly (cleared in forked children). */
+        sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
+        if (expected_ppid > 0 && (int32_t)sc1(SYS_getppid, 0) != expected_ppid) {
+            host_exit_group(126);
+        }
+        /* Allow parent/grandparent Appine process to call process_vm_readv/writev */
+        sc6(SYS_prctl, PR_SET_PTRACER, (long)PR_SET_PTRACER_ANY, 0, 0, 0, 0);
+    }
+
+    if (!(boot_flags & BOOT_RUN_FLAG_DEFER_SHM)) {
+        /* Map shared memory ring (fd 3) above NATIVE_GUEST_VA_LIMIT */
+        map_boot_shm_fd();
+    } else {
+        /* Warm-spare direct handoff: shm_fd arrives in the first BootBatch (BOOT_CMD_ATTACH_SHM). */
+        g_shm = (struct NativeShm *)0;
+    }
 
     int32_t host_tid = (int32_t)sc1(SYS_gettid, 0);
-    if (!skip_hello) {
+    if (!(boot_flags & BOOT_RUN_FLAG_SKIP_HELLO)) {
         /* Direct-spawn path: send BootHello to Appine core/kernel. Prewarmed Zygote children
          * skip this round-trip because Zygote already reported HWCAP/vDSO/helper_base once. */
         struct BootHello hello;
@@ -5824,6 +5856,22 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
         int got_go = 0;
         for (uint32_t mi = 0; mi < nmsgs; mi++) {
             const struct BootMsg *m = &batch[mi];
+            if (m->cmd == BOOT_CMD_ATTACH_SHM) {
+                if (g_shm != (struct NativeShm *)0 ||
+                    m->aux1 == BOOT_FD_NONE || m->aux1 >= (uint64_t)nfds || rfds[m->aux1] < 0) {
+                    boot_fail(-EINVAL, 120);
+                }
+                int shm_fd = rfds[m->aux1];
+                if (shm_fd == NATIVE_FD_SHM) {
+                    /* Landed directly on fd 3: keep open past end-of-batch fd cleanup. */
+                    rfds_kept[m->aux1] = 1u;
+                } else if (sc3(SYS_dup3, shm_fd, NATIVE_FD_SHM, 0) < 0) {
+                    boot_fail(-EBADF, 120);
+                }
+                map_boot_shm_fd();
+                continue;
+            }
+
             if (m->cmd == BOOT_CMD_MAP_SEG) {
                 int seg_fd = -1;
                 if (m->aux1 != BOOT_FD_NONE) {
@@ -5885,6 +5933,10 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
         }
     }
 
+    if (!g_shm) {
+        host_exit_group(120);
+    }
+
     /* Map one host-page guest rt_sigreturn stub (< 256 GiB) BEFORE deferred Fast-SVC island
      * placement (already pre-mapped and inherited when forked from --zygote). */
     if (!g_sigret_mapped) {
@@ -5930,8 +5982,79 @@ static __attribute__((noreturn)) void guest_bootstrap_and_run(uint64_t hwcap, ui
     enter_guest_initial(entry, guest_sp);
 }
 
+static long zygote_clone_child(int *pidfd_out) {
+    *pidfd_out = -1;
+    long fpid = sc6(SYS_clone, SIGCHLD | CLONE_PIDFD, 0, (long)pidfd_out, 0, 0, 0);
+    if (fpid == -EINVAL) {
+        *pidfd_out = -1;
+        fpid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    }
+    return fpid;
+}
+
+static int zygote_handle_fork_spare(uint64_t hwcap, uint64_t hwcap2, uint64_t host_vdso) {
+    int sp[2] = { -1, -1 };
+    long sp_rc = sc4(SYS_socketpair, AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, (long)sp);
+    if (sp_rc < 0) {
+        struct ZygoteResp err_resp = { -1, (int32_t)(-sp_rc) };
+        return send_ctrl(&err_resp, sizeof(err_resp)) == (long)sizeof(err_resp);
+    }
+    int32_t expected_ppid = (int32_t)sc1(SYS_getpid, 0);
+    int child_pidfd = -1;
+    long fpid = zygote_clone_child(&child_pidfd);
+    if (fpid == 0) {
+        /* Direct-handoff warm spare: arm PDEATHSIG + PTRACER immediately, replace fd 4
+         * with sp[1] (closing --zygote's host ctrl fd and sp[0] so only fds 0..2 and 4
+         * stay open), and block directly inside guest_bootstrap_and_run waiting for the
+         * single BOOT_CMD_ATTACH_SHM + BootBatch datagram from Appine host. */
+        sc6(SYS_prctl, PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0, 0);
+        if ((int32_t)sc1(SYS_getppid, 0) != expected_ppid) {
+            host_exit_group(126);
+        }
+        sc6(SYS_prctl, PR_SET_PTRACER, (long)PR_SET_PTRACER_ANY, 0, 0, 0, 0);
+        sc1(SYS_close, sp[0]);
+        if (sp[1] != NATIVE_FD_CTRL) {
+            if (sc3(SYS_dup3, sp[1], NATIVE_FD_CTRL, 0) < 0) {
+                host_exit_group(126);
+            }
+            sc1(SYS_close, sp[1]);
+        }
+        uint32_t flags = BOOT_RUN_FLAG_PRCTL_DONE | BOOT_RUN_FLAG_DEFER_SHM |
+                         (g_zygote_vdso_premapped ? BOOT_RUN_FLAG_SKIP_HELLO : 0u);
+        guest_bootstrap_and_run(hwcap, hwcap2, host_vdso, expected_ppid, flags);
+    }
+
+    sc1(SYS_close, sp[1]);
+    struct ZygoteResp resp;
+    int out_fds[2];
+    int out_nfds = 0;
+    if (fpid > 0) {
+        resp.child_pid = (int32_t)fpid;
+        resp.err = 0;
+        out_fds[out_nfds++] = sp[0];
+        if (child_pidfd >= 0) {
+            out_fds[out_nfds++] = child_pidfd;
+        }
+    } else {
+        resp.child_pid = -1;
+        resp.err = (int32_t)(-fpid);
+        if (child_pidfd >= 0) {
+            sc1(SYS_close, child_pidfd);
+            child_pidfd = -1;
+        }
+    }
+    long sr = send_fds_on_sock(NATIVE_FD_CTRL, &resp, sizeof(resp),
+                               out_fds, out_nfds, MSG_NOSIGNAL);
+    sc1(SYS_close, sp[0]);
+    if (child_pidfd >= 0) {
+        sc1(SYS_close, child_pidfd);
+    }
+    return sr == (long)sizeof(resp);
+}
+
 /* Single-threaded pre-forked Zygote loop: pre-maps immutable guest infrastructure once and
- * forks fresh helpers without paying execve(), linker64, or repeated static setup. */
+ * forks fresh helpers (either synchronously via ZYGOTE_CMD_SPAWN or asynchronously as a
+ * direct-handoff warm spare via ZYGOTE_CMD_FORK_SPARE) without paying execve() or linker64. */
 static __attribute__((noreturn)) void zygote_loop(uint64_t hwcap, uint64_t hwcap2,
                                                   uint64_t host_vdso) {
     /* Close fd 3 in case /system/bin/linker64 opened its APK ZipArchiveCache fd there. */
@@ -5990,6 +6113,17 @@ static __attribute__((noreturn)) void zygote_loop(uint64_t hwcap, uint64_t hwcap
             continue;
         }
 
+        if (rr == (long)sizeof(struct ZygoteReq) &&
+            u.req.magic == ZYGOTE_MAGIC &&
+            u.req.cmd == ZYGOTE_CMD_FORK_SPARE) {
+            if (rfds[0] >= 0) sc1(SYS_close, rfds[0]);
+            if (rfds[1] >= 0) sc1(SYS_close, rfds[1]);
+            if (!zygote_handle_fork_spare(hwcap, hwcap2, host_vdso)) {
+                host_exit_group(0);
+            }
+            continue;
+        }
+
         if (rr != (long)sizeof(struct ZygoteReq) || u.req.magic != ZYGOTE_MAGIC ||
             u.req.cmd != ZYGOTE_CMD_SPAWN || nfds != 2 || rfds[0] < 0 || rfds[1] < 0) {
             if (rfds[0] >= 0) sc1(SYS_close, rfds[0]);
@@ -6005,17 +6139,13 @@ static __attribute__((noreturn)) void zygote_loop(uint64_t hwcap, uint64_t hwcap
         int ctrl_fd = rfds[1];
         int32_t expected_ppid = (int32_t)sc1(SYS_getpid, 0);
         int child_pidfd = -1;
-        long fpid = sc6(SYS_clone, SIGCHLD | CLONE_PIDFD, 0, (long)&child_pidfd, 0, 0, 0);
-        if (fpid == -EINVAL) {
-            child_pidfd = -1;
-            fpid = sc6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
-        }
+        long fpid = zygote_clone_child(&child_pidfd);
         if (fpid == 0) {
             /* Move shm_fd -> 3 and ctrl_fd -> 4 safely (replacing inherited zygote fd 4).
              * Single-threaded --zygote holds no fds >= 5, so skip redundant close_fds_from(5). */
             install_helper_fds(shm_fd, ctrl_fd, 0, 126);
-            guest_bootstrap_and_run(hwcap, hwcap2, host_vdso, expected_ppid,
-                                    g_zygote_vdso_premapped);
+            uint32_t flags = g_zygote_vdso_premapped ? BOOT_RUN_FLAG_SKIP_HELLO : 0u;
+            guest_bootstrap_and_run(hwcap, hwcap2, host_vdso, expected_ppid, flags);
         }
 
         sc1(SYS_close, shm_fd);
