@@ -24,7 +24,8 @@
 #define NATIVE_STACK_TOP        0x3ff0000000ULL /* ~255.75 GiB */
 #define NATIVE_STACK_SIZE       0x0000800000ULL /* 8 MiB */
 #define NATIVE_SIGRET_STUB_VA   0x3ff8000000ULL /* 1 host page RX: mov x8,#139; svc #0 */
-#define NATIVE_FAST_SVC_PTR_OFF 64u             /* +0x40 in SIGRET_STUB_VA: &native_fast_svc_entry */
+#define NATIVE_FAST_SVC_PTR_OFF  64u            /* +0x40 in SIGRET_STUB_VA: &native_fast_svc_entry */
+#define NATIVE_FAST_VDSO_PTR_OFF 72u            /* +0x48 in SIGRET_STUB_VA: &native_fast_vdso_entry */
 #define NATIVE_VDSO_STUBS_OFF   128u            /* +0x80 in SIGRET_STUB_VA: 3x32B stubs + 32B disp */
 #define NATIVE_VDSO_RET_PCS_OFF 256u            /* +0x100 in SIGRET_STUB_VA: uint64_t ret_pcs[3] */
 
@@ -219,12 +220,16 @@ struct NativeShmHeader {
 #define NATIVE_INLINE_MAX_SLICES 4u
 #define INLINE_FLAG_PATH_VALID   (1u << 0)
 #define INLINE_FLAG_OUT_VALID    (1u << 1)
+/* Per-entry flags in NativeInlineSlice.flags (used on inline_out_caps; 0 otherwise). */
+#define INLINE_OUT_CAP_PROBED       0u
+#define INLINE_OUT_CAP_STATELESS    (1u << 0) /* unprobed stateless/single-page; survives MT unlocked */
+#define INLINE_OUT_CAP_MT_NONSTREAM (1u << 1) /* MT-probed non-stream (regular file read / cross-page pread) */
 
 struct NativeInlineSlice {
     uint64_t va;
     uint16_t off;
     uint16_t len;
-    uint32_t _pad;
+    uint32_t flags;
 };
 
 /* Exactly 9728 bytes (152 * 64B), 64-byte aligned per thread slot. */
@@ -329,6 +334,7 @@ _Static_assert(sizeof(struct FastSvcPicIslandHdr) == 64, "FastSvcPicIslandHdr mu
 _Static_assert(offsetof(struct FastSvcPicIslandHdr, table_off) == 8, "table_off offset");
 _Static_assert(NATIVE_SIGRET_STUB_VA == 0x3ff8000000ULL, "PIC island hardcodes SIGRET_STUB_VA");
 _Static_assert(NATIVE_FAST_SVC_PTR_OFF == 64u, "PIC island hardcodes NATIVE_FAST_SVC_PTR_OFF");
+_Static_assert(NATIVE_FAST_VDSO_PTR_OFF == 72u, "vDSO stubs hardcode NATIVE_FAST_VDSO_PTR_OFF");
 _Static_assert(NATIVE_VDSO_STUBS_OFF == 128u, "vDSO stubs hardcode NATIVE_VDSO_STUBS_OFF");
 _Static_assert(NATIVE_VDSO_RET_PCS_OFF == 256u, "vDSO stubs hardcode NATIVE_VDSO_RET_PCS_OFF");
 

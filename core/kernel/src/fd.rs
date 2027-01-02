@@ -1063,6 +1063,9 @@ pub struct FdTable {
     pipe_epoch: Arc<AtomicU64>,
     /// Invalidates fast read-only regular-file snapshots when a read-only regular fd changes.
     ro_reg_epoch: Arc<AtomicU64>,
+    /// Single-slot delta `(new_epoch, fd, entry)` recorded on single-fd `replace_slot`/`close`
+    /// so `Fast::refresh` updates `ro_regs` in O(1) without rescanning or reallocating.
+    ro_reg_last_delta: Option<(u64, usize, Option<FastRoReg>)>,
     slots: Vec<Option<Slot>>,
     /// Logical table capacity (`fdt->max_fds`): starts at 64 and grows in powers of two, capped
     /// at the kernel's `nr_open` rounded up to 64 when expanding. Closing a file clears its slot
@@ -1084,6 +1087,7 @@ impl Default for FdTable {
         Self {
             pipe_epoch: Arc::default(),
             ro_reg_epoch: Arc::default(),
+            ro_reg_last_delta: None,
             slots: Vec::new(),
             capacity: MIN_CAPACITY,
             reserved: Vec::new(),
@@ -1231,20 +1235,39 @@ impl FdTable {
         &self.ro_reg_epoch
     }
 
+    pub(crate) fn ro_reg_last_delta(&self) -> Option<(u64, usize, Option<FastRoReg>)> {
+        self.ro_reg_last_delta
+    }
+
     fn invalidate_pipe_fds(&self, changed: bool) {
         if changed {
             self.pipe_epoch.fetch_add(1, Ordering::Release);
         }
     }
 
-    fn invalidate_ro_reg_fds(&self, changed: bool) {
+    fn invalidate_ro_reg_fds(&mut self, changed: bool) {
         if changed {
+            self.ro_reg_last_delta = None;
             self.ro_reg_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn note_ro_reg_fd_delta(&mut self, fd: usize, entry: Option<FastRoReg>, changed: bool) {
+        if changed {
+            let next = self
+                .ro_reg_epoch
+                .fetch_add(1, Ordering::Release)
+                .wrapping_add(1);
+            self.ro_reg_last_delta = Some((next, fd, entry));
         }
     }
 
     pub(crate) fn fast_ro_regs(&self) -> Vec<Option<FastRoReg>> {
         self.collect_fast_fds(fast_ro_reg_entry)
+    }
+
+    pub(crate) fn fill_fast_ro_regs(&self, out: &mut Vec<Option<FastRoReg>>) {
+        self.fill_fast_fds(fast_ro_reg_entry, out);
     }
 
     pub(crate) fn fast_pipes(&self) -> Vec<Option<FastPipeFd>> {
@@ -1261,6 +1284,12 @@ impl FdTable {
 
     fn collect_fast_fds<T>(&self, extract: impl Fn(&OpenFile) -> Option<T>) -> Vec<Option<T>> {
         let mut out = Vec::new();
+        self.fill_fast_fds(extract, &mut out);
+        out
+    }
+
+    fn fill_fast_fds<T>(&self, extract: impl Fn(&OpenFile) -> Option<T>, out: &mut Vec<Option<T>>) {
+        out.clear();
         for (fd, slot) in self.slots.iter().take(FAST_PIPE_MAX_FD).enumerate() {
             if let Some(slot) = slot
                 && let Some(entry) = extract(&slot.file.borrow())
@@ -1269,7 +1298,6 @@ impl FdTable {
                 out[fd] = Some(entry);
             }
         }
-        out
     }
 
     /// An empty table.
@@ -1433,12 +1461,11 @@ impl FdTable {
                     .as_ref()
                     .is_some_and(|old| is_fast_fd(&old.file)),
         );
-        self.invalidate_ro_reg_fds(
-            is_fast_ro_reg(&slot.file)
-                || self.slots[i]
-                    .as_ref()
-                    .is_some_and(|old| is_fast_ro_reg(&old.file)),
-        );
+        let new_ro = fast_ro_reg_entry(&slot.file.borrow());
+        let old_ro = self.slots[i]
+            .as_ref()
+            .is_some_and(|old| is_fast_ro_reg(&old.file));
+        self.note_ro_reg_fd_delta(i, new_ro, new_ro.is_some() || old_ro);
         let old = self.slots[i].replace(slot).map(|old| old.file);
         if i == self.next_fd {
             self.next_fd = i + 1;
@@ -1488,7 +1515,7 @@ impl FdTable {
         let file = slot.take().ok_or(Errno::EBADF)?.file;
         self.next_fd = self.next_fd.min(i);
         self.invalidate_pipe_fds(is_fast_fd(&file));
-        self.invalidate_ro_reg_fds(is_fast_ro_reg(&file));
+        self.note_ro_reg_fd_delta(i, None, is_fast_ro_reg(&file));
         Ok(file)
     }
 
@@ -1545,6 +1572,7 @@ impl FdTable {
         Self {
             pipe_epoch: Arc::default(),
             ro_reg_epoch: Arc::default(),
+            ro_reg_last_delta: None,
             slots: self.slots[..len].to_vec(),
             capacity: capacity_for(len, nr_open),
             reserved: Vec::new(),

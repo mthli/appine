@@ -374,7 +374,7 @@ pub(super) fn io_cancel(cx: &mut Cx<'_>, ctx: u64, iocb: u64, _result: u64) -> S
     };
     request_wake_object(wake::of(&c));
     notify_resfd(p.resfd.as_ref());
-    crate::unix::released(cx.k(), vec![p.file]);
+    crate::unix::released_one(cx.k(), p.file);
     Err(Errno::EINPROGRESS)
 }
 

@@ -1488,6 +1488,16 @@ pub(crate) fn released(k: &mut Kernel, files: Vec<FileRef>) {
     }
 }
 
+/// Zero-allocation single-file fast path of [`released`] (used by `close(2)`, `dup3(2)`, and
+/// `io_cancel(2)`).
+pub(crate) fn released_one(k: &mut Kernel, file: FileRef) {
+    let unix = is_unix_file(&file);
+    drop(file);
+    if unix || take_deferred() {
+        collect(k);
+    }
+}
+
 /// Collects in-flight sockets the program cannot reach (Linux's unix_gc). Candidates are unix
 /// sockets all of whose references come from in-flight messages; references starting from the
 /// candidates' receive queues do not count, candidates with references left are reachable from

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-20 (full refresh: 4 research concerns, 15 claims independently verified — 14 confirmed, 1 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-23 (targeted verification only since the full refresh; latest change: guest dma-bufs cross the display bridge as `HostFd::DmaBuf`)
+> Maintained: 2027-01-02 (targeted verification only since the full refresh; latest change: T10 zero-allocation single-file unix::released_one fast path)
 
 ## Responsibilities
 
@@ -36,7 +36,7 @@ Outside the module: `syscall::net` shared ABI framing, `MSG_MAX` slicing, `scatt
 ## Public entry points
 
 - **Socket syscalls (`syscall/unix.rs`, `syscall/net.rs`)**: `bind`, `listen`, `accept`, `connect`, `socketpair`, `send`, `send_dgram`, `recv`, `recv_into`, `shutdown`, `getname`, `setsockopt`, `getsockopt`, `peer_cred`, `find`.
-- **Observers & lifecycle (`unix.rs`, `pseudo.rs`)**: `UnixSocket::{unread, outq, readiness, wake_objects, arrivals, receive_queue, host_listener, connect_host_stream}`, `proc_listing`, `inflight_files`, `try_inflight_files`, `inflight_sockets`, `defer_collect`, `take_deferred`, `collect_deferred`, `released`, `collect`, `is_unix_file`.
+- **Observers & lifecycle (`unix.rs`, `pseudo.rs`)**: `UnixSocket::{unread, outq, readiness, wake_objects, arrivals, receive_queue, host_listener, connect_host_stream}`, `proc_listing`, `inflight_files`, `try_inflight_files`, `inflight_sockets`, `defer_collect`, `take_deferred`, `collect_deferred`, `released`, `released_one`, `collect`, `is_unix_file`.
 - **Display & SHM (`display.rs`, `syscall/unix.rs`)**: `pin_shm_file`, `with_shm_shrink_lock`, `ShmGuard::{refresh_size, tracked_size, read_if_at_least}`, `send_host_stream`, `recv_host_stream`, `block_host_stream`.
 
 ## Data flow / lifecycle

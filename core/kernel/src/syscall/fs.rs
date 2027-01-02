@@ -2182,7 +2182,7 @@ pub(super) fn close(cx: &mut Cx<'_>, fd: i32) -> SysResult {
     super::mqueue_closed(&cx.t.group, std::slice::from_ref(&file));
     // A FUSE file is flushed, and the error is close's (6.1's filp_close)
     let flushed = super::fuse::flush(cx, &file);
-    crate::unix::released(cx.k(), vec![file]);
+    crate::unix::released_one(cx.k(), file);
     flushed.map(|()| 0)
 }
 
@@ -2226,12 +2226,13 @@ pub(super) fn dup3(cx: &mut Cx<'_>, old: i32, new: i32, flags: u32) -> SysResult
     let replaced =
         cx.fds_mut()
             .install_at_capped(new, file, flags != 0, cx.nofile(), cx.kr().nr_open);
-    let fds = cx.t.fds.clone();
-    let replaced: Vec<_> = replaced?.into_iter().collect();
-    locks::closed(cx.k(), &fds, &replaced);
-    super::mqueue_closed(&cx.t.group, &replaced);
-    super::fuse::flush_all(cx, &replaced);
-    crate::unix::released(cx.k(), replaced);
+    if let Some(replaced) = replaced? {
+        let fds = cx.t.fds.clone();
+        locks::closed(cx.k(), &fds, std::slice::from_ref(&replaced));
+        super::mqueue_closed(&cx.t.group, std::slice::from_ref(&replaced));
+        let _ = super::fuse::flush(cx, &replaced);
+        crate::unix::released_one(cx.k(), replaced);
+    }
     Ok(new as u64)
 }
 
@@ -5171,9 +5172,10 @@ fn read_file_inner(
     let _pos = PosGuard::lock_positioned(cx, file, !pos_held && offset.is_none(), io.nowait)?;
     let held = pos_held || _pos.is_some();
     verify_read_range(&file.borrow(), offset, requested)?;
-    // Zero-copy path for regular store files without a sparse memfd logical tail.
+    // Zero-copy path for regular store files without a sparse memfd logical tail (soft-MMU tiers
+    // only; Tier 3 native address spaces cannot pin host pages directly).
     let mut done = 0;
-    if matches!(file.borrow().kind, FileKind::Regular { .. }) {
+    if !cx.mm().is_native() && matches!(file.borrow().kind, FileKind::Regular { .. }) {
         if !file.borrow().readable() {
             return Err(Errno::EBADF);
         }
@@ -5199,7 +5201,7 @@ fn read_file_inner(
     // Each read of a terminal or pipe returns only data already ready and must not block again
     // to fill the buffer; /dev/zero and /dev/urandom fill it in one read as on Linux
     // (`dd bs=256M` reads whole blocks)
-    let fill = matches!(
+    let nonstream = matches!(
         file.borrow().kind,
         FileKind::Regular { .. }
             | FileKind::Proc { klog: None, .. }
@@ -5207,7 +5209,9 @@ fn read_file_inner(
                 dev: Device::Zero | Device::Full | Device::Random | Device::Loop,
                 ..
             }
-    ) || file.borrow().kind.host_raw_fd().is_some_and(host_regular);
+    );
+    let _mt_inline_out = nonstream.then(|| cx.allow_mt_nonstream_inline_out());
+    let fill = nonstream || file.borrow().kind.host_raw_fd().is_some_and(host_regular);
     let step = io_chunk(&file.borrow());
     let mut chunk = IoScratch::take((len - done).min(step));
     while done < len {

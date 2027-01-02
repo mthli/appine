@@ -32,6 +32,7 @@
 #define SYS_getdents64      61
 #define SYS_read            63
 #define SYS_write           64
+#define SYS_writev          66
 #define SYS_pread64         67
 #define SYS_pwrite64        68
 #define SYS_pselect6        72
@@ -491,7 +492,15 @@ extern const uint8_t fast_vdso_store_ts[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_vdso_store_tv[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_vdso_store_tz[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_vdso_store_fault[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_mt_probe_sp[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_mt_probe_sp_st[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_mt_probe_fault[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_mt_store_ts[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_mt_store_tv[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_mt_store_tz[] __attribute__((visibility("hidden")));
+extern const uint8_t fast_vdso_mt_store_fault[] __attribute__((visibility("hidden")));
 extern void native_fast_svc_entry(void) __attribute__((visibility("hidden")));
+extern void native_fast_vdso_entry(void) __attribute__((visibility("hidden")));
 extern void enter_guest_initial(uint64_t entry, uint64_t guest_sp) __attribute__((noreturn, visibility("hidden")));
 extern long host_clone_thread(uint64_t flags, void *child_stack_top,
                               void (*fn)(void *), void *arg, uint32_t *ctid)
@@ -733,6 +742,7 @@ struct TrackedVa {
 static struct TrackedVa g_tracked_vas[TRACKED_VA_CAP];
 static uint32_t g_tracked_va_cnt;
 static uint32_t g_shared_va_cnt;
+static uint32_t g_shared_va_ever;
 static uint32_t g_shared_va_overflow;
 static uint32_t g_hold_va_overflow;
 static uint32_t g_no_write_va_overflow;
@@ -1353,6 +1363,11 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
                                     uint32_t flags, int fd, uint64_t off) {
     uint64_t aligned_len = page_up_guest_len(len);
     if (aligned_len == 0) return -ENOMEM;
+    if ((flags & MAP_SHARED) != 0) {
+        /* Publish before host SYS_mmap so lock-free MT inline_out probing immediately
+         * switches to g_mem_lock + VA_FLAG_SHARED verification. */
+        __atomic_store_n(&g_shared_va_ever, 1u, __ATOMIC_SEQ_CST);
+    }
 
     uint32_t base_flags = (flags & ~(uint32_t)(MAP_FIXED | MAP_FIXED_NOREPLACE)) | MAP_FIXED_NOREPLACE;
 
@@ -2698,6 +2713,7 @@ static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
                                             int fast_resume) {
     g_mem_lock = 0;
     g_ctrl_lock = 0;
+    g_shared_va_ever = (g_shared_va_cnt != 0 || g_shared_va_overflow != 0) ? 1u : 0u;
     /* Do NOT die if parent helper exits on execve; NativeProc::drop reaps us cleanly. */
     sc6(SYS_prctl, PR_SET_PDEATHSIG, 0, 0, 0, 0, 0);
 
@@ -2791,7 +2807,7 @@ static int push_inline_in(struct ThreadCtx *tctx, struct NativeSlot *slot,
     slot->inline_in_slices[idx].va = va;
     slot->inline_in_slices[idx].off = (uint16_t)off;
     slot->inline_in_slices[idx].len = (uint16_t)len;
-    slot->inline_in_slices[idx]._pad = 0;
+    slot->inline_in_slices[idx].flags = 0;
     slot->inline_in_cnt = (uint8_t)(idx + 1u);
     *in_used = off + len;
     return (int)off;
@@ -2800,10 +2816,11 @@ static int push_inline_in(struct ThreadCtx *tctx, struct NativeSlot *slot,
 /* Probes writability of [va, va + len) under tctx->fault_recover_pc and registers an output
  * capability slice so core/kernel can stage output inline instead of calling process_vm_writev.
  * Never probes MAP_SHARED ranges (avoids dirtying shared file pages or external SIGBUS). When
- * multi-threaded, holds g_mem_lock across the shared-VMA check and probe to prevent concurrent
- * mmap(MAP_SHARED) from racing into the probe window. */
+ * multi-threaded and any MAP_SHARED mapping has been created (g_shared_va_ever != 0), holds
+ * g_mem_lock across the shared-VMA check and probe; otherwise probes lock-free. */
 static void push_inline_out_cap(struct ThreadCtx *tctx, struct NativeSlot *slot,
-                                uint64_t va, size_t len, int single_threaded) {
+                                uint64_t va, size_t len, int single_threaded,
+                                uint32_t cap_flags) {
     uint8_t idx = slot->inline_out_cap_cnt;
     if (idx >= NATIVE_INLINE_MAX_SLICES || len == 0 || len > NATIVE_INLINE_OUT_MAX) {
         return;
@@ -2816,6 +2833,8 @@ static void push_inline_out_cap(struct ThreadCtx *tctx, struct NativeSlot *slot,
             tracked_va_has_flag_locked(va, len, VA_FLAG_SHARED)) {
             return;
         }
+        probe_rc = safe_probe_writable(tctx, (void *)(uintptr_t)va, len, g_page_mask);
+    } else if (__atomic_load_n(&g_shared_va_ever, __ATOMIC_ACQUIRE) == 0) {
         probe_rc = safe_probe_writable(tctx, (void *)(uintptr_t)va, len, g_page_mask);
     } else {
         lock_acquire(&g_mem_lock);
@@ -2831,8 +2850,23 @@ static void push_inline_out_cap(struct ThreadCtx *tctx, struct NativeSlot *slot,
         slot->inline_out_caps[idx].va = va;
         slot->inline_out_caps[idx].off = 0;
         slot->inline_out_caps[idx].len = (uint16_t)len;
-        slot->inline_out_caps[idx]._pad = 0;
+        slot->inline_out_caps[idx].flags = cap_flags;
         slot->inline_out_cap_cnt = (uint8_t)(idx + 1u);
+    }
+}
+
+static void stage_inline_writev(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                                size_t *in_used, uint64_t fd, uint64_t iov_va, uint64_t iovcnt) {
+    if ((int32_t)fd < 0 || iovcnt == 0 || iovcnt > 3 || iov_va == 0) return;
+    int iv_off = push_inline_in(tctx, slot, in_used, iov_va,
+                                (size_t)iovcnt * sizeof(struct k_iovec));
+    if (iv_off < 0) return;
+    for (size_t k = 0; k < (size_t)iovcnt; k++) {
+        struct k_iovec iv;
+        memcpy(&iv, slot->inline_in + iv_off + k * sizeof(iv), sizeof(iv));
+        if (iv.iov_len > 0) {
+            push_inline_in(tctx, slot, in_used, (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len);
+        }
     }
 }
 
@@ -2873,10 +2907,11 @@ static void stage_inline_recvmsg(struct ThreadCtx *tctx, struct NativeSlot *slot
     struct k_msghdr mh;
     memcpy(&mh, slot->inline_in + hdr_off, sizeof(mh));
     if (single_threaded) {
-        push_inline_out_cap(tctx, slot, msg_va, sizeof(struct k_msghdr), single_threaded);
+        push_inline_out_cap(tctx, slot, msg_va, sizeof(struct k_msghdr), single_threaded,
+                            INLINE_OUT_CAP_PROBED);
         if (mh.msg_name != 0 && mh.msg_namelen > 0 && mh.msg_namelen <= 128) {
             push_inline_out_cap(tctx, slot, (uint64_t)(uintptr_t)mh.msg_name,
-                                mh.msg_namelen, single_threaded);
+                                mh.msg_namelen, single_threaded, INLINE_OUT_CAP_PROBED);
         }
     }
     if (mh.msg_iovlen >= 1 && mh.msg_iovlen <= 2 && mh.msg_iov != 0) {
@@ -2889,7 +2924,7 @@ static void stage_inline_recvmsg(struct ThreadCtx *tctx, struct NativeSlot *slot
                 memcpy(&iv, slot->inline_in + iv_off + k * sizeof(iv), sizeof(iv));
                 push_inline_out_cap(tctx, slot,
                                     (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len,
-                                    single_threaded);
+                                    single_threaded, INLINE_OUT_CAP_PROBED);
             }
         }
     }
@@ -2946,22 +2981,24 @@ static void stage_inline_ioctl(struct ThreadCtx *tctx, struct NativeSlot *slot,
                              tn == IOCTL_VIRTGPU_RESOURCE_INFO ||
                              tn == IOCTL_VIRTGPU_GET_CAPS)));
     if ((dir & 2u) != 0 && !publishes_resource && (single_threaded || stateless_ioctl)) {
-        push_inline_out_cap(tctx, slot, arg, sz, single_threaded);
+        push_inline_out_cap(tctx, slot, arg, sz, single_threaded, INLINE_OUT_CAP_PROBED);
         if (cmd == IOCTL_SYNC_IOC_FILE_INFO_CMD && req_off >= 0 && sz >= ABI_SYNC_FILE_INFO_SIZE) {
             uint32_t nfences = 0;
             uint64_t fptr = 0;
             memcpy(&nfences, slot->inline_in + req_off + 40, 4);
             memcpy(&fptr, slot->inline_in + req_off + 48, 8);
             if (nfences > 0 && fptr != 0) {
-                push_inline_out_cap(tctx, slot, fptr, ABI_SYNC_FENCE_INFO_SIZE, single_threaded);
+                push_inline_out_cap(tctx, slot, fptr, ABI_SYNC_FENCE_INFO_SIZE, single_threaded,
+                                    INLINE_OUT_CAP_PROBED);
             }
         }
     }
 }
 
-/* Registers an inline output capability for stateless syscalls (stat/readlink/getcwd/statfs)
- * without LL/SC pre-probing or g_mem_lock: if the destination VA is unwritable, core/kernel has
- * mutated zero stream state and apply_inline_out_slices catches the fault cleanly -> -EFAULT. */
+/* Registers an inline output capability for stateless syscalls (stat/readlink/getcwd/statfs,
+ * single-page pread64, ppoll pollfds) without LL/SC pre-probing or g_mem_lock: if the destination
+ * VA is unwritable, core/kernel has mutated zero stream state and apply_inline_out_slices catches
+ * the fault cleanly -> -EFAULT. */
 static inline void push_inline_out_cap_stateless(struct NativeSlot *slot,
                                                  uint64_t va, size_t len) {
     uint8_t idx = slot->inline_out_cap_cnt;
@@ -2972,7 +3009,7 @@ static inline void push_inline_out_cap_stateless(struct NativeSlot *slot,
     slot->inline_out_caps[idx].va = va;
     slot->inline_out_caps[idx].off = 0;
     slot->inline_out_caps[idx].len = (uint16_t)len;
-    slot->inline_out_caps[idx]._pad = 0;
+    slot->inline_out_caps[idx].flags = INLINE_OUT_CAP_STATELESS;
     slot->inline_out_cap_cnt = (uint8_t)(idx + 1u);
 }
 
@@ -2981,19 +3018,45 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
                                         uint64_t a2, uint64_t a3, uint64_t a4) {
     size_t in_used = 0;
     /* In multi-threaded processes, another thread may mprotect/munmap an output buffer between
-     * safe_probe_writable and apply_inline_out_slices. Only register probed inline output
-     * capabilities for consuming/state-mutating syscalls when single-threaded (where no
-     * concurrent VA mutation is possible and MAP_SHARED is excluded). Stateless query syscalls
-     * register output caps lock-free without pre-probing so fast-stat RPCs skip LL/SC probing
-     * and BKL misses avoid process_vm_writev in both single-threaded and multi-threaded modes. */
+     * safe_probe_writable and apply_inline_out_slices. Stream-consuming syscalls (pipe/socket
+     * read, recvfrom, recvmsg) only allow PROBED caps when single-threaded; MT `read` marks its
+     * probed cap INLINE_OUT_CAP_MT_NONSTREAM so core/kernel uses it only on non-stream files
+     * (regular files, proc, /dev/zero|urandom) while preserving exact EFAULT/f_pos invariants.
+     * Single-page `pread64`, `ppoll` pollfds, and stat/readlink/getcwd/statfs use lock-free
+     * INLINE_OUT_CAP_STATELESS caps without pre-probing in both ST and MT modes. */
     int single_threaded = (__atomic_load_n(&g_ever_multithreaded, __ATOMIC_ACQUIRE) == 0);
     switch (nr) {
     case SYS_read:
+        if ((int32_t)a0 >= 0 && a2 > 0) {
+            size_t cap = (a2 > NATIVE_INLINE_OUT_MAX) ? (size_t)NATIVE_INLINE_OUT_MAX : (size_t)a2;
+            uint32_t cflags = single_threaded ? INLINE_OUT_CAP_PROBED : INLINE_OUT_CAP_MT_NONSTREAM;
+            push_inline_out_cap(tctx, slot, a1, cap, single_threaded, cflags);
+        }
+        break;
     case SYS_pread64:
+        if ((int32_t)a0 >= 0 && a2 > 0) {
+            size_t cap = (a2 > NATIVE_INLINE_OUT_MAX) ? (size_t)NATIVE_INLINE_OUT_MAX : (size_t)a2;
+            if (((a1 & g_page_mask) + (uint64_t)cap) <= g_page_size) {
+                /* Single-page pread64 cannot partially fault across pages and never mutates f_pos. */
+                push_inline_out_cap_stateless(slot, a1, cap);
+            } else {
+                uint32_t cflags =
+                    single_threaded ? INLINE_OUT_CAP_PROBED : INLINE_OUT_CAP_MT_NONSTREAM;
+                push_inline_out_cap(tctx, slot, a1, cap, single_threaded, cflags);
+            }
+        }
+        break;
     case SYS_getdents64:
+        /* Always operates on a directory (never a consuming stream); FUSE fill_dir drops PROBED
+         * caps across Cx::unlocked in MT mode. */
+        if ((int32_t)a0 >= 0 && a2 > 0) {
+            size_t cap = (a2 > NATIVE_INLINE_OUT_MAX) ? (size_t)NATIVE_INLINE_OUT_MAX : (size_t)a2;
+            push_inline_out_cap(tctx, slot, a1, cap, single_threaded, INLINE_OUT_CAP_PROBED);
+        }
+        break;
     case SYS_recvfrom:
         if (single_threaded && (int32_t)a0 >= 0) {
-            push_inline_out_cap(tctx, slot, a1, (size_t)a2, single_threaded);
+            push_inline_out_cap(tctx, slot, a1, (size_t)a2, 1, INLINE_OUT_CAP_PROBED);
         }
         break;
     case SYS_write:
@@ -3002,6 +3065,9 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
         if ((int32_t)a0 >= 0) {
             push_inline_in(tctx, slot, &in_used, a1, (size_t)a2);
         }
+        break;
+    case SYS_writev:
+        stage_inline_writev(tctx, slot, &in_used, a0, a1, a2);
         break;
     case SYS_fstat:
         if ((int32_t)a0 >= 0) {
@@ -3035,10 +3101,16 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
         }
         break;
     case SYS_ppoll:
-        if (a1 > 0 && a1 <= NATIVE_INLINE_IN_MAX / ABI_POLLFD_SIZE) {
+        if (a1 > 0 && a1 <= (NATIVE_INLINE_IN_MAX - 16u) / ABI_POLLFD_SIZE) {
             size_t bytes = (size_t)a1 * ABI_POLLFD_SIZE;
             push_inline_in(tctx, slot, &in_used, a0, bytes);
-            push_inline_out_cap(tctx, slot, a0, bytes, single_threaded);
+            push_inline_out_cap_stateless(slot, a0, bytes);
+        }
+        if (a2 != 0) {
+            push_inline_in(tctx, slot, &in_used, a2, 16u);
+            if (single_threaded) {
+                push_inline_out_cap(tctx, slot, a2, 16u, 1, INLINE_OUT_CAP_PROBED);
+            }
         }
         break;
     case SYS_sendmsg:
@@ -4883,6 +4955,17 @@ static void fault_handler(int sig, void *si_ptr, void *uc_ptr) {
                 uc->mcontext.pc = (uint64_t)(uintptr_t)fast_vdso_store_fault;
                 return;
             }
+            if (fpc == (uint64_t)(uintptr_t)fast_vdso_mt_store_ts ||
+                fpc == (uint64_t)(uintptr_t)fast_vdso_mt_store_tv ||
+                fpc == (uint64_t)(uintptr_t)fast_vdso_mt_store_tz) {
+                uc->mcontext.pc = (uint64_t)(uintptr_t)fast_vdso_mt_store_fault;
+                return;
+            }
+            if (fpc == (uint64_t)(uintptr_t)fast_vdso_mt_probe_sp ||
+                fpc == (uint64_t)(uintptr_t)fast_vdso_mt_probe_sp_st) {
+                uc->mcontext.pc = (uint64_t)(uintptr_t)fast_vdso_mt_probe_fault;
+                return;
+            }
             struct ThreadCtx *tctx = current_tctx();
             uint64_t rec = __atomic_load_n(&tctx->fault_recover_pc, __ATOMIC_RELAXED);
             if (rec != 0) {
@@ -5049,6 +5132,8 @@ static int32_t map_sigret_stub(void) {
     memcpy((void *)(uintptr_t)g_sigret_va, guest_sigret_stub_start, stub_len);
     *(uint64_t *)(uintptr_t)(g_sigret_va + NATIVE_FAST_SVC_PTR_OFF) =
         (uint64_t)(uintptr_t)&native_fast_svc_entry;
+    *(uint64_t *)(uintptr_t)(g_sigret_va + NATIVE_FAST_VDSO_PTR_OFF) =
+        (uint64_t)(uintptr_t)&native_fast_vdso_entry;
     memcpy((void *)(uintptr_t)(g_sigret_va + NATIVE_VDSO_STUBS_OFF),
            guest_vdso_fast_stubs_start, vdso_stubs_len);
     memcpy((void *)(uintptr_t)(g_sigret_va + NATIVE_VDSO_RET_PCS_OFF),
@@ -5553,8 +5638,8 @@ static void vdso_smoke_test_and_publish(uint64_t cg_addr, uint64_t gtod_addr) {
 }
 
 /* Resolves host kernel vDSO __kernel_clock_gettime and __kernel_gettimeofday once at startup
- * for the single-threaded assembly fast path in guest_asm.S. Skipped on SME-capable hosts so
- * host svc #0 enforces the Linux streaming-mode (SVCR.SM) syscall ABI. */
+ * for the single-threaded and multi-threaded [vdso] assembly fast paths in guest_asm.S. Skipped
+ * on SME-capable hosts so host svc #0 enforces the Linux streaming-mode (SVCR.SM) syscall ABI. */
 static void resolve_host_vdso(uint64_t host_vdso) {
     g_vdso_clock_gettime = 0;
     g_vdso_gettimeofday = 0;

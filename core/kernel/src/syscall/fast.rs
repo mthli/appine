@@ -713,6 +713,7 @@ pub(crate) struct Fast {
     fd_epoch_seen: u64,
     ro_reg_epoch: Arc<AtomicU64>,
     ro_reg_epoch_seen: u64,
+    ro_regs_synced: bool,
     pipes: Vec<Option<FastPipeFd>>,
     ttys: Vec<Option<FastTtyFd>>,
     inets: Vec<Option<FastInetFd>>,
@@ -844,16 +845,22 @@ impl Fast {
             )
         };
         let fds = t.fds.borrow();
+        let ro_regs_synced = task.native_exec.get();
         Fast {
             epoch,
             fd_epoch: fds.pipe_epoch().clone(),
             fd_epoch_seen: fds.pipe_epoch().load(Ordering::Acquire),
             ro_reg_epoch: fds.ro_reg_epoch().clone(),
             ro_reg_epoch_seen: fds.ro_reg_epoch().load(Ordering::Acquire),
+            ro_regs_synced,
             pipes: fds.fast_pipes(),
             ttys: fds.fast_ttys(),
             inets: fds.fast_inets(),
-            ro_regs: fds.fast_ro_regs(),
+            ro_regs: if ro_regs_synced {
+                fds.fast_ro_regs()
+            } else {
+                Vec::new()
+            },
             nofile_soft,
             pgid,
             traced: crate::debug::tracing(),
@@ -891,12 +898,32 @@ impl Fast {
             self.ttys = fds.fast_ttys();
             self.inets = fds.fast_inets();
         }
-        let reg_epoch = fds.ro_reg_epoch();
-        let reg_seen = reg_epoch.load(Ordering::Acquire);
-        if reg_seen != self.ro_reg_epoch_seen || !Arc::ptr_eq(reg_epoch, &self.ro_reg_epoch) {
-            self.ro_reg_epoch = reg_epoch.clone();
-            self.ro_reg_epoch_seen = reg_seen;
-            self.ro_regs = fds.fast_ro_regs();
+        if task.native_exec.get() {
+            let reg_epoch = fds.ro_reg_epoch();
+            let reg_seen = reg_epoch.load(Ordering::Acquire);
+            if !self.ro_regs_synced || !Arc::ptr_eq(reg_epoch, &self.ro_reg_epoch) {
+                self.ro_reg_epoch = reg_epoch.clone();
+                self.ro_reg_epoch_seen = reg_seen;
+                fds.fill_fast_ro_regs(&mut self.ro_regs);
+                self.ro_regs_synced = true;
+            } else if reg_seen != self.ro_reg_epoch_seen {
+                if let Some((delta_epoch, fd, entry)) = fds.ro_reg_last_delta()
+                    && delta_epoch == reg_seen
+                    && self.ro_reg_epoch_seen.wrapping_add(1) == reg_seen
+                {
+                    if fd < crate::fd::FAST_PIPE_MAX_FD {
+                        if entry.is_some() && self.ro_regs.len() <= fd {
+                            self.ro_regs.resize(fd + 1, None);
+                        }
+                        if fd < self.ro_regs.len() {
+                            self.ro_regs[fd] = entry;
+                        }
+                    }
+                } else {
+                    fds.fill_fast_ro_regs(&mut self.ro_regs);
+                }
+                self.ro_reg_epoch_seen = reg_seen;
+            }
         }
     }
 
@@ -1091,13 +1118,150 @@ impl Fast {
         pipe.try_fast_write_slice(&gate, src)
     }
 
+    #[inline]
+    fn has_fast_tty(&self, shared: &Shared, task: &Task, fd: i32) -> bool {
+        self.native_fast_allowed(task)
+            && usize::try_from(fd)
+                .ok()
+                .and_then(|i| self.ttys.get(i))
+                .is_some_and(Option::is_some)
+            && self.tty_epochs_match(shared)
+    }
+
+    /// Cheap pre-check before reading inline input bytes for BKL-free foreground PTY `write`.
+    #[inline]
+    pub(crate) fn can_native_tty_write(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        fd: i32,
+        len: usize,
+    ) -> bool {
+        (1..=FAST_TTY_MAX).contains(&len) && self.has_fast_tty(shared, task, fd)
+    }
+
+    /// Cheap pre-check before reading inline iovecs for BKL-free foreground PTY `writev`.
+    #[inline]
+    pub(crate) fn can_native_tty_writev(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        fd: i32,
+        iovcnt: i32,
+    ) -> bool {
+        (1..=FAST_NATIVE_TTY_IOV_MAX as i32).contains(&iovcnt)
+            && self.has_fast_tty(shared, task, fd)
+    }
+
+    /// BKL-free foreground PTY slave `write` from a host-owned buffer for Tier 3 native RPCs.
+    pub(crate) fn native_tty_write(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        fd: i32,
+        src: &[u8],
+    ) -> Option<usize> {
+        if !self.native_fast_allowed(task) || !(1..=FAST_TTY_MAX).contains(&src.len()) {
+            return None;
+        }
+        let entry = self.ttys.get(usize::try_from(fd).ok()?)?.as_ref()?;
+        if !self.tty_epochs_match(shared) {
+            return None;
+        }
+        match self.tty_write_bytes(shared, entry, src)? {
+            Ok(n) => Some(n as usize),
+            Err(_) => None,
+        }
+    }
+
+    #[inline]
+    fn can_ppoll_common(&self, shared: &Shared, nfds: usize, sigmask: u64) -> bool {
+        sigmask == 0
+            && nfds <= FAST_POLL_MAX
+            && shared.fast_epoch() == self.epoch
+            && nfds as u64 <= self.nofile_soft
+            && self.fd_epoch.load(Ordering::Acquire) == self.fd_epoch_seen
+    }
+
+    /// Cheap pre-check for Tier 3 BKL-free non-blocking `ppoll`.
+    #[inline]
+    pub(crate) fn can_native_ppoll(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        nfds: usize,
+        sigmask: u64,
+    ) -> bool {
+        self.native_fast_allowed(task) && self.can_ppoll_common(shared, nfds, sigmask)
+    }
+
+    /// BKL-free non-blocking `ppoll` over host-owned inline `pollfd` / `timespec` buffers for
+    /// Tier 3 native RPCs. Returns `(ready_count, optional_remaining_timespec)`.
+    #[inline(never)]
+    pub(crate) fn native_ppoll(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        poll_bytes: &mut [u8],
+        timeout_bytes: Option<&[u8; 16]>,
+        can_write_timeout: bool,
+    ) -> Option<(u64, Option<[u8; 16]>)> {
+        let nfds = poll_bytes.len() / 8;
+        if poll_bytes.len() != nfds * 8 || !self.can_native_ppoll(shared, task, nfds, 0) {
+            return None;
+        }
+        let tmo = match timeout_bytes {
+            None => FastTimeout::None,
+            Some(tb) => FastTimeout::parse(tb)?,
+        };
+        if matches!(tmo, FastTimeout::Finite(..)) && !can_write_timeout {
+            return None;
+        }
+        if nfds == 0 {
+            return match tmo {
+                FastTimeout::Zero => Some((0, None)),
+                FastTimeout::None | FastTimeout::Finite(..) => None,
+            };
+        }
+        let n = self.poll_ready_entries(poll_bytes)?;
+        if n == 0 && !matches!(tmo, FastTimeout::Zero) {
+            return None;
+        }
+        Some((n, tmo.remaining()))
+    }
+
+    /// BKL-free `recvfrom` `EAGAIN` fast path for Tier 3 native RPCs.
+    pub(crate) fn native_recvfrom(
+        &self,
+        task: &Task,
+        fd: i32,
+        len: usize,
+        flags: u32,
+        addr: u64,
+    ) -> Option<SysResult> {
+        if !self.native_fast_allowed(task) {
+            return None;
+        }
+        self.recvfrom(fd, len, flags, addr)
+    }
+
+    /// BKL-free `getpeername` `ENOTCONN` fast path for Tier 3 native RPCs.
+    pub(crate) fn native_getpeername(&self, task: &Task, fd: i32) -> Option<SysResult> {
+        if !self.native_fast_allowed(task) {
+            return None;
+        }
+        self.getpeername(fd)
+    }
+
     fn native_fstat(
         &self,
         shared: &Shared,
         args: &[u64; 6],
         out_buf: &mut [u8; NATIVE_FAST_OUT_MAX],
     ) -> Option<(SysResult, NativeFastOut)> {
-        if self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen {
+        if !self.ro_regs_synced
+            || self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen
+        {
             return None;
         }
         let fd = usize::try_from(args[0] as i32).ok()?;
@@ -1545,67 +1709,15 @@ impl Fast {
         Some(Ok(n as u64))
     }
 
-    /// BKL-free non-blocking `ppoll` over plain internet sockets and anonymous pipes.
-    /// Returns immediately when at least one fd is ready (or on a zero timeout); falls back to the
-    /// BKL path whenever blocking, a signal mask, or any non-fast descriptor is involved.
-    #[inline(never)]
-    fn ppoll(
-        &self,
-        shared: &Shared,
-        cpu: &Cpu,
-        fds: u64,
-        nfds: usize,
-        timeout: u64,
-        sigmask: u64,
-    ) -> Option<SysResult> {
-        const FAST_POLL_MAX: usize = 64;
+    /// Evaluates readiness of `raw` (`nfds * 8` bytes of `struct pollfd`, `nfds <= FAST_POLL_MAX`)
+    /// across cached internet sockets and anonymous pipes, writing `revents` in place and
+    /// returning the number of ready entries.
+    fn poll_ready_entries(&self, raw: &mut [u8]) -> Option<u64> {
         const POLLERR: i16 = 0x008;
         const POLLHUP: i16 = 0x010;
         const POLLNVAL: i16 = 0x020;
         const ALWAYS_REPORTED: i16 = POLLERR | POLLHUP | POLLNVAL;
 
-        if sigmask != 0
-            || nfds > FAST_POLL_MAX
-            || shared.fast_epoch() != self.epoch
-            || nfds as u64 > self.nofile_soft
-            || self.fd_epoch.load(Ordering::Acquire) != self.fd_epoch_seen
-        {
-            return None;
-        }
-        enum FastTimeout {
-            None,
-            Zero,
-            Finite(Instant, Duration),
-        }
-        let tmo = if timeout == 0 {
-            FastTimeout::None
-        } else {
-            let mut tb = [const { MaybeUninit::<u8>::uninit() }; 16];
-            let tb = read(cpu, timeout, &mut tb)?;
-            let sec = i64::from_le_bytes(tb[..8].try_into().unwrap());
-            let nsec = i64::from_le_bytes(tb[8..16].try_into().unwrap());
-            if !(0..=1_000_000_000).contains(&sec) || !(0..1_000_000_000).contains(&nsec) {
-                return None;
-            }
-            if sec == 0 && nsec == 0 {
-                FastTimeout::Zero
-            } else {
-                FastTimeout::Finite(Instant::now(), Duration::new(sec as u64, nsec as u32))
-            }
-        };
-        if nfds == 0 {
-            return match tmo {
-                FastTimeout::Zero => Some(Ok(0)),
-                FastTimeout::None | FastTimeout::Finite(..) => None,
-            };
-        }
-        let byte_len = nfds * 8;
-        let mut raw_uninit = [const { MaybeUninit::<u8>::uninit() }; FAST_POLL_MAX * 8];
-        read(cpu, fds, &mut raw_uninit[..byte_len])?;
-        // SAFETY: `read` initialized every byte in `raw_uninit[..byte_len]`.
-        let raw = unsafe {
-            std::slice::from_raw_parts_mut(raw_uninit.as_mut_ptr().cast::<u8>(), byte_len)
-        };
         let mut ready = [0i16; FAST_POLL_MAX];
         let mut host_fds = [(0i32, 0i16, 0i16); FAST_POLL_MAX];
         let mut host_slots = [(0usize, 0i16); FAST_POLL_MAX];
@@ -1656,6 +1768,45 @@ impl Fast {
             n += (ev != 0) as u64;
             out[6..8].copy_from_slice(&ev.to_le_bytes());
         }
+        Some(n)
+    }
+
+    /// BKL-free non-blocking `ppoll` over plain internet sockets and anonymous pipes.
+    /// Returns immediately when at least one fd is ready (or on a zero timeout); falls back to the
+    /// BKL path whenever blocking, a signal mask, or any non-fast descriptor is involved.
+    #[inline(never)]
+    fn ppoll(
+        &self,
+        shared: &Shared,
+        cpu: &Cpu,
+        fds: u64,
+        nfds: usize,
+        timeout: u64,
+        sigmask: u64,
+    ) -> Option<SysResult> {
+        if !self.can_ppoll_common(shared, nfds, sigmask) {
+            return None;
+        }
+        let tmo = if timeout == 0 {
+            FastTimeout::None
+        } else {
+            let mut tb = [const { MaybeUninit::<u8>::uninit() }; 16];
+            FastTimeout::parse(read(cpu, timeout, &mut tb)?)?
+        };
+        if nfds == 0 {
+            return match tmo {
+                FastTimeout::Zero => Some(Ok(0)),
+                FastTimeout::None | FastTimeout::Finite(..) => None,
+            };
+        }
+        let byte_len = nfds * 8;
+        let mut raw_uninit = [const { MaybeUninit::<u8>::uninit() }; FAST_POLL_MAX * 8];
+        read(cpu, fds, &mut raw_uninit[..byte_len])?;
+        // SAFETY: `read` initialized every byte in `raw_uninit[..byte_len]`.
+        let raw = unsafe {
+            std::slice::from_raw_parts_mut(raw_uninit.as_mut_ptr().cast::<u8>(), byte_len)
+        };
+        let n = self.poll_ready_entries(raw)?;
         if n == 0 && !matches!(tmo, FastTimeout::Zero) {
             return None;
         }
@@ -1669,13 +1820,8 @@ impl Fast {
             }
         }
         write(cpu, fds, raw)?;
-        if let FastTimeout::Finite(start, dur) = tmo {
-            let left = dur.saturating_sub(start.elapsed());
-            write(
-                cpu,
-                timeout,
-                &pair(left.as_secs() as i64, left.subsec_nanos() as i64),
-            )?;
+        if let Some(rem) = tmo.remaining() {
+            write(cpu, timeout, &rem)?;
         }
         Some(Ok(n))
     }
@@ -1771,9 +1917,45 @@ impl Fast {
 }
 
 /// Maximum payload size handled by BKL-free foreground PTY slave writes.
-const FAST_TTY_MAX: usize = 4096;
-/// Maximum `iovec` count handled by BKL-free foreground PTY slave `writev`.
+pub(crate) const FAST_TTY_MAX: usize = 4096;
+/// Maximum `iovec` count handled by BKL-free foreground PTY slave `writev` (soft-MMU tiers).
 const FAST_TTY_IOV_MAX: usize = 8;
+/// Maximum `iovec` count handled by Tier 3 inline PTY `writev` (`1` iovec array + `3` data
+/// buffers = `NATIVE_INLINE_MAX_SLICES` = 4).
+pub(crate) const FAST_NATIVE_TTY_IOV_MAX: usize = 3;
+/// Maximum descriptor count handled by BKL-free non-blocking `ppoll`.
+pub(crate) const FAST_POLL_MAX: usize = 64;
+
+enum FastTimeout {
+    None,
+    Zero,
+    Finite(Instant, Duration),
+}
+
+impl FastTimeout {
+    fn parse(tb: &[u8]) -> Option<Self> {
+        let sec = i64::from_le_bytes(tb[..8].try_into().ok()?);
+        let nsec = i64::from_le_bytes(tb[8..16].try_into().ok()?);
+        if !(0..=1_000_000_000).contains(&sec) || !(0..1_000_000_000).contains(&nsec) {
+            return None;
+        }
+        Some(if sec == 0 && nsec == 0 {
+            Self::Zero
+        } else {
+            Self::Finite(Instant::now(), Duration::new(sec as u64, nsec as u32))
+        })
+    }
+
+    fn remaining(&self) -> Option<[u8; 16]> {
+        match *self {
+            Self::Finite(start, dur) => {
+                let left = dur.saturating_sub(start.elapsed());
+                Some(pair(left.as_secs() as i64, left.subsec_nanos() as i64))
+            }
+            Self::None | Self::Zero => None,
+        }
+    }
+}
 
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
@@ -5643,6 +5825,7 @@ mod tests {
         let (task, mut fast, fd, rw_fd, pipe_rd) = {
             let k = shared.lock();
             let task = k.tasks[&fx.pid].clone();
+            task.native_exec.set(true);
             let mut state = task.state.borrow_mut();
             let mut cx = Cx::new(&shared, k, &task, &mut state);
 
@@ -5921,8 +6104,63 @@ mod tests {
             "close_range must bump ro_reg_epoch for FastRoReg::Store"
         );
         {
-            let _k = shared.lock();
+            let k = shared.lock();
             fast.refresh(&shared, &task, &task.state.borrow());
+            // Multi-bump (two opens without an intermediate refresh) must bypass the 1-step delta
+            // and rescan cleanly via fill_fast_ro_regs, followed by a single-step close delta.
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let a = super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, 0, 0).unwrap() as i32;
+            let b = super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, 0, 0).unwrap() as i32;
+            fast.refresh(&shared, cx.task, cx.t);
+            assert!(
+                fast.native_syscall(
+                    &shared,
+                    cx.task,
+                    80,
+                    &[a as u64, buf_addr, 0, 0, 0, 0],
+                    None,
+                    &mut out
+                )
+                .is_some()
+            );
+            assert!(
+                fast.native_syscall(
+                    &shared,
+                    cx.task,
+                    80,
+                    &[b as u64, buf_addr, 0, 0, 0, 0],
+                    None,
+                    &mut out
+                )
+                .is_some()
+            );
+            super::super::fs::close(&mut cx, b).unwrap();
+            fast.refresh(&shared, cx.task, cx.t);
+            assert!(
+                fast.native_syscall(
+                    &shared,
+                    cx.task,
+                    80,
+                    &[a as u64, buf_addr, 0, 0, 0, 0],
+                    None,
+                    &mut out
+                )
+                .is_some()
+            );
+            assert!(
+                fast.native_syscall(
+                    &shared,
+                    cx.task,
+                    80,
+                    &[b as u64, buf_addr, 0, 0, 0, 0],
+                    None,
+                    &mut out
+                )
+                .is_none()
+            );
+            super::super::fs::close(&mut cx, a).unwrap();
+            fast.refresh(&shared, cx.task, cx.t);
         }
 
         // 7. Unlinking /etc/demo.conf while `fd` stays open causes fast fstat to fall back
@@ -6928,13 +7166,14 @@ mod tests {
         let (_, _, hit) = fx.stat_path(b"/etc/demo.conf", 0);
         assert!(hit);
 
-        // 1. Non-native (DBT) Fast::new must not allocate OvlPaths
+        // 1. Non-native (DBT) Fast::new must not allocate OvlPaths or ro_regs
         {
             let k = fx.shared.lock();
             let task = k.tasks[&fx.pid].clone();
             task.native_exec.set(false);
             let dbt_fast = Fast::new(&fx.shared, &task, &task.state.borrow());
             assert!(dbt_fast.ovl.is_none());
+            assert!(dbt_fast.ro_regs.is_empty());
             task.native_exec.set(true);
         }
 

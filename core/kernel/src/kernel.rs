@@ -1831,6 +1831,24 @@ impl<'a> Cx<'a> {
         res
     }
 
+    /// Enables multi-threaded probed non-stream inline output capabilities for the scope of the
+    /// returned guard (used by non-stream regular-file / proc / zero / random reads).
+    pub(crate) fn allow_mt_nonstream_inline_out(&self) -> MtNonstreamInlineGuard<'a> {
+        let prev = if self.task.native_inline_active.get() {
+            self.task
+                .native_inline_io
+                .borrow_mut()
+                .as_deref_mut()
+                .map(|io| std::mem::replace(&mut io.allow_mt_nonstream, true))
+        } else {
+            None
+        };
+        MtNonstreamInlineGuard {
+            task: self.task,
+            prev,
+        }
+    }
+
     pub(crate) fn has_native_staged_out(&self) -> bool {
         self.task.native_inline_active.get()
             && self
@@ -2209,17 +2227,35 @@ impl<'a> Cx<'a> {
                 .borrow()
                 .as_ref()
                 .is_some_and(|nt| nt.proc().is_multithreaded());
-            let _ = if multi_threaded {
-                self.invalidate_native_inline_io()
-            } else {
-                self.flush_native_inline_out()
-            };
+            let _ = self.flush_native_inline_out();
+            if multi_threaded
+                && let Some(io) = self.task.native_inline_io.borrow_mut().as_deref_mut()
+            {
+                io.in_cnt = 0;
+                io.invalidate_unlocked_mt_caps();
+            }
         }
         crate::cell::assert_none_held();
         self.task.sleeping.store(true, Ordering::SeqCst);
         drop(self.k.take());
         let _relock = Relock(self);
         f()
+    }
+}
+
+/// Restores [`crate::native::NativeInlineIo::allow_mt_nonstream`] on drop.
+pub(crate) struct MtNonstreamInlineGuard<'a> {
+    task: &'a Task,
+    prev: Option<bool>,
+}
+
+impl Drop for MtNonstreamInlineGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev
+            && let Some(io) = self.task.native_inline_io.borrow_mut().as_deref_mut()
+        {
+            io.allow_mt_nonstream = prev;
+        }
     }
 }
 

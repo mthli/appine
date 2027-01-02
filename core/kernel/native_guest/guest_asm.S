@@ -87,7 +87,7 @@ guest_vdso_fast_stubs_start:
     add  x16, x16, #0x80                  /* x16 = SIGRET_STUB_VA + 0x100 (vdso_ret_pcs) */
     ldr  x17, [x16, x17, lsl #3]          /* x17 = vdso_base + off_i + 8 */
     str  x17, [sp, #24]                   /* [sp + 24] = ret_pc */
-    ldur x16, [x16, #-192]                /* x16 = *(SIGRET_STUB_VA + 0x40) = &native_fast_svc_entry */
+    ldur x16, [x16, #-184]                /* x16 = *(SIGRET_STUB_VA + 0x48) = &native_fast_vdso_entry */
     br   x16
 guest_vdso_fast_stubs_end:
 
@@ -705,6 +705,7 @@ native_fast_svc_entry:
 
     /* Single-threaded host vDSO fast path on g_altstacks[0] (0 extra bytes of guest stack).
      * Multi-threaded or SME/no-vDSO hosts fall back to zero-spill host svc #0 above. */
+.Lfast_clock_gettime_st:
     LOAD_ST_ALTSTACK_FOR_FAST .Lfast_raw_svc
     adrp x16, g_vdso_clock_gettime
     ldr  x16, [x16, :lo12:g_vdso_clock_gettime]
@@ -743,6 +744,7 @@ fast_vdso_store_ts:
     orr  x16, x0, x1
     cbz  x16, .Lfast_ret_zero
 
+.Lfast_gtod_st:
     LOAD_ST_ALTSTACK_FOR_FAST .Lfast_raw_svc
     adrp x16, g_vdso_gettimeofday
     ldr  x16, [x16, :lo12:g_vdso_gettimeofday]
@@ -976,3 +978,150 @@ fast_vdso_store_fault:
     ldp  x28, x29, [x17, #224]
     ret                              /* jumps to stub_i + 16 -> restores x17, x16, x30, sp -> b S+4 */
 .size native_fast_svc_entry, . - native_fast_svc_entry
+
+/* T6-b: Direct host-vDSO entry for guest [vdso] clock stubs (__kernel_clock_gettime,
+ * __kernel_gettimeofday, __kernel_clock_getres). Because guest [vdso] entries are standard
+ * AAPCS64 C functions (Go runtime.vdsoCall, musl/glibc, OpenJDK, V8, Chromium), multi-threaded
+ * callers can invoke host vDSO directly on a verified >= 512 B guest stack frame without
+ * SYS_gettid or host svc #0 while keeping exact -EFAULT and guard-page safety. */
+.macro CHECK_MT_VDSO_STACK_OR_SVC ok_lbl
+    mov  x16, sp
+    and  x17, x16, #15
+    cbnz x17, .Lfast_raw_svc         /* misaligned SP */
+    lsr  x17, x16, #38
+    cbnz x17, .Lfast_raw_svc         /* SP >= 256 GiB */
+    lsr  x17, x16, #17
+    cbz  x17, .Lfast_raw_svc         /* SP < 128 KiB */
+    and  x17, x16, #0xfff
+    sub  x17, x17, #512
+    tbz  x17, #63, \ok_lbl           /* >= 512 B left on stub_i's already-writable 4 KiB page */
+    sub  x16, x16, #512
+    mov  x11, x30
+    bl   .Lvdso_mt_probe_stack_byte
+    mov  x30, x11
+    cbnz w9, .Lfast_raw_svc
+.endm
+
+.balign 16
+.global native_fast_vdso_entry
+.hidden native_fast_vdso_entry
+.type native_fast_vdso_entry, %function
+native_fast_vdso_entry:
+    sub  x16, x8, #113
+    cbz  x16, .Lvdso_entry_cg
+    sub  x16, x8, #169
+    cbz  x16, .Lvdso_entry_gtod
+    b    native_fast_svc_entry
+
+.Lvdso_entry_cg:
+    LOAD_SHM_HDR_FLAGS_OR_SLOW
+    and  w16, w16, #3                /* HDR_FLAG_NO_LOCAL_SYSCALLS | HDR_FLAG_TIME_NS_OFFSETS */
+    cbnz w16, .Lfast_slow
+    CHECK_VDSO_CLOCK_ID_OR_SLOW
+    CHECK_GUEST_VA x1, 15, .Lfast_ret_efault
+
+    adrp x16, g_ever_multithreaded
+    add  x16, x16, :lo12:g_ever_multithreaded
+    ldar w16, [x16]
+    cbz  w16, .Lfast_clock_gettime_st
+
+    adrp x12, g_vdso_clock_gettime
+    ldr  x12, [x12, :lo12:g_vdso_clock_gettime]
+    cbz  x12, .Lfast_raw_svc
+    CHECK_MT_VDSO_STACK_OR_SVC .Lvdso_mt_cg_sp_ok
+.Lvdso_mt_cg_sp_ok:
+    sub  sp,  sp, #48
+    stp  x30, x1, [sp, #24]          /* [sp+24] = stub_i+16, [sp+32] = guest tp */
+    mov  w0,  w0
+    mov  x1,  sp                     /* &local_ts at [sp+0..15] */
+    blr  x12
+    sxtw x0,  w0
+    cbnz x0,  .Lvdso_mt_ret
+    ldr  x1,  [sp, #32]
+    ldp  x2,  x3, [sp, #0]
+.global fast_vdso_mt_store_ts
+.hidden fast_vdso_mt_store_ts
+fast_vdso_mt_store_ts:
+    stp  x2,  x3, [x1]
+    b    .Lvdso_mt_ret
+
+.Lvdso_entry_gtod:
+    LOAD_SHM_HDR_FLAGS_OR_SLOW
+    tbnz w16, #0, .Lfast_slow        /* HDR_FLAG_NO_LOCAL_SYSCALLS */
+    cbz  x0,  .Lvdso_gtod_check_tz
+    CHECK_GUEST_VA x0, 15, .Lfast_ret_efault
+.Lvdso_gtod_check_tz:
+    cbz  x1,  .Lvdso_gtod_va_ok
+    CHECK_GUEST_VA x1, 7, .Lfast_ret_efault
+.Lvdso_gtod_va_ok:
+    orr  x16, x0, x1
+    cbz  x16, .Lfast_ret_zero
+
+    adrp x16, g_ever_multithreaded
+    add  x16, x16, :lo12:g_ever_multithreaded
+    ldar w16, [x16]
+    cbz  w16, .Lfast_gtod_st
+
+    adrp x12, g_vdso_gettimeofday
+    ldr  x12, [x12, :lo12:g_vdso_gettimeofday]
+    cbz  x12, .Lfast_raw_svc
+    CHECK_MT_VDSO_STACK_OR_SVC .Lvdso_mt_gtod_sp_ok
+.Lvdso_mt_gtod_sp_ok:
+    sub  sp,  sp, #48
+    str  x30, [sp, #24]
+    stp  x0,  x1, [sp, #32]          /* [sp+32] = guest tv, [sp+40] = guest tz */
+    mov  x2,  sp                     /* &local_tv at [sp+0..15] */
+    add  x3,  sp, #16                /* &local_tz at [sp+16..23] */
+    cmp  x0,  #0
+    csel x0,  x2, xzr, ne
+    cmp  x1,  #0
+    csel x1,  x3, xzr, ne
+    blr  x12
+    sxtw x0,  w0
+    cbnz x0,  .Lvdso_mt_ret
+    ldr  x16, [sp, #32]
+    cbz  x16, .Lvdso_mt_gtod_tz
+    ldp  x2,  x3, [sp, #0]
+.global fast_vdso_mt_store_tv
+.hidden fast_vdso_mt_store_tv
+fast_vdso_mt_store_tv:
+    stp  x2,  x3, [x16]
+.Lvdso_mt_gtod_tz:
+    ldr  x17, [sp, #40]
+    cbz  x17, .Lvdso_mt_ret
+    ldr  x4,  [sp, #16]
+.global fast_vdso_mt_store_tz
+.hidden fast_vdso_mt_store_tz
+fast_vdso_mt_store_tz:
+    str  x4,  [x17]
+    b    .Lvdso_mt_ret
+
+.Lvdso_mt_probe_stack_byte:
+    /* Non-destructively probes writability of [x16] without touching x0..x8 or sp.
+     * Note: bl clobbered x30, so preserve caller x30 in x10 across the probe! */
+    mov  x10, x30
+.global fast_vdso_mt_probe_sp
+.hidden fast_vdso_mt_probe_sp
+fast_vdso_mt_probe_sp:
+    ldxrb w17, [x16]
+.global fast_vdso_mt_probe_sp_st
+.hidden fast_vdso_mt_probe_sp_st
+fast_vdso_mt_probe_sp_st:
+    stxrb w9,  w17, [x16]
+    ret  x10
+.global fast_vdso_mt_probe_fault
+.hidden fast_vdso_mt_probe_fault
+fast_vdso_mt_probe_fault:
+    clrex
+    mov  w9,  #1
+    ret  x10
+
+.global fast_vdso_mt_store_fault
+.hidden fast_vdso_mt_store_fault
+fast_vdso_mt_store_fault:
+    mov  x0,  #-14                   /* -EFAULT */
+.Lvdso_mt_ret:
+    ldr  x30, [sp, #24]
+    add  sp,  sp, #48
+    ret
+.size native_fast_vdso_entry, . - native_fast_vdso_entry
