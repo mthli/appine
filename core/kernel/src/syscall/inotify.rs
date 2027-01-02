@@ -34,6 +34,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{SysResult, read_path};
 use crate::cell::RefCell;
@@ -445,6 +447,7 @@ pub(super) fn inotify_add_watch(cx: &mut Cx<'_>, fd: i32, path: u64, mask: u32) 
             .entry(ino)
             .or_default()
             .push((Rc::downgrade(&inotify), wd));
+        r.watches.sync_active();
     }
     i.watches.insert(wd, watch);
     Ok(wd as u64)
@@ -548,7 +551,6 @@ impl std::hash::Hasher for InodeHasher {
 
 type InodeMap<V> = HashMap<Ino, V, std::hash::BuildHasherDefault<InodeHasher>>;
 
-#[derive(Default)]
 struct Watches {
     /// The (instance, wd) pairs on each inode or synthetic node key.
     by_ino: HashMap<Ino, Vec<Watcher>>,
@@ -556,6 +558,31 @@ struct Watches {
     users: HashMap<u32, (usize, usize)>,
     /// Open records delaying IN_DELETE_SELF on the last removed link.
     doomed: InodeMap<Vec<u32>>,
+    /// Shared with [`crate::kernel::Shared::inotify_active`]: true iff `!by_ino.is_empty()`.
+    active: Arc<AtomicBool>,
+}
+
+impl Default for Watches {
+    fn default() -> Self {
+        Self::with_active_flag(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+impl Watches {
+    fn with_active_flag(active: Arc<AtomicBool>) -> Self {
+        Self {
+            by_ino: HashMap::new(),
+            users: HashMap::new(),
+            doomed: InodeMap::default(),
+            active,
+        }
+    }
+
+    #[inline]
+    fn sync_active(&self) {
+        self.active
+            .store(!self.by_ino.is_empty(), Ordering::Release);
+    }
 }
 
 /// All watches and open file descriptions in one kernel.
@@ -598,6 +625,13 @@ impl Default for Registry {
 }
 
 impl Registry {
+    pub(crate) fn with_active_flag(active: Arc<AtomicBool>) -> Registry {
+        Registry {
+            watches: Watches::with_active_flag(active),
+            ..Registry::default()
+        }
+    }
+
     pub(crate) fn take_closed_ephemeral(&mut self) -> Vec<Ino> {
         if self.closed_ephemeral.is_empty() {
             Vec::new()
@@ -672,6 +706,7 @@ impl Watches {
             if list.is_empty() {
                 self.by_ino.remove(&ino);
                 self.doomed.remove(&ino);
+                self.sync_active();
             }
         }
     }
@@ -728,6 +763,7 @@ impl Watches {
         if list.is_empty() {
             self.by_ino.remove(&ino);
             self.doomed.remove(&ino);
+            self.sync_active();
         }
         for uid in gone {
             self.uncharge(uid);

@@ -953,7 +953,7 @@ fn open_tmpfile(
     let file = OpenFile::with_path(
         FileKind::Regular {
             ino,
-            file: host,
+            file: crate::fd::RegularFile::owned(host),
             cow: false,
         },
         flags & kept(flags) | largefile(flags),
@@ -1825,11 +1825,20 @@ fn open_store_with(
             }
             let cow = accmode != oflags::O_RDONLY && store.held(ino)?;
             let file = match (created, reopened) {
-                (Some(f), _) => f,
-                (None, Some((host, writable))) => {
-                    clone_or_reopen(&host, accmode != oflags::O_RDONLY && !writable && !cow)?
+                (Some(f), _) => crate::fd::RegularFile::owned(f),
+                (None, Some((host, writable))) => crate::fd::RegularFile::owned(clone_or_reopen(
+                    &host,
+                    accmode != oflags::O_RDONLY && !writable && !cow,
+                )?),
+                (None, None) => {
+                    if !write && !cow && flags & oflags::O_TRUNC == 0 {
+                        store.open_object_shared_ro(ino)?
+                    } else {
+                        crate::fd::RegularFile::owned(
+                            store.open_object(ino, accmode != oflags::O_RDONLY && !cow)?,
+                        )
+                    }
                 }
-                (None, None) => store.open_object(ino, accmode != oflags::O_RDONLY && !cow)?,
             };
             if write {
                 reback_private_file_memfds(cx.kr(), ino, Some(&file));
@@ -1842,7 +1851,7 @@ fn open_store_with(
                     oflags::O_RDONLY => Some(store.open_object(ino, true)?),
                     _ => None,
                 };
-                let target = writable.as_ref().unwrap_or(&file);
+                let target: &std::fs::File = writable.as_ref().unwrap_or(&file);
                 let tmpfs = tmpfs_size(vfs, &Node::Store(mnt, ino), ino, target)?;
                 truncate_regular(cx, vfs, ino, target, 0, tmpfs)?;
             }
@@ -2342,7 +2351,7 @@ pub(super) fn memfd_create(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult 
     let file = OpenFile::with_path(
         FileKind::Regular {
             ino,
-            file,
+            file: crate::fd::RegularFile::owned(file),
             cow: false,
         },
         oflags::O_RDWR | oflags::O_LARGEFILE,
@@ -2410,8 +2419,13 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
                         return Err(Errno::EPERM);
                     }
                 }
-                f.flags = (f.flags & !oflags::SETFL_MASK) | (arg as u32 & oflags::SETFL_MASK);
-                f.sync_fast_flags();
+                let next_flags =
+                    (f.flags & !oflags::SETFL_MASK) | (arg as u32 & oflags::SETFL_MASK);
+                if next_flags != f.flags {
+                    f.flags = next_flags;
+                    f.sync_fast_flags();
+                    cx.kr().open_fl_changed();
+                }
                 f.flags & oflags::O_ASYNC != 0
             };
             if async_on {
@@ -2604,7 +2618,7 @@ fn record_lock(cx: &mut Cx<'_>, file: &FileRef, cmd: u32, arg: u64) -> SysResult
         };
         let base = match whence as u32 {
             SEEK_SET => 0,
-            SEEK_CUR => f.pos,
+            SEEK_CUR => f.current_pos(),
             SEEK_END => match &f.kind {
                 FileKind::Regular { ino, file, .. } => regular_size(&*cx.vfs()?, *ino, file)?,
                 _ => 0,
@@ -2915,8 +2929,13 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         FIONBIO => {
             let on = u32::from_le_bytes(get(cx, arg)?) != 0;
             let mut f = file.borrow_mut();
-            f.flags = (f.flags & !oflags::O_NONBLOCK) | if on { oflags::O_NONBLOCK } else { 0 };
-            f.sync_fast_flags();
+            let next_flags =
+                (f.flags & !oflags::O_NONBLOCK) | if on { oflags::O_NONBLOCK } else { 0 };
+            if next_flags != f.flags {
+                f.flags = next_flags;
+                f.sync_fast_flags();
+                cx.kr().open_fl_changed();
+            }
             return Ok(0);
         }
         FIOASYNC => {
@@ -2924,8 +2943,13 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
             let was = {
                 let mut f = file.borrow_mut();
                 let was = f.flags & oflags::O_ASYNC != 0;
-                f.flags = (f.flags & !oflags::O_ASYNC) | if on { oflags::O_ASYNC } else { 0 };
-                f.sync_fast_flags();
+                let next_flags =
+                    (f.flags & !oflags::O_ASYNC) | if on { oflags::O_ASYNC } else { 0 };
+                if next_flags != f.flags {
+                    f.flags = next_flags;
+                    f.sync_fast_flags();
+                    cx.kr().open_fl_changed();
+                }
                 was
             };
             if on && !was {
@@ -3150,7 +3174,9 @@ fn unread(cx: &Cx<'_>, file: &FileRef) -> Result<Option<i32>, Errno> {
         return Ok(None);
     }
     let size = i64::from_le_bytes(st[48..56].try_into().unwrap());
-    Ok(Some(size.wrapping_sub(file.borrow().pos as i64) as i32))
+    Ok(Some(
+        size.wrapping_sub(file.borrow().current_pos() as i64) as i32
+    ))
 }
 
 /// The open file of an ioctl fd or FICLONE's source fd: as with Linux's `fdget`, files opened
@@ -3703,7 +3729,7 @@ fn splice_into_pipe(
     let offset = {
         let f = input.borrow();
         if matches!(f.kind, FileKind::Regular { .. }) {
-            src.unwrap_or(f.pos) as usize % PIPE_BUF
+            src.unwrap_or_else(|| f.current_pos()) as usize % PIPE_BUF
         } else {
             0
         }
@@ -5172,10 +5198,11 @@ fn read_file_inner(
     let _pos = PosGuard::lock_positioned(cx, file, !pos_held && offset.is_none(), io.nowait)?;
     let held = pos_held || _pos.is_some();
     verify_read_range(&file.borrow(), offset, requested)?;
-    // Zero-copy path for regular store files without a sparse memfd logical tail (soft-MMU tiers
-    // only; Tier 3 native address spaces cannot pin host pages directly).
+    // Zero-copy / off-BKL fast paths for regular store files without a sparse memfd logical tail:
+    // soft-MMU tiers pin guest pages directly (`read_regular_zero_copy`); Tier 3 native helpers
+    // fuse `pread` + `process_vm_writev` off-BKL while keeping inline-cap small reads zero-vm_write.
     let mut done = 0;
-    if !cx.mm().is_native() && matches!(file.borrow().kind, FileKind::Regular { .. }) {
+    if matches!(file.borrow().kind, FileKind::Regular { .. }) {
         if !file.borrow().readable() {
             return Err(Errno::EBADF);
         }
@@ -5183,8 +5210,13 @@ fn read_file_inner(
             .borrow()
             .data_ino()
             .and_then(|ino| cx.t.vfs.as_ref()?.memfd_size(ino));
-        if logical.is_none()
-            && read_regular_zero_copy(
+        if logical.is_none() {
+            if cx.mm().is_native() {
+                let _mt_inline_out = cx.allow_mt_nonstream_inline_out();
+                if read_regular_native(cx, file, buf, len, offset, &mut done, &mut touch_atime)? {
+                    return Ok(done as u64);
+                }
+            } else if read_regular_zero_copy(
                 cx,
                 file,
                 buf,
@@ -5193,9 +5225,9 @@ fn read_file_inner(
                 held,
                 &mut done,
                 &mut touch_atime,
-            )?
-        {
-            return Ok(done as u64);
+            )? {
+                return Ok(done as u64);
+            }
         }
     }
     // Each read of a terminal or pipe returns only data already ready and must not block again
@@ -5346,6 +5378,98 @@ fn read_regular_zero_copy(
     Ok(!fallback)
 }
 
+/// Off-BKL regular-file read loop for Tier 3 native helpers: fuses chunked host `pread` and
+/// `native::vm_write_partial` inside a single `cx.unlocked` batch (up to `ZERO_COPY_CHUNK`) so
+/// concurrent readers do not serialize `process_vm_writev` on the global BKL, while still routing
+/// small reads covered by a surviving inline-output capability through SHM `inline_out` (zero
+/// `process_vm_writev`). Returns `Ok(true)` when finished, or `Ok(false)` to fall back.
+#[allow(clippy::too_many_arguments)]
+fn read_regular_native(
+    cx: &mut Cx<'_>,
+    file: &FileRef,
+    buf: u64,
+    len: usize,
+    offset: Option<u64>,
+    done: &mut usize,
+    touch_atime: &mut bool,
+) -> Result<bool, Errno> {
+    use crate::native::NativeReadBatch;
+
+    let Some(host_pid) = cx.mm().native_pid() else {
+        return Ok(false);
+    };
+    let mut chunk = IoScratch::take(len.min(IO_CHUNK));
+    let mut fallback = false;
+    while *done < len {
+        follow_copy_up(cx, file)?;
+        let Some(fd) = regular_fd(&file.borrow()) else {
+            fallback = true;
+            break;
+        };
+        let inline_cap = if *done == 0 {
+            cx.surviving_native_inline_out_cap(buf)
+        } else {
+            0
+        };
+        let base_pos = offset.map_or_else(|| file.borrow().pos, |o| o + *done as u64);
+        let batch_want = (len - *done).min(ZERO_COPY_CHUNK);
+        let dst_base = buf.wrapping_add(*done as u64);
+        let batch_res = cx.unlocked(|| {
+            crate::native::pread_native_batch(
+                host_pid, fd, &mut chunk, dst_base, base_pos, batch_want, len, inline_cap,
+            )
+        });
+        let out = match batch_res {
+            Ok(out) => out,
+            Err(_) if *done > 0 => break,
+            Err(e) => return Err(Errno(e)),
+        };
+        if *touch_atime {
+            file_accessed(cx, &file.borrow());
+            *touch_atime = false;
+        }
+        match out {
+            NativeReadBatch::Eof => break,
+            NativeReadBatch::InlineReady(k) => {
+                if offset.is_none() {
+                    file.borrow_mut().pos = base_pos + k as u64;
+                }
+                let copied = cx.write_user_partial(buf, &chunk[..k]);
+                *done += copied;
+                if copied < k {
+                    if offset.is_none() {
+                        give_back(file, base_pos, k - copied);
+                    }
+                    if *done == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                }
+                break;
+            }
+            NativeReadBatch::Copied { bytes, faulted } => {
+                if offset.is_none() && bytes > 0 {
+                    file.borrow_mut().pos = base_pos + bytes as u64;
+                }
+                *done += bytes;
+                if faulted {
+                    if *done == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    break;
+                }
+                if bytes < batch_want {
+                    break;
+                }
+            }
+        }
+    }
+    if *done > 0 {
+        note_read(cx, file, *done);
+        inotify::file_io_event(cx.kr(), &file.borrow(), inotify::IN_ACCESS);
+    }
+    Ok(!fallback)
+}
+
 /// For positional writes to an `FS_APPEND_FL` inode, resolves the effective write offset to the
 /// current file size; otherwise returns `offset` unchanged.
 fn append_inode_offset(
@@ -5481,6 +5605,203 @@ fn write_regular_zero_copy(
     Ok(!fallback)
 }
 
+/// Cheap BKL check whether `remove_privs` might mutate `ino` (setuid/setgid bits or file caps).
+fn may_remove_privs(cx: &Cx<'_>, ino: Ino) -> bool {
+    let Ok(vfs) = cx.vfs() else {
+        return true;
+    };
+    let store = vfs.store();
+    let Ok(st) = store.attrs(ino) else {
+        return true;
+    };
+    if st.kind() != mode::S_IFREG {
+        return false;
+    }
+    st.mode & (mode::S_ISUID | mode::S_ISGID) != 0 || store.has_file_caps(ino).unwrap_or(true)
+}
+
+/// Off-BKL regular-file write loop for Tier 3 native helpers (non-append, non-tmpfs, non-sealed):
+/// uses guest-staged `inline_in` directly when covered (zero `process_vm_readv`), otherwise fuses
+/// `native::vm_read_partial` + host `pwrite` inside `cx.unlocked` batches (up to `ZERO_COPY_CHUNK`)
+/// so concurrent writers do not serialize `process_vm_readv` on the global BKL. Preserves exact
+/// `EFAULT` precedence before `prepare_write`/`remove_privs` and Linux partial-write semantics.
+#[allow(clippy::too_many_arguments)]
+fn write_regular_native(
+    cx: &mut Cx<'_>,
+    file: &FileRef,
+    ino: Ino,
+    mut cow: bool,
+    buf: u64,
+    len: usize,
+    offset: Option<u64>,
+    done: &mut usize,
+) -> Result<bool, Errno> {
+    enum BatchOut {
+        Written { bytes: usize, faulted: bool },
+    }
+    let Some(host_pid) = cx.mm().native_pid() else {
+        return Ok(false);
+    };
+    let mut chunk = IoScratch::take(len.min(IO_CHUNK));
+    let mut prepped = false;
+    let mut fallback = false;
+    while *done < len {
+        if *done > 0 {
+            let Ok(flags) = checked_write_flags(cx, &file.borrow()) else {
+                break;
+            };
+            if flags & inode_flags::APPEND != 0 || cx.kr().seals.contains_key(&ino) {
+                fallback = true;
+                break;
+            }
+            cow = matches!(file.borrow().kind, FileKind::Regular { cow: true, .. });
+        }
+
+        // Fast inline-in path: payload is already staged in host RAM (zero `process_vm_readv`).
+        if *done == 0 && cx.has_native_inline_in(buf, len) {
+            cx.read_user(UserSlice::new(buf, len), &mut chunk[..len])?;
+            if cow {
+                prepare_write(cx, file, None)?;
+                let flags = checked_write_flags(cx, &file.borrow())?;
+                if flags & inode_flags::APPEND != 0 || cx.kr().seals.contains_key(&ino) {
+                    fallback = true;
+                    break;
+                }
+            }
+            if !prepped {
+                remove_privs(cx, ino)?;
+            }
+            let Some(fd) = regular_fd(&file.borrow()) else {
+                fallback = true;
+                break;
+            };
+            let base_pos = offset.unwrap_or_else(|| file.borrow().pos);
+            let k = cx
+                .unlocked(|| appine_hal::pwrite(fd, &chunk[..len], base_pos))
+                .map_err(Errno)?;
+            if offset.is_none() && k > 0 {
+                file.borrow_mut().pos = base_pos + k as u64;
+            }
+            *done += k;
+            break;
+        }
+
+        let batch_want = (len - *done).min(ZERO_COPY_CHUNK);
+        let src_base = buf.wrapping_add(*done as u64);
+        let need_prep_first = cow || (!prepped && may_remove_privs(cx, ino));
+        let pre_read = if need_prep_first {
+            let first_n = batch_want.min(chunk.len());
+            let got = cx.unlocked(|| {
+                crate::native::vm_read_partial(host_pid, src_base, &mut chunk[..first_n])
+            });
+            if got == 0 {
+                if *done == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                break;
+            }
+            if cow {
+                if let Err(e) = prepare_write(cx, file, None) {
+                    if *done > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+                cow = false;
+                let flags = match checked_write_flags(cx, &file.borrow()) {
+                    Ok(flags) => flags,
+                    Err(_) if *done > 0 => break,
+                    Err(e) => return Err(e),
+                };
+                if flags & inode_flags::APPEND != 0 || cx.kr().seals.contains_key(&ino) {
+                    fallback = true;
+                    break;
+                }
+            }
+            if !prepped {
+                remove_privs(cx, ino)?;
+                prepped = true;
+            }
+            Some((got, first_n))
+        } else {
+            prepped = true;
+            None
+        };
+
+        let Some(fd) = regular_fd(&file.borrow()) else {
+            fallback = true;
+            break;
+        };
+        let base_pos = offset.map_or_else(|| file.borrow().pos, |o| o + *done as u64);
+        let batch_res = cx.unlocked(|| -> Result<BatchOut, i32> {
+            let mut written = 0usize;
+            if let Some((got, first_n)) = pre_read {
+                let w = appine_hal::pwrite(fd, &chunk[..got], base_pos)?;
+                written += w;
+                if w < got || got < first_n {
+                    return Ok(BatchOut::Written {
+                        bytes: written,
+                        faulted: got < first_n && w == got,
+                    });
+                }
+            }
+            while written < batch_want {
+                let want = (batch_want - written).min(chunk.len());
+                let got = crate::native::vm_read_partial(
+                    host_pid,
+                    src_base.wrapping_add(written as u64),
+                    &mut chunk[..want],
+                );
+                if got == 0 {
+                    return Ok(BatchOut::Written {
+                        bytes: written,
+                        faulted: true,
+                    });
+                }
+                let w = match appine_hal::pwrite(fd, &chunk[..got], base_pos + written as u64) {
+                    Ok(w) => w,
+                    Err(_) if written > 0 => break,
+                    Err(e) => return Err(e),
+                };
+                written += w;
+                if w < got || got < want {
+                    return Ok(BatchOut::Written {
+                        bytes: written,
+                        faulted: got < want && w == got,
+                    });
+                }
+            }
+            Ok(BatchOut::Written {
+                bytes: written,
+                faulted: false,
+            })
+        });
+        match batch_res {
+            Ok(BatchOut::Written { bytes, faulted }) => {
+                if offset.is_none() && bytes > 0 {
+                    file.borrow_mut().pos = base_pos + bytes as u64;
+                }
+                *done += bytes;
+                if faulted {
+                    if *done == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    break;
+                }
+                if bytes < batch_want {
+                    break;
+                }
+            }
+            Err(_) if *done > 0 => break,
+            Err(e) => return Err(Errno(e)),
+        }
+    }
+    if *done > 0 {
+        finish_regular_write(cx, file, ino);
+    }
+    Ok(!fallback)
+}
+
 /// BKL-held regular-file write loop (`O_APPEND`, `FS_APPEND_FL`, or tmpfs): hoists write-flag,
 /// seal, tmpfs-quota, `prepare_write`, `remove_privs`, `tmpfs_resized`, `object_modified`, and
 /// `IN_MODIFY` checks across multi-chunk transfers. Reads chunk 0 before checking tmpfs quota or
@@ -5593,7 +5914,7 @@ thread_local! {
 /// so warm I/O neither allocates nor re-zeroes. Callers must only read bytes overwritten in the
 /// current operation and never assume the slice is zero-filled. Oversized transfers (`> IO_CHUNK`,
 /// such as large FUSE messages or resized pipes) use a transient buffer that is freed on drop.
-struct IoScratch {
+pub(crate) struct IoScratch {
     buf: Vec<u8>,
     len: usize,
 }
@@ -5603,7 +5924,7 @@ impl IoScratch {
     /// reallocations as transfer sizes grow toward a page or [`IO_CHUNK`].
     const MIN_CAP: usize = 4096;
 
-    fn take(len: usize) -> Self {
+    pub(crate) fn take(len: usize) -> Self {
         if len == 0 {
             return Self {
                 buf: Vec::new(),
@@ -5755,6 +6076,10 @@ fn write_file_inner(
             ino: Ino,
             cow: bool,
         },
+        NativeOffBkl {
+            ino: Ino,
+            cow: bool,
+        },
         BklHeld {
             ino: Ino,
             cow: bool,
@@ -5784,10 +6109,17 @@ fn write_file_inner(
                         append,
                     })
                 } else if !cx.kr().seals.contains_key(ino) {
-                    Some(RegularWriteMode::ZeroCopy {
-                        ino: *ino,
-                        cow: *cow,
-                    })
+                    if cx.mm().is_native() {
+                        Some(RegularWriteMode::NativeOffBkl {
+                            ino: *ino,
+                            cow: *cow,
+                        })
+                    } else {
+                        Some(RegularWriteMode::ZeroCopy {
+                            ino: *ino,
+                            cow: *cow,
+                        })
+                    }
                 } else {
                     None
                 }
@@ -5800,6 +6132,15 @@ fn write_file_inner(
     match mode {
         Some(RegularWriteMode::ZeroCopy { ino, cow }) => {
             if write_regular_zero_copy(cx, file, ino, cow, buf, len, offset, held, &mut done)? {
+                if done > 0 && !defer_sync {
+                    write_sync(cx, file, 0)?;
+                }
+                return Ok(done as u64);
+            }
+            prechecked_flags = None;
+        }
+        Some(RegularWriteMode::NativeOffBkl { ino, cow }) => {
+            if write_regular_native(cx, file, ino, cow, buf, len, offset, &mut done)? {
                 if done > 0 && !defer_sync {
                     write_sync(cx, file, 0)?;
                 }
@@ -7085,8 +7426,11 @@ pub(super) fn follow_copy_up(cx: &Cx<'_>, file: &FileRef) -> Result<(), Errno> {
     if let FileKind::Regular { ino, file, cow } = &mut f.kind {
         *ino = real;
         *cow = writable && held;
-        let lower = std::mem::replace(file, object);
+        let lower = std::mem::replace(file, crate::fd::RegularFile::owned(object));
         f.ovl_lower = Some(lower);
+        if let Some(fp) = f.fast_pos.get() {
+            fp.detach();
+        }
     }
     Ok(())
 }
@@ -7348,8 +7692,14 @@ fn rehome_opens(vfs: &Vfs, ino: Ino, opens: Vec<FileRef>) {
 fn replace_object(f: &mut OpenFile, object: std::fs::File, held: bool) {
     let cow_now = f.writable() && held;
     if let FileKind::Regular { file, cow, .. } = &mut f.kind {
-        f.retired.push(std::mem::replace(file, object));
+        f.retired.push(std::mem::replace(
+            file,
+            crate::fd::RegularFile::owned(object),
+        ));
         *cow = cow_now;
+        if let Some(fp) = f.fast_pos.get() {
+            fp.detach();
+        }
     } else if let Some((_, file, writable)) = &mut f.path_object {
         *file = object;
         *writable = false;
@@ -7558,24 +7908,80 @@ impl TwoPosGuard {
         let need_b = need_b && !(same && need_a);
         let busy = |f: &FileRef, need: bool| need && f.borrow().pos_busy != 0;
         let mut waited = false;
-        while busy(a, need_a) || busy(b, need_b) {
-            if cx.task.killed.get() {
-                return Err(Errno::EINTR);
+        loop {
+            while busy(a, need_a) || busy(b, need_b) {
+                if cx.task.killed.get() {
+                    return Err(Errno::EINTR);
+                }
+                waited = true;
+                if busy(a, need_a) {
+                    a.borrow_mut().pos_busy = 2;
+                }
+                if busy(b, need_b) {
+                    b.borrow_mut().pos_busy = 2;
+                }
+                cx.wait_on(None, &mut [], crate::kernel::wake::LOCK)?;
             }
-            waited = true;
-            if busy(a, need_a) {
-                a.borrow_mut().pos_busy = 2;
+            let fp_a = need_a.then(|| a.borrow().fast_pos.get().cloned()).flatten();
+            let fp_b = need_b.then(|| b.borrow().fast_pos.get().cloned()).flatten();
+            let pos_a = match &fp_a {
+                Some(fp) => match fp.try_lock_bkl() {
+                    Some(pos) => Some(pos),
+                    None if fp.is_fast_held() => {
+                        if cx.task.killed.get() {
+                            return Err(Errno::EINTR);
+                        }
+                        waited = true;
+                        let fp = std::sync::Arc::clone(fp);
+                        cx.unlocked(|| {
+                            while fp.is_fast_held() {
+                                std::thread::yield_now();
+                            }
+                        });
+                        continue;
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            let pos_b = match &fp_b {
+                Some(fp) => match fp.try_lock_bkl() {
+                    Some(pos) => Some(pos),
+                    None if fp.is_fast_held() => {
+                        if let (Some(fa), Some(pa)) = (&fp_a, pos_a) {
+                            fa.unlock_bkl(pa);
+                        }
+                        if cx.task.killed.get() {
+                            return Err(Errno::EINTR);
+                        }
+                        waited = true;
+                        let fp = std::sync::Arc::clone(fp);
+                        cx.unlocked(|| {
+                            while fp.is_fast_held() {
+                                std::thread::yield_now();
+                            }
+                        });
+                        continue;
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            if need_a {
+                let mut f = a.borrow_mut();
+                if let Some(pos) = pos_a {
+                    f.pos = pos;
+                }
+                f.pos_busy = 1;
             }
-            if busy(b, need_b) {
-                b.borrow_mut().pos_busy = 2;
+            if need_b {
+                let mut f = b.borrow_mut();
+                if let Some(pos) = pos_b {
+                    f.pos = pos;
+                }
+                f.pos_busy = 1;
             }
-            cx.wait_on(None, &mut [], crate::kernel::wake::LOCK)?;
-        }
-        if need_a {
-            a.borrow_mut().pos_busy = 1;
-        }
-        if need_b {
-            b.borrow_mut().pos_busy = 1;
+            break;
         }
         Ok(TwoPosGuard {
             waited,
@@ -7603,22 +8009,58 @@ fn take_pos(cx: &mut Cx<'_>, file: &FileRef) -> Result<(), Errno> {
 }
 
 fn take_pos_with(cx: &mut Cx<'_>, file: &FileRef, nowait: bool) -> Result<(), Errno> {
-    while file.borrow().pos_busy != 0 {
-        if nowait {
-            return Err(Errno::EAGAIN);
+    loop {
+        while file.borrow().pos_busy != 0 {
+            if nowait {
+                return Err(Errno::EAGAIN);
+            }
+            if cx.task.killed.get() {
+                return Err(Errno::EINTR);
+            }
+            file.borrow_mut().pos_busy = 2;
+            cx.wait_on(None, &mut [], crate::kernel::wake::LOCK)?;
         }
-        if cx.task.killed.get() {
-            return Err(Errno::EINTR);
+        let fp = file.borrow().fast_pos.get().cloned();
+        if let Some(fp) = fp {
+            match fp.try_lock_bkl() {
+                Some(pos) => {
+                    let mut f = file.borrow_mut();
+                    f.pos = pos;
+                    f.pos_busy = 1;
+                    return Ok(());
+                }
+                None if fp.is_fast_held() => {
+                    if nowait {
+                        return Err(Errno::EAGAIN);
+                    }
+                    if cx.task.killed.get() {
+                        return Err(Errno::EINTR);
+                    }
+                    cx.unlocked(|| {
+                        while fp.is_fast_held() {
+                            std::thread::yield_now();
+                        }
+                    });
+                    continue;
+                }
+                None => {}
+            }
         }
-        file.borrow_mut().pos_busy = 2;
-        cx.wait_on(None, &mut [], crate::kernel::wake::LOCK)?;
+        file.borrow_mut().pos_busy = 1;
+        return Ok(());
     }
-    file.borrow_mut().pos_busy = 1;
-    Ok(())
 }
 
 fn release_pos(file: &FileRef) {
-    if std::mem::take(&mut file.borrow_mut().pos_busy) == 2 {
+    let wake = {
+        let mut f = file.borrow_mut();
+        let pos = f.pos;
+        if let Some(fp) = f.fast_pos.get() {
+            fp.unlock_bkl(pos);
+        }
+        std::mem::take(&mut f.pos_busy) == 2
+    };
+    if wake {
         request_wake_locks();
     }
 }
@@ -12113,7 +12555,7 @@ fn display_path(
         && matches!(root, Node::Store(_, crate::vfs::store::ROOT))
         && is_clean_canonical_abs_path(path)
     {
-        return Some(Rc::from(path));
+        return Some(cx.kr().intern_display_path(path));
     }
     if let Some((dir, name)) = found
         && dir == root

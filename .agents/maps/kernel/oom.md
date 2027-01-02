@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-31 (full refresh: 14 claims independently verified — 13 confirmed, 1 external_unverifiable)
 >
-> Maintained: 2027-01-01 (targeted verification only since the full mapping; latest change: `reclaim_dbt_memory` now also drains `kernel/native`'s `SHM_POOL` via `native::clear_shm_pool()`)
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: `handle_memory_high` now also clears `Store`'s clean read-only file cache via `clear_ro_file_cache()`)
 
 ## Responsibilities
 
@@ -50,7 +50,7 @@ Outside the module: VMAs, Direct Arena mirroring, `shmem_like` (`kernel/mm`); ho
 
 - `oom::check(k, shared)` / `oom::unmap_code_views(k, shared)` — timer-thread checks under BKL returning next deadline (`None` when stopped).
 - `oom::out_of_memory(k, (domain, used, limit))` — droppable reclaim, victim selection, `memory.oom.group` kills, and reaping (also called on child `memory.max` writes).
-- `oom::handle_memory_high(k, id)` — increments `high`, trims DBT/native-exec caches, and reclaims subtree droppable pages (also called on `memory.high` writes).
+- `oom::handle_memory_high(k, id)` — increments `high`, trims DBT/native-exec/RO-file caches (`reclaim_dbt_memory` + `Store::clear_ro_file_cache`), and reclaims subtree droppable pages (also called on `memory.high` writes).
 - `oom::measure(k)` / `oom::reset_peak(k)` / `Oom::recheck` — grows root peak, resets root peak to current footprint (or 0 on failure) and zeroes `pss_watermark`, or clears `next`.
 - `oom::default_limit()` / `oom::app_memory(k)` — half of host RAM (`u64::MAX` if unreadable); whole-tree `MemoryUsage` across host + live Tier 3 helpers (and `--zygote`).
 - `oom::proc_score(k, g)` — `/proc/<pid>/oom_score` (`0..=2000`).

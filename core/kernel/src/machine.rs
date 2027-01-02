@@ -871,6 +871,7 @@ impl Machine {
         crate::bug::host_call("Machine::trim_memory", || {
             let k = self.shared.lock();
             k.file_maps.clear();
+            k.clear_display_paths();
             if let Some(vfs) = &k.vfs {
                 vfs.trim();
             }

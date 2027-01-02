@@ -5,9 +5,11 @@
 //! and fd tables are accessed only while holding the BKL ([`crate::kernel`]).
 
 use std::fs::File;
-use std::ops::Range;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, Range};
+use std::os::fd::{AsRawFd, RawFd};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak as SyncWeak};
 use std::time::Duration;
 
@@ -114,6 +116,227 @@ impl StoreDirEntries {
     }
 }
 
+/// Maximum host `File` handles queued on one thread for off-BKL close in `Bkl::drop`.
+const MAX_DEFERRED_FILES: usize = 16;
+
+thread_local! {
+    static DEFERRED_FILES: std::cell::RefCell<Vec<File>> = const { std::cell::RefCell::new(Vec::new()) };
+    static HAS_DEFERRED_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Queues a host [`File`] to be closed after the current thread releases the BKL, keeping cold
+/// host `close(fd)` latency out of the global BKL critical section. When called without the BKL
+/// or once the per-thread queue is full, closes the descriptor immediately.
+pub(crate) fn defer_file_close(file: File) {
+    if crate::kernel::bkl_holder() == 0 {
+        drop(file);
+        return;
+    }
+    let overflow = DEFERRED_FILES.with(|cell| {
+        let mut v = cell.borrow_mut();
+        if v.len() < MAX_DEFERRED_FILES {
+            v.push(file);
+            HAS_DEFERRED_FILES.set(true);
+            None
+        } else {
+            Some(file)
+        }
+    });
+    drop(overflow);
+}
+
+/// Closes any host [`File`] handles deferred while this thread held the BKL (`Bkl::drop`).
+#[inline]
+pub(crate) fn release_deferred_files() {
+    if !HAS_DEFERRED_FILES.get() {
+        return;
+    }
+    HAS_DEFERRED_FILES.set(false);
+    DEFERRED_FILES.with(|cell| {
+        cell.borrow_mut().clear();
+    });
+}
+
+/// Host backing descriptor for a [`FileKind::Regular`] open file description.
+///
+/// Read-only opens of clean persistent store files share an `Arc<File>` from `Store`'s bounded
+/// read-only LRU cache (avoiding host `openat`/`close` syscalls and feeding BKL-free reads);
+/// writable, CoW, ephemeral, and reopened handles uniquely own a `File`. Dropping the final
+/// reference under the BKL defers host `close(fd)` until `Bkl::drop`.
+#[derive(Debug)]
+pub enum RegularFile {
+    Owned(ManuallyDrop<File>),
+    SharedRo(ManuallyDrop<Arc<File>>),
+}
+
+impl RegularFile {
+    pub(crate) fn owned(file: File) -> Self {
+        Self::Owned(ManuallyDrop::new(file))
+    }
+
+    pub(crate) fn shared_ro(file: Arc<File>) -> Self {
+        Self::SharedRo(ManuallyDrop::new(file))
+    }
+
+    pub(crate) fn shared_arc(&self) -> Option<Arc<File>> {
+        match self {
+            Self::Owned(_) => None,
+            Self::SharedRo(arc) => Some(Arc::clone(arc)),
+        }
+    }
+}
+
+/// Lock-free position state shared between [`OpenFile`] and Tier 3 BKL-free `FastRoReg` reads.
+///
+/// `state` bit layout:
+/// - bits `0..2` (`LOCK_MASK`): `0` (`IDLE`), `1` (`FAST_HELD` by one BKL-free `read(63)`),
+///   `2` (`BKL_HELD` by a BKL `PosGuard`/`TwoPosGuard` while `OpenFile::pos` is authoritative).
+/// - bit `2` (`DETACHED_BIT`): set permanently on copy-up/rehome (`make_private`); orthogonal to
+///   the lock bits so an in-flight `FAST_HELD` reader still commits its final position and BKL
+///   callers still synchronize before detaching, while no new fast `read` or `pread64` can enter.
+#[derive(Debug)]
+pub(crate) struct FastRoPos {
+    pos: AtomicU64,
+    state: AtomicU32,
+}
+
+impl FastRoPos {
+    const IDLE: u32 = 0;
+    const FAST_HELD: u32 = 1;
+    const BKL_HELD: u32 = 2;
+    const LOCK_MASK: u32 = 3;
+    const DETACHED_BIT: u32 = 4;
+
+    pub(crate) fn new(pos: u64) -> Self {
+        Self {
+            pos: AtomicU64::new(pos),
+            state: AtomicU32::new(Self::IDLE),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_detached(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & Self::DETACHED_BIT) != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_fast_held(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & Self::LOCK_MASK) == Self::FAST_HELD
+    }
+
+    #[inline]
+    pub(crate) fn load_pos(&self) -> u64 {
+        self.pos.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn try_lock_fast(&self) -> Option<u64> {
+        self.state
+            .compare_exchange(
+                Self::IDLE,
+                Self::FAST_HELD,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| self.pos.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(crate) fn unlock_fast(&self, new_pos: u64) {
+        self.pos.store(new_pos, Ordering::Relaxed);
+        self.state.fetch_and(!Self::LOCK_MASK, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn try_lock_bkl(&self) -> Option<u64> {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & Self::LOCK_MASK) != Self::IDLE {
+                return None;
+            }
+            let next = (cur & Self::DETACHED_BIT) | Self::BKL_HELD;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::Acquire, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(self.pos.load(Ordering::Relaxed)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unlock_bkl(&self, new_pos: u64) {
+        self.pos.store(new_pos, Ordering::Relaxed);
+        self.state.fetch_and(!Self::LOCK_MASK, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn detach(&self) {
+        self.state.fetch_or(Self::DETACHED_BIT, Ordering::AcqRel);
+    }
+}
+
+impl From<File> for RegularFile {
+    fn from(file: File) -> Self {
+        Self::owned(file)
+    }
+}
+
+impl Deref for RegularFile {
+    type Target = File;
+
+    #[inline]
+    fn deref(&self) -> &File {
+        match self {
+            Self::Owned(f) => f,
+            Self::SharedRo(a) => a,
+        }
+    }
+}
+
+impl AsRawFd for RegularFile {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        (**self).as_raw_fd()
+    }
+}
+
+impl std::os::unix::fs::FileExt for RegularFile {
+    #[inline]
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        (**self).read_at(buf, offset)
+    }
+
+    #[inline]
+    fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+        (**self).write_at(buf, offset)
+    }
+}
+
+impl Drop for RegularFile {
+    fn drop(&mut self) {
+        let file = match self {
+            // SAFETY: `Drop` runs once; the inner `ManuallyDrop` is never touched again.
+            Self::Owned(f) => Some(unsafe { ManuallyDrop::take(f) }),
+            Self::SharedRo(a) => {
+                // SAFETY: `Drop` runs once; the inner `ManuallyDrop` is never touched again.
+                let arc = unsafe { ManuallyDrop::take(a) };
+                if crate::kernel::bkl_holder() != 0 {
+                    Arc::into_inner(arc)
+                } else {
+                    drop(arc);
+                    None
+                }
+            }
+        };
+        if let Some(f) = file {
+            defer_file_close(f);
+        }
+    }
+}
+
 /// The kind of an open file.
 pub enum FileKind {
     /// A host fd: `appine-run` hands the host's stdin/stdout/stderr to the guest as they are.
@@ -125,8 +348,8 @@ pub enum FileKind {
     Regular {
         /// The inode.
         ino: Ino,
-        /// The host object file.
-        file: File,
+        /// The host object file (uniquely owned or shared from `Store`'s clean RO LRU cache).
+        file: RegularFile,
         /// Opened for writing while the file was held (it shares its object with other files,
         /// `Store::share`): `file` is then only open for reading, and the first change through
         /// this description gives the file an object of its own (`syscall::fs::prepare_write`).
@@ -356,11 +579,11 @@ pub struct OpenFile {
     /// The lower inode's object such a file was opened with, once its reads have moved to the
     /// copied-up one (`syscall::fs::follow_copy_up`): kept until the file is closed, since a read
     /// without the BKL may still be using it.
-    pub ovl_lower: Option<std::fs::File>,
+    pub ovl_lower: Option<RegularFile>,
     /// The objects a regular file was opened with before its data moved to another object
     /// (`syscall::fs::rehome`): kept until the file is closed, as for
     /// [`OpenFile::ovl_lower`].
-    pub retired: Vec<std::fs::File>,
+    pub retired: Vec<RegularFile>,
     /// `F_SETOWN_EX`'s (type, pid) and `F_SETSIG`'s signal: with `O_ASYNC`, whom to signal on
     /// readiness and with which signal (0 is SIGIO); they are also signalled when a file lease is
     /// broken.
@@ -391,6 +614,9 @@ pub struct OpenFile {
     /// of Linux's f_pos_lock; see `unlocked_io` in `syscall::fs`): 0 none, 1 one, 2 one and other
     /// threads are waiting for it.
     pub pos_busy: u8,
+    /// Lazily initialized atomic position state for Tier 3 BKL-free read-only `FileKind::Regular`
+    /// reads (`FastRoRegIo`). Only populated when a Tier 3 task snapshots this fd.
+    pub(crate) fast_pos: std::cell::OnceCell<Arc<FastRoPos>>,
     /// Has taken a flock, OFD lock or lease: those have the open file as owner and are released
     /// with it on close, so threads waiting for locks must check again.
     pub holds_locks: bool,
@@ -449,6 +675,7 @@ impl OpenFile {
             exclusive_claim: std::cell::Cell::new(None),
             host_edges: None,
             pos_busy: 0,
+            fast_pos: std::cell::OnceCell::new(),
             holds_locks: false,
             watch: None,
             pseudo: false,
@@ -526,6 +753,19 @@ impl OpenFile {
     pub fn hold(&mut self, node: &Node) {
         if let Node::Overlay(_, o) = node {
             self.ovl_holds.push(crate::vfs::overlay::Hold::new(*o));
+        }
+    }
+
+    /// Latest committed file position, accounting for Tier 3 BKL-free `FastRoPos` reads when no
+    /// BKL `PosGuard` is currently active.
+    #[inline]
+    pub(crate) fn current_pos(&self) -> u64 {
+        if self.pos_busy == 0
+            && let Some(fp) = self.fast_pos.get()
+        {
+            fp.load_pos()
+        } else {
+            self.pos
         }
     }
 
@@ -1063,9 +1303,13 @@ pub struct FdTable {
     pipe_epoch: Arc<AtomicU64>,
     /// Invalidates fast read-only regular-file snapshots when a read-only regular fd changes.
     ro_reg_epoch: Arc<AtomicU64>,
-    /// Single-slot delta `(new_epoch, fd, entry)` recorded on single-fd `replace_slot`/`close`
-    /// so `Fast::refresh` updates `ro_regs` in O(1) without rescanning or reallocating.
-    ro_reg_last_delta: Option<(u64, usize, Option<FastRoReg>)>,
+    /// Single-slot delta `(new_epoch, fd)` recorded on single-fd `replace_slot`/`close`
+    /// so Tier 3 `Fast::refresh` updates `ro_regs[fd]` in O(1) without touching Tier 1/2 paths.
+    ro_reg_last_delta: Option<(u64, usize)>,
+    /// Invalidates per-fd `fcntl(F_GETFD/F_GETFL)` metadata snapshots on any slot or cloexec edit.
+    meta_epoch: Arc<AtomicU64>,
+    /// Single-slot delta `(new_epoch, fd, meta)` so `Fast::refresh` updates `fd_metas` in O(1).
+    meta_last_delta: Option<(u64, usize, Option<FastFdMeta>)>,
     slots: Vec<Option<Slot>>,
     /// Logical table capacity (`fdt->max_fds`): starts at 64 and grows in powers of two, capped
     /// at the kernel's `nr_open` rounded up to 64 when expanding. Closing a file clears its slot
@@ -1088,6 +1332,8 @@ impl Default for FdTable {
             pipe_epoch: Arc::default(),
             ro_reg_epoch: Arc::default(),
             ro_reg_last_delta: None,
+            meta_epoch: Arc::default(),
+            meta_last_delta: None,
             slots: Vec::new(),
             capacity: MIN_CAPACITY,
             reserved: Vec::new(),
@@ -1127,9 +1373,36 @@ fn is_fast_fd(file: &FileRef) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FastFdMeta {
+    pub flags: u32,
+    pub cloexec: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FastRoRegIo {
+    pub file: Arc<File>,
+    pub pos: Arc<FastRoPos>,
+    pub noatime: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum FastRoReg {
-    Store(crate::vfs::store::Ino),
-    Overlay { mnt: u64, ovl: u64 },
+    Store {
+        ino: crate::vfs::store::Ino,
+        io: Option<FastRoRegIo>,
+    },
+    Overlay {
+        mnt: u64,
+        ovl: u64,
+    },
+}
+
+fn is_fast_ro_reg_open(file: &OpenFile) -> bool {
+    if file.pseudo || file.writable() || file.mq_path.is_some() {
+        return false;
+    }
+    matches!(file.kind, FileKind::Regular { .. })
+        && ((file.ovl.is_none() && file.mnt == crate::vfs::ROOT_MOUNT) || file.ovl.is_some())
 }
 
 fn fast_ro_reg_entry(file: &OpenFile) -> Option<FastRoReg> {
@@ -1137,9 +1410,37 @@ fn fast_ro_reg_entry(file: &OpenFile) -> Option<FastRoReg> {
         return None;
     }
     match &file.kind {
-        FileKind::Regular { ino, .. } => {
+        FileKind::Regular {
+            ino,
+            file: backing,
+            cow,
+        } => {
             if file.ovl.is_none() && file.mnt == crate::vfs::ROOT_MOUNT {
-                Some(FastRoReg::Store(*ino))
+                let io = if !cow
+                    && file.readable()
+                    && file.flags & (oflags::O_PATH | oflags::O_ASYNC) == 0
+                    && !crate::vfs::store::is_ephemeral_ino(*ino)
+                    && let Some(shared_file) = backing.shared_arc()
+                {
+                    let fp = if let Some(existing) = file.fast_pos.get() {
+                        Some(Arc::clone(existing))
+                    } else if file.pos_busy == 0 {
+                        Some(Arc::clone(
+                            file.fast_pos
+                                .get_or_init(|| Arc::new(FastRoPos::new(file.pos))),
+                        ))
+                    } else {
+                        None
+                    };
+                    fp.filter(|p| !p.is_detached()).map(|pos| FastRoRegIo {
+                        file: shared_file,
+                        pos,
+                        noatime: file.flags & oflags::O_NOATIME != 0,
+                    })
+                } else {
+                    None
+                };
+                Some(FastRoReg::Store { ino: *ino, io })
             } else {
                 file.ovl.map(|ovl| FastRoReg::Overlay {
                     mnt: u64::from(file.mnt),
@@ -1152,7 +1453,7 @@ fn fast_ro_reg_entry(file: &OpenFile) -> Option<FastRoReg> {
 }
 
 fn is_fast_ro_reg(file: &FileRef) -> bool {
-    fast_ro_reg_entry(&file.borrow()).is_some()
+    is_fast_ro_reg_open(&file.borrow())
 }
 
 pub(crate) struct FastInetFd {
@@ -1235,8 +1536,21 @@ impl FdTable {
         &self.ro_reg_epoch
     }
 
-    pub(crate) fn ro_reg_last_delta(&self) -> Option<(u64, usize, Option<FastRoReg>)> {
+    pub(crate) fn ro_reg_last_delta(&self) -> Option<(u64, usize)> {
         self.ro_reg_last_delta
+    }
+
+    pub(crate) fn fast_ro_reg_at(&self, fd: usize) -> Option<FastRoReg> {
+        let slot = self.slots.get(fd)?.as_ref()?;
+        fast_ro_reg_entry(&slot.file.borrow())
+    }
+
+    pub(crate) fn meta_epoch(&self) -> &Arc<AtomicU64> {
+        &self.meta_epoch
+    }
+
+    pub(crate) fn meta_last_delta(&self) -> Option<(u64, usize, Option<FastFdMeta>)> {
+        self.meta_last_delta
     }
 
     fn invalidate_pipe_fds(&self, changed: bool) {
@@ -1252,13 +1566,45 @@ impl FdTable {
         }
     }
 
-    fn note_ro_reg_fd_delta(&mut self, fd: usize, entry: Option<FastRoReg>, changed: bool) {
+    fn note_ro_reg_fd_delta(&mut self, fd: usize, changed: bool) {
         if changed {
             let next = self
                 .ro_reg_epoch
                 .fetch_add(1, Ordering::Release)
                 .wrapping_add(1);
-            self.ro_reg_last_delta = Some((next, fd, entry));
+            self.ro_reg_last_delta = Some((next, fd));
+        }
+    }
+
+    fn invalidate_meta_fds(&mut self) {
+        self.meta_last_delta = None;
+        self.meta_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    fn note_meta_fd_delta(&mut self, fd: usize, meta: Option<FastFdMeta>) {
+        let next = self
+            .meta_epoch
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        self.meta_last_delta = Some((next, fd, meta));
+    }
+
+    pub(crate) fn fast_fd_metas(&self) -> Vec<Option<FastFdMeta>> {
+        let mut out = Vec::new();
+        self.fill_fast_fd_metas(&mut out);
+        out
+    }
+
+    pub(crate) fn fill_fast_fd_metas(&self, out: &mut Vec<Option<FastFdMeta>>) {
+        out.clear();
+        for (fd, slot) in self.slots.iter().take(FAST_PIPE_MAX_FD).enumerate() {
+            if let Some(slot) = slot {
+                out.resize_with(fd + 1, || None);
+                out[fd] = Some(FastFdMeta {
+                    flags: slot.file.borrow().flags,
+                    cloexec: slot.cloexec,
+                });
+            }
         }
     }
 
@@ -1461,11 +1807,21 @@ impl FdTable {
                     .as_ref()
                     .is_some_and(|old| is_fast_fd(&old.file)),
         );
-        let new_ro = fast_ro_reg_entry(&slot.file.borrow());
+        let (new_ro, new_flags) = {
+            let f = slot.file.borrow();
+            (is_fast_ro_reg_open(&f), f.flags)
+        };
         let old_ro = self.slots[i]
             .as_ref()
             .is_some_and(|old| is_fast_ro_reg(&old.file));
-        self.note_ro_reg_fd_delta(i, new_ro, new_ro.is_some() || old_ro);
+        self.note_ro_reg_fd_delta(i, new_ro || old_ro);
+        self.note_meta_fd_delta(
+            i,
+            Some(FastFdMeta {
+                flags: new_flags,
+                cloexec: slot.cloexec,
+            }),
+        );
         let old = self.slots[i].replace(slot).map(|old| old.file);
         if i == self.next_fd {
             self.next_fd = i + 1;
@@ -1499,12 +1855,19 @@ impl FdTable {
     /// Sets the close-on-exec flag.
     pub fn set_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), Errno> {
         let i = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
-        let slot = self
-            .slots
-            .get_mut(i)
-            .and_then(Option::as_mut)
-            .ok_or(Errno::EBADF)?;
-        slot.cloexec = cloexec;
+        let flags = {
+            let slot = self
+                .slots
+                .get_mut(i)
+                .and_then(Option::as_mut)
+                .ok_or(Errno::EBADF)?;
+            if slot.cloexec == cloexec {
+                return Ok(());
+            }
+            slot.cloexec = cloexec;
+            slot.file.borrow().flags
+        };
+        self.note_meta_fd_delta(i, Some(FastFdMeta { flags, cloexec }));
         Ok(())
     }
 
@@ -1515,7 +1878,8 @@ impl FdTable {
         let file = slot.take().ok_or(Errno::EBADF)?.file;
         self.next_fd = self.next_fd.min(i);
         self.invalidate_pipe_fds(is_fast_fd(&file));
-        self.note_ro_reg_fd_delta(i, None, is_fast_ro_reg(&file));
+        self.note_ro_reg_fd_delta(i, is_fast_ro_reg(&file));
+        self.note_meta_fd_delta(i, None);
         Ok(file)
     }
 
@@ -1528,8 +1892,11 @@ impl FdTable {
                 self.next_fd = self.next_fd.min(i);
             }
         }
-        self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
-        self.invalidate_ro_reg_fds(closed.iter().any(is_fast_ro_reg));
+        if !closed.is_empty() {
+            self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
+            self.invalidate_ro_reg_fds(closed.iter().any(is_fast_ro_reg));
+            self.invalidate_meta_fds();
+        }
         closed
     }
 
@@ -1537,10 +1904,16 @@ impl FdTable {
     /// the closed files.
     pub fn close_range(&mut self, first: usize, last: usize, cloexec_only: bool) -> Vec<FileRef> {
         let mut closed = Vec::new();
+        let mut cloexec_changed = false;
         let end = last.saturating_add(1).min(self.slots.len());
         for (i, slot) in self.slots.iter_mut().enumerate().take(end).skip(first) {
             match slot {
-                Some(s) if cloexec_only => s.cloexec = true,
+                Some(s) if cloexec_only => {
+                    if !s.cloexec {
+                        s.cloexec = true;
+                        cloexec_changed = true;
+                    }
+                }
                 Some(_) => {
                     closed.extend(slot.take().map(|s| s.file));
                     self.next_fd = self.next_fd.min(i);
@@ -1550,6 +1923,9 @@ impl FdTable {
         }
         self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
         self.invalidate_ro_reg_fds(closed.iter().any(is_fast_ro_reg));
+        if !closed.is_empty() || cloexec_changed {
+            self.invalidate_meta_fds();
+        }
         closed
     }
 
@@ -1573,6 +1949,8 @@ impl FdTable {
             pipe_epoch: Arc::default(),
             ro_reg_epoch: Arc::default(),
             ro_reg_last_delta: None,
+            meta_epoch: Arc::default(),
+            meta_last_delta: None,
             slots: self.slots[..len].to_vec(),
             capacity: capacity_for(len, nr_open),
             reserved: Vec::new(),
@@ -1857,5 +2235,40 @@ mod tests {
         assert_invariant(&t);
         assert_eq!(t.install(f.clone(), false, 0..64), Ok(1));
         assert_invariant(&t);
+    }
+
+    #[test]
+    fn fast_ro_pos_coordinates_locks_and_detach() {
+        let fp = FastRoPos::new(10);
+        assert!(!fp.is_detached());
+        assert!(!fp.is_fast_held());
+        assert_eq!(fp.load_pos(), 10);
+
+        // Fast lock excludes both concurrent fast and BKL lockers.
+        assert_eq!(fp.try_lock_fast(), Some(10));
+        assert!(fp.is_fast_held());
+        assert_eq!(fp.try_lock_fast(), None);
+        assert_eq!(fp.try_lock_bkl(), None);
+
+        // Detach while FAST_HELD preserves the lock bit until unlock_fast commits.
+        fp.detach();
+        assert!(fp.is_detached());
+        assert!(fp.is_fast_held());
+        assert_eq!(fp.try_lock_bkl(), None);
+
+        // unlock_fast commits the updated offset and preserves DETACHED_BIT.
+        fp.unlock_fast(42);
+        assert!(!fp.is_fast_held());
+        assert!(fp.is_detached());
+        assert_eq!(fp.load_pos(), 42);
+        assert_eq!(fp.try_lock_fast(), None);
+
+        // BKL lock still synchronizes the committed offset even after detach.
+        assert_eq!(fp.try_lock_bkl(), Some(42));
+        assert_eq!(fp.try_lock_bkl(), None);
+        fp.unlock_bkl(99);
+        assert!(fp.is_detached());
+        assert_eq!(fp.load_pos(), 99);
+        assert_eq!(fp.try_lock_fast(), None);
     }
 }

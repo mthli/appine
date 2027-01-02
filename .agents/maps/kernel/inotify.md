@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-20 (full refresh: 3 research concerns, 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-22 (targeted verification only since the full mapping; latest change: `Opened::drop` notes released inodes via `tl_sweep::note_inode_released` for edge-triggered `evict_unlinked_tmpfs_for_released` sweeps)
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: atomic Watches::active flag shared with Shared::inotify_active to gate BKL-free reads, plus pre-existing hardlink deleted() bug noted)
 
 ## Responsibilities
 
@@ -25,7 +25,7 @@ Outside the module: VFS stores, tmpfs, overlay, and FUSE node lifetimes (`kernel
 - `Watch` (`syscall/inotify.rs`) — watched target (`node: Node`, `mask: u32`, `ino: Ino`, encoded `sdev = (major << 20) | minor`, `ns_instance: u64` nonzero only for `NsFile`). `same_inode` matches `Store`/`Overlay`/`Fuse` by ID across bind mounts, `NsFile` by `(ns_id, sdev, ns_instance)`, and other `Pseudo` nodes by `(node, sdev)`.
 - `Event` (`syscall/inotify.rs`) — queued `{ wd, mask, cookie, name }` (`PartialEq` across all 4 fields for tail coalescing); encoded as a 16-byte header plus 16-byte-aligned NUL-padded name.
 - `Registry` (`syscall/inotify.rs`, on `Kernel::inotify`) — kernel-wide state owning `watches: Watches`, `last_cookie: u32`, `max_queued` (`16384`), `max_instances` (`128`), `max_watches` (`1 << 20`), `opened: InodeMap<u32>` (`InodeHasher` mapping keys to intrusive doubly-linked list heads), `records: Vec<OpenRecord>` slab, `free: u32` (`NO_SLOT = u32::MAX` free list), `ns_stashed: HashMap<u64, Weak<NsPinInner>>` + `next_ns_instance`, and `closed_ephemeral: Vec<Ino>`.
-- `Watches` (`syscall/inotify.rs`) — `by_ino: HashMap<Ino, Vec<Watcher>>` (`(Weak<RefCell<Inotify>>, wd)`), `users: HashMap<u32, (usize, usize)>` (per-`euid` instance and watch counts), and `doomed: InodeMap<Vec<u32>>` (open slots deferring `IN_DELETE_SELF`).
+- `Watches` (`syscall/inotify.rs`) — `by_ino: HashMap<Ino, Vec<Watcher>>` (`(Weak<RefCell<Inotify>>, wd)`), `users: HashMap<u32, (usize, usize)>` (per-`euid` instance and watch counts), `doomed: InodeMap<Vec<u32>>` (open slots deferring `IN_DELETE_SELF`), and `active: Arc<AtomicBool>` (`Registry::with_active_flag`, synced via `sync_active` on every `by_ino` insert/remove and shared with `Shared::inotify_active` to gate Tier 3 BKL-free regular-file reads).
 - `OpenRecord` / `Opened` (`syscall/inotify.rs`) — ref-counted slab handle `(Weak<RefCell<Registry>>, slot)` storing `ino`, `parent: Option<Ino>`, `name: Vec<u8>` (pre-reserved capacity reused across renames/frees), `close: u32`, `unlinked: bool`, `refs: u32`, and intrusive `prev`/`next`.
 - `ExecOpens` (`syscall/inotify.rs`) — scoped helper preserving opened execution/interpreter records (`expect_fuse`, `fuse_opened`, `retry`, `accessed`, `take_last`, `close`) across `FUSE_RETRY` `execve` restarts.
 - `NsPin` / `NsPinInner` (`syscall/inotify.rs`) — `Rc<NsPinInner>` holding `(registry, ns_id, instance)`, retained on `OpenFile::ns_pin` and `Mount::ns_pin`.
@@ -91,6 +91,7 @@ Outside the module: VFS stores, tmpfs, overlay, and FUSE node lifetimes (`kernel
 - **Pre-validation side effects in `inotify_add_watch`**: `cgroup::observe` / `observe_all` and `Registry::ns_instance` mutate cgroup observation state and `next_ns_instance` before `IN_MASK_CREATE` (`EEXIST`), `max_watches` (`ENOSPC`), and `last_wd` overflow checks.
 - **Borrow-conflict leak in `Inotify::drop` / `NsPinInner::drop`**: If `try_borrow_mut()` on `Registry` ever fails during `drop`, per-user counts and dead weak entries in `by_ino` leak (or stale `Weak` remains in `ns_stashed` until the next `pin_ns`).
 - **Second-order memfd `/proc/<pid>/fd/<n>` reopen flips `unlinked`**: First non-`O_PATH` reopen of a `memfd_create` fd preserves `unlinked = false` via `source.pseudo == true`, but the resulting `OpenFile` sets `pseudo = false`, so a second `/proc/<pid>/fd/<m>` reopen marks `unlinked = true`.
+- **Hardlink `deleted()` premature `IN_DELETE_SELF`**: `deleted(k, ino, dir, name)` collects open slots matching `f.at(dir, name)` rather than any open slot on `ino`, so unlinking the second hard link of a file opened via the first link fires `IN_DELETE_SELF` + `IN_IGNORED` immediately instead of deferring until `close` (`difftest` `inotify` section 5).
 - **Stale doc comment in `syscall/inotify.rs`**: Module header still claims only creations are reported to the overlay upper directory.
 
 ## Open questions

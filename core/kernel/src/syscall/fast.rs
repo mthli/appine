@@ -72,7 +72,7 @@ use super::fs::{
 };
 use super::{PATH_MAX, SysResult};
 use crate::errno::Errno;
-use crate::fd::{FastInetFd, FastPipeFd, FastRoReg, FastTtyFd};
+use crate::fd::{FastFdMeta, FastInetFd, FastPipeFd, FastRoReg, FastRoRegIo, FastTtyFd};
 use crate::futex::{Enqueued, Key};
 use crate::itimer::Expiry;
 use crate::kernel::{Shared, Tid};
@@ -714,10 +714,14 @@ pub(crate) struct Fast {
     ro_reg_epoch: Arc<AtomicU64>,
     ro_reg_epoch_seen: u64,
     ro_regs_synced: bool,
+    fd_meta_epoch: Arc<AtomicU64>,
+    fd_meta_epoch_seen: u64,
+    open_fl_epoch_seen: u64,
     pipes: Vec<Option<FastPipeFd>>,
     ttys: Vec<Option<FastTtyFd>>,
     inets: Vec<Option<FastInetFd>>,
     ro_regs: Vec<Option<FastRoReg>>,
+    fd_metas: Vec<Option<FastFdMeta>>,
     /// Soft `RLIMIT_NOFILE` of the thread group, checked by BKL-free `ppoll`; invalidated on
     /// `RLIMIT_NOFILE` updates via [`Shared::fast_epoch`].
     nofile_soft: u64,
@@ -853,6 +857,9 @@ impl Fast {
             ro_reg_epoch: fds.ro_reg_epoch().clone(),
             ro_reg_epoch_seen: fds.ro_reg_epoch().load(Ordering::Acquire),
             ro_regs_synced,
+            fd_meta_epoch: fds.meta_epoch().clone(),
+            fd_meta_epoch_seen: fds.meta_epoch().load(Ordering::Acquire),
+            open_fl_epoch_seen: shared.open_fl_epoch(),
             pipes: fds.fast_pipes(),
             ttys: fds.fast_ttys(),
             inets: fds.fast_inets(),
@@ -861,6 +868,7 @@ impl Fast {
             } else {
                 Vec::new()
             },
+            fd_metas: fds.fast_fd_metas(),
             nofile_soft,
             pgid,
             traced: crate::debug::tracing(),
@@ -898,20 +906,48 @@ impl Fast {
             self.ttys = fds.fast_ttys();
             self.inets = fds.fast_inets();
         }
+        let meta_epoch = fds.meta_epoch();
+        let meta_seen = meta_epoch.load(Ordering::Acquire);
+        let fl_seen = shared.open_fl_epoch();
+        let fl_changed = fl_seen != self.open_fl_epoch_seen;
+        if !Arc::ptr_eq(meta_epoch, &self.fd_meta_epoch) || fl_changed {
+            self.fd_meta_epoch = meta_epoch.clone();
+            self.fd_meta_epoch_seen = meta_seen;
+            self.open_fl_epoch_seen = fl_seen;
+            fds.fill_fast_fd_metas(&mut self.fd_metas);
+        } else if meta_seen != self.fd_meta_epoch_seen {
+            if let Some((delta_epoch, fd, meta)) = fds.meta_last_delta()
+                && delta_epoch == meta_seen
+                && self.fd_meta_epoch_seen.wrapping_add(1) == meta_seen
+            {
+                if fd < crate::fd::FAST_PIPE_MAX_FD {
+                    if meta.is_some() && self.fd_metas.len() <= fd {
+                        self.fd_metas.resize(fd + 1, None);
+                    }
+                    if fd < self.fd_metas.len() {
+                        self.fd_metas[fd] = meta;
+                    }
+                }
+            } else {
+                fds.fill_fast_fd_metas(&mut self.fd_metas);
+            }
+            self.fd_meta_epoch_seen = meta_seen;
+        }
         if task.native_exec.get() {
             let reg_epoch = fds.ro_reg_epoch();
             let reg_seen = reg_epoch.load(Ordering::Acquire);
-            if !self.ro_regs_synced || !Arc::ptr_eq(reg_epoch, &self.ro_reg_epoch) {
+            if !self.ro_regs_synced || fl_changed || !Arc::ptr_eq(reg_epoch, &self.ro_reg_epoch) {
                 self.ro_reg_epoch = reg_epoch.clone();
                 self.ro_reg_epoch_seen = reg_seen;
                 fds.fill_fast_ro_regs(&mut self.ro_regs);
                 self.ro_regs_synced = true;
             } else if reg_seen != self.ro_reg_epoch_seen {
-                if let Some((delta_epoch, fd, entry)) = fds.ro_reg_last_delta()
+                if let Some((delta_epoch, fd)) = fds.ro_reg_last_delta()
                     && delta_epoch == reg_seen
                     && self.ro_reg_epoch_seen.wrapping_add(1) == reg_seen
                 {
                     if fd < crate::fd::FAST_PIPE_MAX_FD {
+                        let entry = fds.fast_ro_reg_at(fd);
                         if entry.is_some() && self.ro_regs.len() <= fd {
                             self.ro_regs.resize(fd + 1, None);
                         }
@@ -1245,12 +1281,78 @@ impl Fast {
         self.recvfrom(fd, len, flags, addr)
     }
 
+    /// BKL-free `fcntl(F_GETFD / F_GETFL)` fast path (shared across Tier 1/2/3).
+    #[inline]
+    fn fcntl(&self, shared: &Shared, fd: i32, cmd: u32) -> Option<SysResult> {
+        const F_GETFD: u32 = 1;
+        const F_GETFL: u32 = 3;
+        if cmd != F_GETFD && cmd != F_GETFL {
+            return None;
+        }
+        if self.fd_meta_epoch.load(Ordering::Acquire) != self.fd_meta_epoch_seen {
+            return None;
+        }
+        if cmd == F_GETFL && shared.open_fl_epoch() != self.open_fl_epoch_seen {
+            return None;
+        }
+        let fd = usize::try_from(fd).ok()?;
+        let meta = (*self.fd_metas.get(fd)?)?;
+        Some(Ok(if cmd == F_GETFD {
+            u64::from(meta.cloexec)
+        } else {
+            u64::from(meta.flags)
+        }))
+    }
+
+    /// BKL-free `fcntl(F_GETFD / F_GETFL)` fast path for Tier 3 native RPCs.
+    pub(crate) fn native_fcntl(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        fd: i32,
+        cmd: u32,
+    ) -> Option<SysResult> {
+        if !self.native_fast_allowed(task) {
+            return None;
+        }
+        self.fcntl(shared, fd, cmd)
+    }
+
     /// BKL-free `getpeername` `ENOTCONN` fast path for Tier 3 native RPCs.
     pub(crate) fn native_getpeername(&self, task: &Task, fd: i32) -> Option<SysResult> {
         if !self.native_fast_allowed(task) {
             return None;
         }
         self.getpeername(fd)
+    }
+
+    /// Returns the BKL-free read-only regular-file I/O handle for `fd` when eligible:
+    /// tracing/seccomp off, zero active inotify watches, matching epochs (`fast`, `ro_reg`,
+    /// `open_fl`), undetached clean store `FastRoRegIo`, and fresh `atime` (no update due).
+    pub(crate) fn native_ro_reg_io(
+        &self,
+        shared: &Shared,
+        task: &Task,
+        fd: i32,
+    ) -> Option<&FastRoRegIo> {
+        if !self.native_fast_allowed(task)
+            || !self.ro_regs_synced
+            || shared.has_inotify_watches()
+            || shared.fast_epoch() != self.epoch
+            || shared.open_fl_epoch() != self.open_fl_epoch_seen
+            || self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen
+        {
+            return None;
+        }
+        let fd = usize::try_from(fd).ok()?;
+        let FastRoReg::Store { ino, io: Some(io) } = self.ro_regs.get(fd)?.as_ref()? else {
+            return None;
+        };
+        if io.pos.is_detached() {
+            return None;
+        }
+        let p = self.paths.as_ref()?;
+        p.vfs.atime_is_fresh(*ino, io.noatime).then_some(io)
     }
 
     fn native_fstat(
@@ -1265,16 +1367,16 @@ impl Fast {
             return None;
         }
         let fd = usize::try_from(args[0] as i32).ok()?;
-        let enc = match (*self.ro_regs.get(fd)?)? {
-            FastRoReg::Store(ino) => {
-                let st = self.paths.as_ref()?.vfs.stat_ino(ino)?;
+        let enc = match self.ro_regs.get(fd)?.as_ref()? {
+            FastRoReg::Store { ino, .. } => {
+                let st = self.paths.as_ref()?.vfs.stat_ino(*ino)?;
                 encode_stat(&st, ROOT_DEV)
             }
             FastRoReg::Overlay { mnt, ovl } => {
                 let ovl_paths = self.ovl.as_ref()?;
                 shared
                     .ovl_stat()
-                    .get_fstat(&ovl_paths.host_writers, mnt, ovl)?
+                    .get_fstat(&ovl_paths.host_writers, *mnt, *ovl)?
             }
         };
         out_buf[..128].copy_from_slice(&enc);
@@ -1504,6 +1606,9 @@ impl Fast {
     fn dispatch(&self, shared: &Shared, task: &Task, cpu: &Cpu) -> Option<Done> {
         let s = cpu.state();
         match s.x[8] {
+            25 => self
+                .fcntl(shared, s.x[0] as i32, s.x[1] as u32)
+                .map(Done::InGuest),
             63 => self
                 .pipe_io(shared, cpu, s.x[0] as i32, s.x[1], s.x[2] as usize, false)
                 .map(Done::InGuest),

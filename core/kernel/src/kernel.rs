@@ -448,6 +448,15 @@ pub(crate) struct Kernel {
     shutting_down_flag: Arc<AtomicBool>,
     /// Shared with [`Shared::ovl_stat`]: generation-invalidated OverlayFS path-stat cache.
     ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
+    /// Shared with [`Shared::open_fl_epoch`]: bumped whenever `F_SETFL`, `FIONBIO`, `FIOASYNC`,
+    /// or `mq_getsetattr` mutates an `OpenFile::flags` value, invalidating BKL-free `F_GETFL`.
+    open_fl_epoch: Arc<AtomicU64>,
+    /// Shared with [`Shared::inotify_active`] and [`crate::syscall::inotify::Registry`]: true iff
+    /// any inotify watch is registered anywhere in this kernel (gates BKL-free regular-file reads).
+    inotify_active: Arc<AtomicBool>,
+    /// Direct-mapped 64-entry interner for short clean canonical `display_path` slices so
+    /// repeated `openat`/`close` calls reuse `Rc<[u8]>` without heap allocation.
+    display_paths: RefCell<[Option<Rc<[u8]>>; 64]>,
 }
 
 // SAFETY: Kernel and the Rc/RefCell in it are accessed only while holding the BKL (the
@@ -460,6 +469,7 @@ impl Kernel {
         appine_hal::host_cpus();
         let init_ns = crate::nsproxy::NsProxy::init();
         let pipe_watch_dirty = Rc::new(Cell::new(false));
+        let inotify_active = Arc::new(AtomicBool::new(false));
         Kernel {
             tasks: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -567,7 +577,9 @@ impl Kernel {
             modprobe: b"/sbin/modprobe".to_vec(),
             tainted: 0,
             unhandled_rs: Default::default(),
-            inotify: Rc::default(),
+            inotify: Rc::new(RefCell::new(crate::syscall::Registry::with_active_flag(
+                Arc::clone(&inotify_active),
+            ))),
             eventfd_ids: Rc::default(),
             file_maps: Default::default(),
             fast: Arc::new(AtomicU64::new(0)),
@@ -575,6 +587,9 @@ impl Kernel {
             console_meta_epoch: Arc::new(AtomicU64::new(1)),
             shutting_down_flag: Arc::new(AtomicBool::new(false)),
             ovl_stat: Arc::new(crate::syscall::fast::OverlayStatCache::new()),
+            open_fl_epoch: Arc::new(AtomicU64::new(0)),
+            inotify_active,
+            display_paths: RefCell::new(std::array::from_fn(|_| None)),
         }
     }
 
@@ -584,6 +599,39 @@ impl Kernel {
     pub fn fast_changed(&self) {
         self.fast.fetch_add(1, Ordering::Release);
         self.ovl_stat.invalidate();
+    }
+
+    /// Marks BKL-free `fcntl(F_GETFL)` snapshots stale after mutating an `OpenFile::flags`.
+    pub(crate) fn open_fl_changed(&self) {
+        self.open_fl_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Interns a short clean canonical absolute `display_path` under the BKL.
+    pub(crate) fn intern_display_path(&self, path: &[u8]) -> Rc<[u8]> {
+        if path.len() > 256 {
+            return Rc::from(path);
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in path {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let idx = ((h ^ (h >> 32)) as usize) & 63;
+        let mut cache = self.display_paths.borrow_mut();
+        if let Some(existing) = &cache[idx]
+            && &**existing == path
+        {
+            return Rc::clone(existing);
+        }
+        let rc: Rc<[u8]> = Rc::from(path);
+        cache[idx] = Some(Rc::clone(&rc));
+        rc
+    }
+
+    pub(crate) fn clear_display_paths(&self) {
+        for slot in self.display_paths.borrow_mut().iter_mut() {
+            *slot = None;
+        }
     }
 
     pub(crate) fn ovl_stat(&self) -> &crate::syscall::fast::OverlayStatCache {
@@ -1102,6 +1150,10 @@ pub(crate) struct Shared {
     /// Generation-invalidated BKL-free cache for OverlayFS path-stat/readlink/access lookups
     /// and read-only OverlayFS `fstat` inside container root filesystems.
     ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
+    /// Bumped whenever any `OpenFile::flags` is mutated (`F_SETFL`/`FIONBIO`/`FIOASYNC`/`mq_getsetattr`).
+    open_fl_epoch: Arc<AtomicU64>,
+    /// True iff any inotify watch is registered (gates BKL-free regular-file `read`/`pread64`).
+    inotify_active: Arc<AtomicBool>,
 }
 
 /// RAII guard returned by [`Shared::ovl_mutation_guard`] pairing `enter_mutation` /
@@ -1136,6 +1188,8 @@ impl Shared {
         let console_meta_epoch = kernel.console_meta_epoch.clone();
         let shutting_down = kernel.shutting_down_flag.clone();
         let ovl_stat = kernel.ovl_stat.clone();
+        let open_fl_epoch = kernel.open_fl_epoch.clone();
+        let inotify_active = kernel.inotify_active.clone();
         Shared {
             kernel: Mutex::new(kernel),
             hold: Hold::default(),
@@ -1151,6 +1205,8 @@ impl Shared {
             shutting_down,
             futexes: Futexes::new(),
             ovl_stat,
+            open_fl_epoch,
+            inotify_active,
         }
     }
 
@@ -1284,6 +1340,17 @@ impl Shared {
         self.fast.load(Ordering::Acquire)
     }
 
+    /// Generation of `OpenFile::flags` mutations (checked by BKL-free `fcntl(F_GETFL)`).
+    pub(crate) fn open_fl_epoch(&self) -> u64 {
+        self.open_fl_epoch.load(Ordering::Acquire)
+    }
+
+    /// True iff any inotify watch is registered anywhere in this kernel.
+    #[inline]
+    pub(crate) fn has_inotify_watches(&self) -> bool {
+        self.inotify_active.load(Ordering::Acquire)
+    }
+
     /// The sharded futex wait queues ([`Shared::futexes`]).
     pub fn futexes(&self) -> FutexesRef<'_> {
         FutexesRef(&self.futexes)
@@ -1396,6 +1463,7 @@ impl Drop for Bkl<'_> {
         HELD.set(0);
         crate::task::pool::notify_pending();
         flush_signals();
+        crate::fd::release_deferred_files();
         crate::mm::release_unmapped();
         crate::mm::spare::refill();
     }
@@ -1785,17 +1853,34 @@ impl<'a> Cx<'a> {
 
     #[inline(never)]
     fn flush_staged_out_slices(&self) -> Result<(), Errno> {
-        let mut staged_buf = [0u8; crate::native::NATIVE_INLINE_OUT_MAX];
-        let (slices, cnt) = {
+        let mut stack_buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut heap_buf = Vec::new();
+        let (slices, cnt, used) = {
             let mut borrow = self.task.native_inline_io.borrow_mut();
             let Some(io) = borrow.as_deref_mut() else {
                 return Ok(());
             };
             let used = usize::from(io.out_used);
-            staged_buf[..used].copy_from_slice(&io.out_buf[..used]);
-            let out = (io.out_slices, io.out_cnt);
+            if used <= stack_buf.len() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        io.out_buf.as_ptr(),
+                        stack_buf.as_mut_ptr().cast::<u8>(),
+                        used,
+                    );
+                }
+            } else {
+                heap_buf.extend_from_slice(&io.out_buf[..used]);
+            }
+            let out = (io.out_slices, io.out_cnt, used);
             io.clear_staged();
             out
+        };
+        let staged: &[u8] = if used <= stack_buf.len() {
+            // SAFETY: `stack_buf[..used]` was initialized by `copy_nonoverlapping` above.
+            unsafe { std::slice::from_raw_parts(stack_buf.as_ptr().cast::<u8>(), used) }
+        } else {
+            &heap_buf
         };
         let mm = self.mm();
         for s in &slices[..usize::from(cnt)] {
@@ -1803,7 +1888,7 @@ impl<'a> Cx<'a> {
             let end = start + usize::from(s.len);
             if let Err(err) = mm.write(
                 UserSlice::new(s.va, usize::from(s.len)),
-                &staged_buf[start..end],
+                &staged[start..end],
             ) {
                 drop(mm);
                 if let Some(io) = self.task.native_inline_io.borrow_mut().as_deref_mut()
@@ -1857,6 +1942,58 @@ impl<'a> Cx<'a> {
                 .borrow()
                 .as_deref()
                 .is_some_and(|io| io.out_cnt > 0)
+    }
+
+    /// Returns `true` when guest-staged inline input covers `[addr, addr + len)` with no pending
+    /// staged output or sticky flush fault (allowing in-RAM read without `process_vm_readv`).
+    pub(crate) fn has_native_inline_in(&self, addr: u64, len: usize) -> bool {
+        if len == 0 || !self.task.native_inline_active.get() {
+            return false;
+        }
+        let borrow = self.task.native_inline_io.borrow();
+        let Some(io) = borrow.as_deref() else {
+            return false;
+        };
+        if io.flush_fault.is_some() || io.out_cnt > 0 {
+            return false;
+        }
+        io.in_slices[..usize::from(io.in_cnt)]
+            .iter()
+            .any(|s| s.offset_of(addr, len).is_some())
+    }
+
+    /// Returns the maximum inline-output byte length starting at `addr` that is guaranteed to
+    /// survive a `Cx::unlocked` BKL release and stage cleanly without `process_vm_writev`.
+    pub(crate) fn surviving_native_inline_out_cap(&self, addr: u64) -> usize {
+        if !self.task.native_inline_active.get() {
+            return 0;
+        }
+        let borrow = self.task.native_inline_io.borrow();
+        let Some(io) = borrow.as_deref() else {
+            return 0;
+        };
+        if io.flush_fault.is_some() || io.out_cnt > 0 || io.out_cap_cnt == 0 {
+            return 0;
+        }
+        let multi_threaded = self
+            .task
+            .native
+            .borrow()
+            .as_ref()
+            .is_some_and(|nt| nt.proc().is_multithreaded());
+        let allow_mt = io.allow_mt_nonstream;
+        let mut best = 0usize;
+        for cap in &io.out_caps[..usize::from(io.out_cap_cnt)] {
+            let survives = if multi_threaded {
+                cap.is_stateless_out_cap() || (allow_mt && cap.is_mt_nonstream_out_cap())
+            } else {
+                !cap.is_mt_nonstream_out_cap() || allow_mt
+            };
+            if survives {
+                best = best.max(cap.remaining_from(addr));
+            }
+        }
+        best.min(crate::native::NATIVE_INLINE_OUT_MAX)
     }
 
     pub(crate) fn native_flush_fault(&self) -> Option<Errno> {

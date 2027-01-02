@@ -1055,7 +1055,9 @@ mod tests {
         let file = OpenFile::new(
             FileKind::Regular {
                 ino,
-                file: std::fs::File::create(dir.join("file")).unwrap(),
+                file: crate::fd::RegularFile::owned(
+                    std::fs::File::create(dir.join("file")).unwrap(),
+                ),
                 cow: false,
             },
             0,

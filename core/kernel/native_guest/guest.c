@@ -2145,8 +2145,9 @@ static void clone_child_entry(void *arg) {
 
 /* ---- Adaptive CNTVCT_EL0 time-bounded short-spin-then-futex RPC round-trip ---- */
 static void rpc_exchange(struct NativeSlot *slot, uint64_t spin_ticks) {
+    /* On AArch64, __ATOMIC_SEQ_CST store (STLR) followed by __ATOMIC_SEQ_CST load (LDAR) already
+     * enforces Dekker sequential consistency without an extra `dmb ish` fence. */
     __atomic_store_n(&slot->state, SLOT_REQ_READY, __ATOMIC_SEQ_CST);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&slot->host_wait, __ATOMIC_SEQ_CST) != 0) {
         sc6(SYS_futex, (long)&slot->state, FUTEX_WAKE, 1, 0, 0, 0);
     }
@@ -2177,7 +2178,6 @@ static void rpc_exchange(struct NativeSlot *slot, uint64_t spin_ticks) {
             }
         }
         __atomic_store_n(&slot->guest_wait, 1, __ATOMIC_SEQ_CST);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (__atomic_load_n(&slot->state, __ATOMIC_SEQ_CST) == SLOT_RESP_READY) {
             __atomic_store_n(&slot->guest_wait, 0, __ATOMIC_RELAXED);
             return;
@@ -3036,7 +3036,7 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
     case SYS_pread64:
         if ((int32_t)a0 >= 0 && a2 > 0) {
             size_t cap = (a2 > NATIVE_INLINE_OUT_MAX) ? (size_t)NATIVE_INLINE_OUT_MAX : (size_t)a2;
-            if (((a1 & g_page_mask) + (uint64_t)cap) <= g_page_size) {
+            if (((a1 & (g_page_size - 1ULL)) + (uint64_t)cap) <= g_page_size) {
                 /* Single-page pread64 cannot partially fault across pages and never mutates f_pos. */
                 push_inline_out_cap_stateless(slot, a1, cap);
             } else {
@@ -3273,13 +3273,44 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
     for (;;) {
         rpc_exchange(slot, spin_ticks_for_rpc(tctx, spin_op, nr, a1, a2, a3, a4));
         spin_op = op;
+        /* Keep the hot ACT_RESUME fast path strictly on Cache Line 0 (`action`, `ret`,
+         * `reply_flags`); defer CL1/CL2 `aux0..aux3` loads to actions that actually use them. */
         uint32_t action = slot->action;
         uint64_t ret = slot->ret;
-        uint32_t aux_u32 = slot->aux_u32;
-        uint64_t aux0 = slot->aux0;
-        uint64_t aux1 = slot->aux1;
-        uint64_t aux2 = slot->aux2;
-        uint64_t aux3 = slot->aux3;
+
+        if (action == ACT_RESUME) {
+            uint32_t rflags = slot->reply_flags;
+            if (op == RPC_FORK_DONE && ret == 0) {
+                uint32_t aux_u32 = slot->aux_u32;
+                /* Fork child: refresh guest_tid from shared header and apply any child stack /
+                 * CLONE_SETTLS passed to clone() without CLONE_VM. */
+                tctx->guest_tid = (int32_t)__atomic_load_n(&g_shm->hdr.ids[0], __ATOMIC_ACQUIRE);
+                if ((aux_u32 & FORK_RESUME_SET_SP) != 0) {
+                    regs->sp = slot->aux0;
+                    force_jump = 1;
+                }
+                if ((aux_u32 & FORK_RESUME_SET_TLS) != 0) {
+                    uint64_t tls = slot->aux1;
+                    regs->tpidr = tls;
+                    __asm__ volatile("msr tpidr_el0, %0" :: "r"(tls));
+                    force_jump = 1;
+                }
+            }
+            if ((rflags & REPLY_FLAG_INLINE_OUT) != 0) {
+                if (apply_inline_out_slices(tctx, slot) != 0) {
+                    ret = (uint64_t)(-EFAULT);
+                }
+            }
+            __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
+            if (op == RPC_SYSCALL || op == RPC_FORK_DONE || op == RPC_VFORK_WAIT ||
+                op == RPC_MAP_DONE) {
+                regs->x[0] = ret;
+            }
+            if (force_jump && keep_fp_lazy) {
+                save_live_fp_state(regs);
+            }
+            return force_jump;
+        }
 
         if (action == ACT_FETCH_FP) {
             if (keep_fp_lazy) {
@@ -3298,36 +3329,11 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
             continue;
         }
 
-        if (action == ACT_RESUME) {
-            if (op == RPC_FORK_DONE && ret == 0) {
-                /* Fork child: refresh guest_tid from shared header and apply any child stack /
-                 * CLONE_SETTLS passed to clone() without CLONE_VM. */
-                tctx->guest_tid = (int32_t)__atomic_load_n(&g_shm->hdr.ids[0], __ATOMIC_ACQUIRE);
-                if ((aux_u32 & FORK_RESUME_SET_SP) != 0) {
-                    regs->sp = aux0;
-                    force_jump = 1;
-                }
-                if ((aux_u32 & FORK_RESUME_SET_TLS) != 0) {
-                    regs->tpidr = aux1;
-                    __asm__ volatile("msr tpidr_el0, %0" :: "r"(aux1));
-                    force_jump = 1;
-                }
-            }
-            if ((slot->inline_flags & INLINE_FLAG_OUT_VALID) != 0) {
-                if (apply_inline_out_slices(tctx, slot) != 0) {
-                    ret = (uint64_t)(-EFAULT);
-                }
-            }
-            __atomic_store_n(&slot->state, SLOT_IDLE, __ATOMIC_RELEASE);
-            if (op == RPC_SYSCALL || op == RPC_FORK_DONE || op == RPC_VFORK_WAIT ||
-                op == RPC_MAP_DONE) {
-                regs->x[0] = ret;
-            }
-            if (force_jump && keep_fp_lazy) {
-                save_live_fp_state(regs);
-            }
-            return force_jump;
-        }
+        uint32_t aux_u32 = slot->aux_u32;
+        uint64_t aux0 = slot->aux0;
+        uint64_t aux1 = slot->aux1;
+        uint64_t aux2 = slot->aux2;
+        uint64_t aux3 = slot->aux3;
 
         if (action == ACT_DELIVER_SIG || action == ACT_SIGRETURN) {
             if (action == ACT_DELIVER_SIG && (aux_u32 & DELIVER_SIG_KEEP_LIVE_FP) != 0) {

@@ -261,6 +261,9 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
 /// Records a `high` event, trims app-wide Tier 1 memory and reclaims droppable pages in the subtree.
 pub(crate) fn handle_memory_high(k: &mut Kernel, id: u64) {
     crate::cgroup::memory_event(k, id, |e| e.high += 1);
+    if let Some(vfs) = &k.vfs {
+        vfs.store().clear_ro_file_cache();
+    }
     reclaim_dbt_memory();
     reclaim_droppable(k, id);
 }

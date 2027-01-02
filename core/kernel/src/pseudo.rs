@@ -4933,7 +4933,7 @@ fn fdinfo(
     };
     let mut s = format!(
         "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{mnt_id}\nino:\t{ino}\n",
-        f.pos,
+        f.current_pos(),
         f.flags | cloexec,
     );
     // Only files and tables that have taken locks can hold any (most fds have none)

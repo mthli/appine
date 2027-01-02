@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-20 (full refresh: 15 claims independently verified — 15 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: unlocked large default-mode store `fallocate` with `EOPNOTSUPP` fallback re-validation)
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: Tier 3 off-BKL read_regular_native/write_regular_native, FastRoPos BKL coordination, and pre-existing O_APPEND pwrite bug noted)
 
 ## Responsibilities
 
@@ -30,12 +30,12 @@ In `core/kernel/src/syscall/fs.rs`, `kernel/fileio` owns `write_at`, `clone_rang
 
 - `pread`/`pwrite` validate `offset >= 0` (`EINVAL`) before fd lookup. `pvectored` validates `RWF_SUPPORTED` (`EOPNOTSUPP`) before offset (`-1` -> `None`) or fd lookup, supporting `RWF_HIPRI`, `RWF_DSYNC`, `RWF_SYNC`, `RWF_NOWAIT`, `RWF_APPEND`, and `RWF_NOAPPEND` without mutating open flags. `NOWAIT` governs readiness and `pos_busy` (`EAGAIN`), while host disk I/O and FUSE daemon requests can still block.
 - `positional` admits `Local`, `Pagemap`, `Mem`, `Kmsg`, `ProcKmsg`, `Loop`, seekable `Fuse`, and regular `Host`/`HostOwned` fds (`ESPIPE` before mode checks if non-seekable and `!O_PATH`; `O_PATH` -> `EBADF`); AIO `seekable` excludes `Kmsg` and `ProcKmsg`.
-- `PosGuard` (`lock`, `lock_if`, `lock_positioned`) serializes implicit transfers on `Regular`, `FuseSnapshot`, `Fuse`, and `Proc(Mem)` (`needs_pos_lock`), waking `wake::LOCK` only when contended (`2`). `TwoPosGuard::lock` deduplicates aliased fds (`Rc::ptr_eq`) and acquires both atomically under BKL. `unlocked_io` snapshots/advances implicit `pos` across `cx.unlocked`.
+- `PosGuard` (`lock`, `lock_if`, `lock_positioned`) serializes implicit transfers on `Regular`, `FuseSnapshot`, `Fuse`, and `Proc(Mem)` (`needs_pos_lock`), waking `wake::LOCK` only when contended (`2`), and synchronizes with Tier 3 BKL-free `OpenFile::fast_pos` (`FastRoPos::try_lock_bkl`/`unlock_bkl`, yielding off-BKL via `cx.unlocked` if `FAST_HELD`). `TwoPosGuard::lock` deduplicates aliased fds (`Rc::ptr_eq`) and acquires both (including `FastRoPos`) atomically under BKL. `unlocked_io` snapshots/advances implicit `pos` across `cx.unlocked`; `replace_object` and `follow_copy_up` call `FastRoPos::detach()`.
 - `verify_read_range` checks `readable()` and `pos + count <= i64::MAX` (`EINVAL`) against unclipped scalar counts or `MAX_COPY`-capped (`0x7fff_f000`) vectored totals. `iovecs` rejects `count > UIO_MAXIOV` (`1024`) or `usize` sum `> isize::MAX` (`EINVAL`).
 
 ### Scalar reads and access times
 
-- `read_file_inner` routes `Socket`, `FuseDev`, `SignalFd`, `len == 0`, and `Pipe` early, locks `PosGuard`, checks `verify_read_range`, tries `read_regular_zero_copy` for `Regular` without `memfd_size`, and falls back to `IoScratch` (`8 MiB` step for FUSE, `64 KiB` otherwise; `fill = true` for `Regular`, non-klog `Proc`, `Zero`/`Full`/`Random`/`Loop`, regular `Host`). `give_back` rolls back undelivered bytes only for implicit `Regular`/`Fuse` reads, bounded by actual `pos` movement.
+- `read_file_inner` routes `Socket`, `FuseDev`, `SignalFd`, `len == 0`, and `Pipe` early, locks `PosGuard`, checks `verify_read_range`, tries `read_regular_native` (on native `Mm`, fusing `pread + vm_write_partial` off-BKL via `native::pread_native_batch` while keeping small reads within `surviving_native_inline_out_cap` on SHM `inline_out`) or `read_regular_zero_copy` (on soft-MMU `Mm`) for `Regular` without `memfd_size`, and falls back to `IoScratch` (`8 MiB` step for FUSE, `64 KiB` otherwise; `fill = true` for `Regular`, non-klog `Proc`, `Zero`/`Full`/`Random`/`Loop`, regular `Host`). `give_back` rolls back undelivered bytes only for implicit `Regular`/`Fuse` reads, bounded by actual `pos` movement.
 - `file_accessed` skips `O_NOATIME`, `MS_RDONLY`/`MS_NOATIME` mounts, and `NOATIME` inodes; `Store::accessed` updates relatime once per syscall (including nonempty `Regular` EOF reads via `IoScratch`). Positive local/FUSE reads emit `IN_ACCESS`; `note_read` tracks pipe time, read count, and `O_ASYNC` timer wakes.
 
 ### Pinned regular-file transfers
@@ -47,7 +47,7 @@ In `core/kernel/src/syscall/fs.rs`, `kernel/fileio` owns `write_at`, `clone_rang
 
 - `write_file_inner` clamps to `MAX_COPY`, checks `positional`/`writable()`, locks `PosGuard`, and runs `fsize_allowed_flags` (rejecting `IMMUTABLE` with `EPERM`, clamping to `RLIMIT_FSIZE`, or sending `SIGXFSZ` + `EFBIG`).
 - Append resolution: `regular_append_offset` substitutes `regular_size` (`max(host, memfd_size)`) on positioned `Regular` appends; `append_offset` substitutes `st_size` on explicit-offset `host_regular` `Host`/`HostOwned` writes (`!noappend`). On nonempty vectors with `RWF_NOAPPEND`, `rwf & RWF_APPEND != 0` returns `EINVAL` (even on reads) and `write && O_APPEND` rejects `inode_flags::APPEND` (`EPERM`); FUSE serializes append size query under node `with_io` and clears `O_APPEND` when suppressed.
-- `RegularWriteMode::BklHeld` (`write_regular_bkl`) handles append/tmpfs regular writes, copying chunk 0 *before* tmpfs/seal checks (`EFAULT`/`FUSE_RETRY` before `ENOSPC`/`EPERM`), and rechecking `checked_write_flags`/`eff_offset`/`fsize_room_for_write`/`tmpfs_write_room`/`check_write_seals` after `prepare_write` if `cow`. Generic `IoScratch` loops consume `prechecked_flags.take()` on chunk 0 only; `write_local` only rechecks `tmpfs_write_room` (`cow && tmpfs.is_some()`) after `prepare_write`.
+- `RegularWriteMode::NativeOffBkl` (`write_regular_native`, selected on native `Mm` for non-append, non-tmpfs, unsealed `Regular` writes) consumes `inline_in` directly when covered (`Cx::has_native_inline_in`), else fuses `native::vm_read_partial` + host `pwrite` in `2 MiB` `cx.unlocked` batches (pre-reading chunk 0 off-BKL when `cow || may_remove_privs` to preserve `EFAULT` before `prepare_write`/`remove_privs`). `RegularWriteMode::BklHeld` (`write_regular_bkl`) handles append/tmpfs regular writes, copying chunk 0 *before* tmpfs/seal checks (`EFAULT`/`FUSE_RETRY` before `ENOSPC`/`EPERM`), and rechecking `checked_write_flags`/`eff_offset`/`fsize_room_for_write`/`tmpfs_write_room`/`check_write_seals` after `prepare_write` if `cow`. Generic `IoScratch` loops consume `prechecked_flags.take()` on chunk 0 only; `write_local` only rechecks `tmpfs_write_room` (`cow && tmpfs.is_some()`) after `prepare_write`.
 - `remove_privs` skips non-`S_IFREG` and fast-paths without a transaction when `!has_setid && !has_file_caps`; without `capable_wrt(st, CAP_FSETID)`, clears `S_ISUID` and clears `S_ISGID` when group-executable (`0o010`) or `!in_group(st.gid)`, while `Store::remove_privs` unconditionally removes `security.capability` when present.
 
 ### Device and synthetic byte paths
@@ -99,6 +99,7 @@ Syscall dispatch, `kernel/files` (clones, `O_TRUNC`), `coredump` (`write_at`), `
 
 ## Confirmed bugs / technical debt
 
+- `local_write` checks `Some(off)` before `append`, so positional `pwrite`/`pwrite64` on an `O_APPEND` regular file writes at `off` instead of appending at EOF (LTP `pwrite04`/`pwrite04_64` on both Tier 1 and Tier 3).
 - On `FileKind::Host`/`HostOwned` regular stdio lacking host `O_APPEND`, `pwritev2(..., -1, RWF_APPEND)` passes `offset = None` through `append_offset` and writes at the current host fd position instead of EOF.
 - `try_share` switches `dst` before best-effort `rehome` (skipped busy/failed reopens keep old fds); `opens_of` silently skips mutably borrowed handles.
 - Logical memfd tails support descriptor reads and seeks, while writes and mappings still require host-representable backing.

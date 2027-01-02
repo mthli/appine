@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define NATIVE_SHM_MAGIC        0x41504E56u /* "APNV" */
-#define NATIVE_SHM_VERSION      3u
+#define NATIVE_SHM_VERSION      4u
 #define NATIVE_MAX_SLOTS        128u
 
 /* Guest virtual address window: [64 KiB, 256 GiB).
@@ -136,7 +136,7 @@ struct FastSvcPicIslandHdr {
 #define BOOT_CMD_MAP_STACK      2u
 #define BOOT_CMD_GO             3u
 
-/* Batched bootstrap limits & inline stack staging in slots[0] (inline_in + inline_out = 8 KiB) */
+/* Batched bootstrap limits & inline stack staging in slots[0] (inline_in + inline_out = 48 KiB) */
 #define BOOT_BATCH_MAX_MSGS     68u /* up to 64 PT_LOAD + vvar + vdso + stack + go */
 #define BOOT_BATCH_MAX_FDS      64u
 #define BOOT_FD_NONE            0xffffffffULL
@@ -215,11 +215,12 @@ struct NativeShmHeader {
 
 /* Inline short-path & 4-slice inline I/O staging buffer constants in NativeSlot */
 #define NATIVE_INLINE_PATH_MAX   256u
-#define NATIVE_INLINE_IN_MAX     4096u
-#define NATIVE_INLINE_OUT_MAX    4096u
+#define NATIVE_INLINE_IN_MAX     16384u
+#define NATIVE_INLINE_OUT_MAX    32768u
 #define NATIVE_INLINE_MAX_SLICES 4u
 #define INLINE_FLAG_PATH_VALID   (1u << 0)
-#define INLINE_FLAG_OUT_VALID    (1u << 1)
+/* Hot CL0 reply_flags bitmask (offset 52 in NativeSlot) */
+#define REPLY_FLAG_INLINE_OUT    (1u << 0)
 /* Per-entry flags in NativeInlineSlice.flags (used on inline_out_caps; 0 otherwise). */
 #define INLINE_OUT_CAP_PROBED       0u
 #define INLINE_OUT_CAP_STATELESS    (1u << 0) /* unprobed stateless/single-page; survives MT unlocked */
@@ -232,7 +233,7 @@ struct NativeInlineSlice {
     uint32_t flags;
 };
 
-/* Exactly 9728 bytes (152 * 64B), 64-byte aligned per thread slot. */
+/* Exactly 50688 bytes (792 * 64B), 64-byte aligned per thread slot. */
 struct NativeSlot {
     /* Cache line 0 (0..64): hot synchronization & opcode */
     uint32_t state;
@@ -246,7 +247,7 @@ struct NativeSlot {
     uint64_t nr;
     uint64_t ret;
     uint32_t regs_valid;     /* offset 48..52: REGS_VALID_{NONE,FULL,GPRS} (in hot CL0) */
-    uint32_t _pad0_u32;
+    uint32_t reply_flags;    /* offset 52..56: REPLY_FLAG_* (in hot CL0) */
     uint64_t _pad0_u64;
 
     /* Cache line 1 (64..128): syscall args & primary reply payload */
@@ -291,10 +292,10 @@ struct NativeSlot {
     struct NativeInlineSlice inline_out_slices[NATIVE_INLINE_MAX_SLICES]; /* 1168..1232 */
     uint8_t  _pad_inline2[48];                           /* 1232..1280 (align buffers to 64B) */
 
-    /* Cache-line-aligned inline path & I/O staging buffers (1280..9728) */
+    /* Cache-line-aligned inline path & I/O staging buffers (1280..50688) */
     uint8_t  inline_path[NATIVE_INLINE_PATH_MAX];        /* 1280..1536 */
-    uint8_t  inline_in[NATIVE_INLINE_IN_MAX];            /* 1536..5632 */
-    uint8_t  inline_out[NATIVE_INLINE_OUT_MAX];          /* 5632..9728 */
+    uint8_t  inline_in[NATIVE_INLINE_IN_MAX];            /* 1536..17920 */
+    uint8_t  inline_out[NATIVE_INLINE_OUT_MAX];          /* 17920..50688 */
 };
 
 struct NativeShm {
@@ -310,6 +311,7 @@ _Static_assert(HDR_FLAG_NO_LOCAL_SYSCALLS == 1u, "HDR_FLAG_NO_LOCAL_SYSCALLS bit
 _Static_assert(HDR_FLAG_TIME_NS_OFFSETS == 2u, "HDR_FLAG_TIME_NS_OFFSETS bit 1");
 _Static_assert(sizeof(struct NativeInlineSlice) == 16, "NativeInlineSlice must be 16B");
 _Static_assert(offsetof(struct NativeSlot, regs_valid) == 48, "regs_valid must be in CL0");
+_Static_assert(offsetof(struct NativeSlot, reply_flags) == 52, "reply_flags must be in CL0");
 _Static_assert(offsetof(struct NativeSlot, inline_in_cnt) == 1024, "inline_in_cnt offset");
 _Static_assert(offsetof(struct NativeSlot, inline_flags) == 1028, "inline_flags offset");
 _Static_assert(offsetof(struct NativeSlot, inline_path_len) == 1032, "inline_path_len offset");
@@ -318,12 +320,12 @@ _Static_assert(offsetof(struct NativeSlot, inline_out_caps) == 1104, "inline_out
 _Static_assert(offsetof(struct NativeSlot, inline_out_slices) == 1168, "inline_out_slices offset");
 _Static_assert(offsetof(struct NativeSlot, inline_path) == 1280, "inline_path offset");
 _Static_assert(offsetof(struct NativeSlot, inline_in) == 1536, "inline_in offset");
-_Static_assert(offsetof(struct NativeSlot, inline_out) == 5632, "inline_out offset");
+_Static_assert(offsetof(struct NativeSlot, inline_out) == 17920, "inline_out offset");
 _Static_assert(offsetof(struct NativeSlot, inline_out) ==
                    offsetof(struct NativeSlot, inline_in) + NATIVE_INLINE_IN_MAX,
                "inline_in and inline_out must be contiguous for BOOT_INLINE_STACK_MAX");
-_Static_assert(BOOT_INLINE_STACK_MAX == 8192u, "BOOT_INLINE_STACK_MAX must be 8 KiB");
-_Static_assert(sizeof(struct NativeSlot) == 9728, "NativeSlot must be 9728B");
+_Static_assert(BOOT_INLINE_STACK_MAX == 49152u, "BOOT_INLINE_STACK_MAX must be 48 KiB");
+_Static_assert(sizeof(struct NativeSlot) == 50688, "NativeSlot must be 50688B");
 _Static_assert(sizeof(struct BootHello) == 48, "BootHello must be 48B");
 _Static_assert(sizeof(struct BootMsg) == 56, "BootMsg must be 56B");
 _Static_assert(sizeof(struct ZygoteReq) == 8, "ZygoteReq must be 8B");

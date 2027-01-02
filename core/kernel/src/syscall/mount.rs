@@ -2270,7 +2270,7 @@ mod tests {
             let writer = OpenFile::new(
                 FileKind::Regular {
                     ino,
-                    file,
+                    file: crate::fd::RegularFile::owned(file),
                     cow: false,
                 },
                 oflags::O_WRONLY,

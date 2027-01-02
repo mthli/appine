@@ -31,7 +31,7 @@ use crate::task::{Task, TaskSync};
 // ---- Shared ABI constants (must match core/kernel/native_guest/protocol.h) ----
 
 const NATIVE_SHM_MAGIC: u32 = 0x4150_4E56;
-const NATIVE_SHM_VERSION: u32 = 3;
+const NATIVE_SHM_VERSION: u32 = 4;
 const NATIVE_MAX_SLOTS: usize = 128;
 
 const GUEST_VA_MIN: u64 = 0x0000_010000;
@@ -111,13 +111,13 @@ const FORK_RESUME_SET_TLS: u32 = 1 << 1;
 
 pub(crate) const NATIVE_INLINE_PATH_MAX: usize = 256;
 pub(crate) const NATIVE_FAST_OUT_MAX: usize = 512;
-const NATIVE_INLINE_IN_MAX: usize = 4096;
-pub(crate) const NATIVE_INLINE_OUT_MAX: usize = 4096;
+const NATIVE_INLINE_IN_MAX: usize = 16384;
+pub(crate) const NATIVE_INLINE_OUT_MAX: usize = 32768;
 const _: () = assert!(crate::pipe::PIPE_BUF <= NATIVE_INLINE_IN_MAX);
 const _: () = assert!(crate::pipe::PIPE_BUF <= NATIVE_INLINE_OUT_MAX);
 const NATIVE_INLINE_MAX_SLICES: usize = 4;
 const INLINE_FLAG_PATH_VALID: u32 = 1 << 0;
-const INLINE_FLAG_OUT_VALID: u32 = 1 << 1;
+const REPLY_FLAG_INLINE_OUT: u32 = 1 << 0;
 const INLINE_OUT_CAP_PROBED: u32 = 0;
 const INLINE_OUT_CAP_STATELESS: u32 = 1 << 0;
 const INLINE_OUT_CAP_MT_NONSTREAM: u32 = 1 << 1;
@@ -159,12 +159,12 @@ impl NativeInlineSlice {
     }
 
     #[inline]
-    fn is_stateless_out_cap(self) -> bool {
+    pub(crate) fn is_stateless_out_cap(self) -> bool {
         self.flags & INLINE_OUT_CAP_STATELESS != 0
     }
 
     #[inline]
-    fn is_mt_nonstream_out_cap(self) -> bool {
+    pub(crate) fn is_mt_nonstream_out_cap(self) -> bool {
         self.flags & INLINE_OUT_CAP_MT_NONSTREAM != 0
     }
 
@@ -174,7 +174,18 @@ impl NativeInlineSlice {
     }
 
     #[inline]
-    fn offset_of(self, addr: u64, len: usize) -> Option<usize> {
+    pub(crate) fn remaining_from(self, addr: u64) -> usize {
+        let Some(off) = addr
+            .checked_sub(self.va)
+            .and_then(|o| usize::try_from(o).ok())
+        else {
+            return 0;
+        };
+        usize::from(self.len).saturating_sub(off)
+    }
+
+    #[inline]
+    pub(crate) fn offset_of(self, addr: u64, len: usize) -> Option<usize> {
         let off = usize::try_from(addr.checked_sub(self.va)?).ok()?;
         off.checked_add(len)
             .filter(|&end| end <= usize::from(self.len))?;
@@ -205,14 +216,15 @@ impl NativeInlineSlice {
 ///
 /// Keeping both slice metadata and byte buffers in host-private memory eliminates shared-memory
 /// TOCTOU and avoids creating `&[u8]` / `&mut [u8]` references over `MAP_SHARED` guest memory.
-/// `#[repr(C, align(64))]` keeps `in_buf` and `out_buf` cache-line aligned.
-#[repr(C, align(64))]
+/// `in_buf` and `out_buf` grow lazily up to `NATIVE_INLINE_IN_MAX` / `NATIVE_INLINE_OUT_MAX`
+/// and retain capacity across syscalls on warm threads so short-lived processes never zero or
+/// allocate 48 KiB buffers they do not use.
 pub(crate) struct NativeInlineIo {
     pub(crate) in_slices: [NativeInlineSlice; NATIVE_INLINE_MAX_SLICES],
     pub(crate) out_caps: [NativeInlineSlice; NATIVE_INLINE_MAX_SLICES],
     pub(crate) out_slices: [NativeInlineSlice; NATIVE_INLINE_MAX_SLICES],
-    pub(crate) in_buf: [u8; NATIVE_INLINE_IN_MAX],
-    pub(crate) out_buf: [u8; NATIVE_INLINE_OUT_MAX],
+    pub(crate) in_buf: Vec<u8>,
+    pub(crate) out_buf: Vec<u8>,
     pub(crate) flush_fault: Option<Errno>,
     pub(crate) out_used: u16,
     pub(crate) in_cnt: u8,
@@ -220,10 +232,6 @@ pub(crate) struct NativeInlineIo {
     pub(crate) out_cnt: u8,
     pub(crate) allow_mt_nonstream: bool,
 }
-
-const _: () = assert!(std::mem::align_of::<NativeInlineIo>() == 64);
-const _: () = assert!(std::mem::offset_of!(NativeInlineIo, in_buf).is_multiple_of(64));
-const _: () = assert!(std::mem::offset_of!(NativeInlineIo, out_buf).is_multiple_of(64));
 
 impl Default for NativeInlineIo {
     fn default() -> Self {
@@ -237,8 +245,8 @@ impl Default for NativeInlineIo {
             in_slices: [NativeInlineSlice::default(); NATIVE_INLINE_MAX_SLICES],
             out_caps: [NativeInlineSlice::default(); NATIVE_INLINE_MAX_SLICES],
             out_slices: [NativeInlineSlice::default(); NATIVE_INLINE_MAX_SLICES],
-            in_buf: [0u8; NATIVE_INLINE_IN_MAX],
-            out_buf: [0u8; NATIVE_INLINE_OUT_MAX],
+            in_buf: Vec::new(),
+            out_buf: Vec::new(),
         }
     }
 }
@@ -249,6 +257,8 @@ impl NativeInlineIo {
         self.out_cap_cnt = 0;
         self.out_cnt = 0;
         self.out_used = 0;
+        self.in_buf.clear();
+        self.out_buf.clear();
         self.allow_mt_nonstream = false;
         self.flush_fault = None;
     }
@@ -256,6 +266,7 @@ impl NativeInlineIo {
     pub(crate) fn clear_staged(&mut self) {
         self.out_cnt = 0;
         self.out_used = 0;
+        self.out_buf.clear();
     }
 
     /// Drops guest-probed output capabilities across a multi-threaded `Cx::unlocked` BKL release
@@ -316,7 +327,7 @@ impl NativeInlineIo {
             if last.va.checked_add(u64::from(last.len)) == Some(addr)
                 && usize::from(last.off) + usize::from(last.len) == used
             {
-                self.out_buf[used..next_used].copy_from_slice(data);
+                self.out_buf.extend_from_slice(data);
                 last.len = (usize::from(last.len) + data.len()) as u16;
                 self.out_used = next_used as u16;
                 return true;
@@ -325,7 +336,7 @@ impl NativeInlineIo {
         if usize::from(self.out_cnt) >= NATIVE_INLINE_MAX_SLICES {
             return false;
         }
-        self.out_buf[used..next_used].copy_from_slice(data);
+        self.out_buf.extend_from_slice(data);
         self.out_slices[usize::from(self.out_cnt)] =
             NativeInlineSlice::new(addr, used as u16, data.len() as u16);
         self.out_cnt += 1;
@@ -607,7 +618,7 @@ struct NativeSlot {
     nr: u64,
     ret: u64,
     regs_valid: u32,
-    _pad0_u32: u32,
+    reply_flags: u32,
     _pad0_u64: u64,
 
     args: [u64; 6],
@@ -661,6 +672,7 @@ struct NativeShm {
 const _: () = assert!(std::mem::size_of::<NativeShmHeader>() == 64);
 const _: () = assert!(std::mem::size_of::<NativeInlineSlice>() == 16);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, regs_valid) == 48);
+const _: () = assert!(std::mem::offset_of!(NativeSlot, reply_flags) == 52);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_in_cnt) == 1024);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_flags) == 1028);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_path_len) == 1032);
@@ -669,13 +681,13 @@ const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_out_caps) == 1104)
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_out_slices) == 1168);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_path) == 1280);
 const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_in) == 1536);
-const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_out) == 5632);
+const _: () = assert!(std::mem::offset_of!(NativeSlot, inline_out) == 17920);
 const _: () = assert!(
     std::mem::offset_of!(NativeSlot, inline_out)
         == std::mem::offset_of!(NativeSlot, inline_in) + NATIVE_INLINE_IN_MAX
 );
-const _: () = assert!(BOOT_INLINE_STACK_MAX == 8192);
-const _: () = assert!(std::mem::size_of::<NativeSlot>() == 9728);
+const _: () = assert!(BOOT_INLINE_STACK_MAX == 49152);
+const _: () = assert!(std::mem::size_of::<NativeSlot>() == 50688);
 const _: () = assert!(std::mem::size_of::<BootHello>() == 48);
 const _: () = assert!(std::mem::size_of::<BootMsg>() == 56);
 const _: () = assert!(std::mem::size_of::<ZygoteReq>() == 8);
@@ -3286,6 +3298,31 @@ pub(crate) fn vm_write(host_pid: i32, addr: u64, data: &[u8]) -> Result<(), Errn
     Ok(())
 }
 
+/// Writes the longest writable leading prefix of `data` into `[addr, addr + data.len())` of the
+/// native helper, attempting a single whole-buffer `vm_write` first and falling back to
+/// page-granular writes only on fault (matching `Cx::write_user_partial`, callable off-BKL).
+pub(crate) fn vm_write_partial(host_pid: i32, addr: u64, data: &[u8]) -> usize {
+    if data.is_empty() || addr >= GUEST_VA_LIMIT {
+        return 0;
+    }
+    if vm_write(host_pid, addr, data).is_ok() {
+        return data.len();
+    }
+    let mut done = 0usize;
+    while done < data.len() {
+        let Some(at) = addr.checked_add(done as u64) else {
+            break;
+        };
+        let n = ((appine_engine::PAGE_SIZE - at % appine_engine::PAGE_SIZE) as usize)
+            .min(data.len() - done);
+        if vm_write(host_pid, at, &data[done..done + n]).is_err() {
+            break;
+        }
+        done += n;
+    }
+    done
+}
+
 /// Reads guest memory via `/proc/<host_pid>/mem` (`FOLL_FORCE`), allowing reads of `PROT_NONE`
 /// pages and triggering `MAP_GROWSDOWN` expansion as Linux's `/proc/<pid>/mem` does.
 pub(crate) fn vm_read_force(host_pid: i32, addr: u64, dst: &mut [u8]) -> Result<(), Errno> {
@@ -3311,6 +3348,80 @@ pub(crate) fn vm_read_force(host_pid: i32, addr: u64, dst: &mut [u8]) -> Result<
     }
     unsafe { libc::close(fd) };
     res
+}
+
+/// Result of one off-BKL chunked `pread` + `vm_write_partial` transfer batch
+/// ([`pread_native_batch`]).
+pub(crate) enum NativeReadBatch {
+    /// Immediate EOF (`pread` returned 0 on the first chunk).
+    Eof,
+    /// Entire read fit in the first chunk within `inline_cap`; bytes live in `chunk[..k]`.
+    InlineReady(usize),
+    /// Transferred `bytes` to guest memory via `vm_write_partial` (`faulted` if a write faulted).
+    Copied { bytes: usize, faulted: bool },
+}
+
+/// Executes one off-BKL regular-file read batch for a Tier 3 native helper: runs host `pread`
+/// into `chunk`, returning `InlineReady(k)` when the complete read fits in a surviving SHM
+/// `inline_out` capability (zero `process_vm_writev`), or streaming up to `batch_want` bytes via
+/// `vm_write_partial` without contending on the kernel BKL.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pread_native_batch(
+    host_pid: i32,
+    host_fd: RawFd,
+    chunk: &mut [u8],
+    dst_va: u64,
+    base_pos: u64,
+    batch_want: usize,
+    total_len: usize,
+    inline_cap: usize,
+) -> Result<NativeReadBatch, i32> {
+    let first_want = batch_want.min(chunk.len());
+    let k = appine_hal::pread(host_fd, &mut chunk[..first_want], base_pos)?;
+    if k == 0 {
+        return Ok(NativeReadBatch::Eof);
+    }
+    if inline_cap > 0 && k <= inline_cap && (k < first_want || k == total_len) {
+        return Ok(NativeReadBatch::InlineReady(k));
+    }
+    let w = vm_write_partial(host_pid, dst_va, &chunk[..k]);
+    if w < k {
+        return Ok(NativeReadBatch::Copied {
+            bytes: w,
+            faulted: true,
+        });
+    }
+    let mut copied = w;
+    if k < first_want {
+        return Ok(NativeReadBatch::Copied {
+            bytes: copied,
+            faulted: false,
+        });
+    }
+    while copied < batch_want {
+        let want = (batch_want - copied).min(chunk.len());
+        let k = match appine_hal::pread(host_fd, &mut chunk[..want], base_pos + copied as u64) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(_) if copied > 0 => break,
+            Err(e) => return Err(e),
+        };
+        let w = vm_write_partial(host_pid, dst_va.wrapping_add(copied as u64), &chunk[..k]);
+        copied += w;
+        if w < k {
+            return Ok(NativeReadBatch::Copied {
+                bytes: copied,
+                faulted: true,
+            });
+        }
+        if k < want {
+            break;
+        }
+    }
+    Ok(NativeReadBatch::Copied {
+        bytes: copied,
+        faulted: false,
+    })
 }
 
 /// Writes guest memory via `/proc/<host_pid>/mem` (`FOLL_FORCE`), allowing writes to read-only or
@@ -3877,6 +3988,15 @@ impl<'a> SlotRef<'a> {
         }
     }
 
+    /// Returns true if untrusted shared memory advertises any inline input or output capability.
+    #[inline]
+    fn has_inline_io(self) -> bool {
+        let raw_in_cnt = unsafe { std::ptr::addr_of!((*self.ptr).inline_in_cnt).read_volatile() };
+        let raw_cap_cnt =
+            unsafe { std::ptr::addr_of!((*self.ptr).inline_out_cap_cnt).read_volatile() };
+        raw_in_cnt != 0 || raw_cap_cnt != 0
+    }
+
     /// Loads and validates guest-staged inline I/O descriptors and input payload bytes from
     /// untrusted shared memory into host-private `io`, using volatile single-reads to prevent
     /// LLVM reloading/TOCTOU and copying without creating references into shared memory.
@@ -3898,12 +4018,15 @@ impl<'a> SlotRef<'a> {
                 {
                     continue;
                 }
+                io.in_buf.reserve(len);
                 unsafe {
                     let src_base = std::ptr::addr_of!((*self.ptr).inline_in).cast::<u8>();
-                    volatile_copy_from_shm(
+                    volatile_copy_from_shm_raw(
                         src_base.add(off),
-                        &mut io.in_buf[in_used..in_used + len],
+                        io.in_buf.as_mut_ptr().add(in_used),
+                        len,
                     );
+                    io.in_buf.set_len(in_used + len);
                 }
                 io.in_slices[usize::from(io.in_cnt)] =
                     NativeInlineSlice::new(s.va, in_used as u16, s.len);
@@ -3983,6 +4106,37 @@ impl<'a> SlotRef<'a> {
         false
     }
 
+    /// Returns the longest inline output capability advertised in untrusted shared memory
+    /// starting at `va` that is valid for a non-stream regular-file read (matching
+    /// `Cx::surviving_native_inline_out_cap` with `allow_mt_nonstream = true`).
+    fn nonstream_inline_out_cap(self, va: u64, multi_threaded: bool) -> usize {
+        if !is_valid_inline_va(va, 1) {
+            return 0;
+        }
+        let raw_cap_cnt = usize::from(unsafe {
+            std::ptr::addr_of!((*self.ptr).inline_out_cap_cnt).read_volatile()
+        });
+        if raw_cap_cnt == 0 || raw_cap_cnt > NATIVE_INLINE_MAX_SLICES {
+            return 0;
+        }
+        let mut best = 0usize;
+        for i in 0..raw_cap_cnt {
+            let s = unsafe { std::ptr::addr_of!((*self.ptr).inline_out_caps[i]).read_volatile() };
+            if !s.is_valid_out_cap() {
+                continue;
+            }
+            let allowed = if multi_threaded {
+                s.is_stateless_out_cap() || s.is_mt_nonstream_out_cap()
+            } else {
+                true
+            };
+            if allowed {
+                best = best.max(s.remaining_from(va));
+            }
+        }
+        best.min(NATIVE_INLINE_OUT_MAX)
+    }
+
     fn write_inline_out(
         self,
         buf: &[u8],
@@ -4000,14 +4154,18 @@ impl<'a> SlotRef<'a> {
                 std::ptr::addr_of_mut!((*self.ptr).inline_out_slices[i]).write_volatile(s);
             }
             std::ptr::addr_of_mut!((*self.ptr).inline_out_cnt).write_volatile(cnt);
-            std::ptr::addr_of_mut!((*self.ptr).inline_flags).write_volatile(INLINE_FLAG_OUT_VALID);
+            std::ptr::addr_of_mut!((*self.ptr).reply_flags).write(REPLY_FLAG_INLINE_OUT);
         }
     }
 
-    fn clear_inline_out(self) {
+    /// Writes a plain `ACT_RESUME(ret)` reply strictly inside Cache Line 0 (`action`, `ret`,
+    /// `reply_flags = 0`), avoiding dirtying CL1/CL2 (`aux0..aux3`) and CL16 (`inline_*`).
+    #[inline]
+    fn write_resume_reply(self, ret: u64) {
         unsafe {
-            std::ptr::addr_of_mut!((*self.ptr).inline_out_cnt).write_volatile(0);
-            std::ptr::addr_of_mut!((*self.ptr).inline_flags).write_volatile(0);
+            std::ptr::addr_of_mut!((*self.ptr).action).write(ACT_RESUME);
+            std::ptr::addr_of_mut!((*self.ptr).ret).write(ret);
+            std::ptr::addr_of_mut!((*self.ptr).reply_flags).write(0);
         }
     }
 
@@ -4033,11 +4191,11 @@ impl<'a> SlotRef<'a> {
         aux2: u64,
         aux3: u64,
     ) {
-        self.clear_inline_out();
         unsafe {
             std::ptr::addr_of_mut!((*self.ptr).action).write(action);
             std::ptr::addr_of_mut!((*self.ptr).ret).write(ret);
             std::ptr::addr_of_mut!((*self.ptr).aux_u32).write(aux_u32);
+            std::ptr::addr_of_mut!((*self.ptr).reply_flags).write(0);
             std::ptr::addr_of_mut!((*self.ptr).aux0).write(aux0);
             std::ptr::addr_of_mut!((*self.ptr).aux1).write(aux1);
             std::ptr::addr_of_mut!((*self.ptr).aux2).write(aux2);
@@ -4047,11 +4205,16 @@ impl<'a> SlotRef<'a> {
 
     #[inline]
     fn write_inline_resume(self, ret: u64, va: u64, data: &[u8]) {
-        self.write_reply(ACT_RESUME, ret, 0, 0, 0, 0, 0);
         if !data.is_empty() && data.len() <= NATIVE_INLINE_OUT_MAX {
+            unsafe {
+                std::ptr::addr_of_mut!((*self.ptr).action).write(ACT_RESUME);
+                std::ptr::addr_of_mut!((*self.ptr).ret).write(ret);
+            }
             let mut slices = [NativeInlineSlice::default(); NATIVE_INLINE_MAX_SLICES];
             slices[0] = NativeInlineSlice::new(va, 0, data.len() as u16);
             self.write_inline_out(data, &slices, 1);
+        } else {
+            self.write_resume_reply(ret);
         }
     }
 
@@ -5744,7 +5907,7 @@ pub(crate) fn execute_fork(
         } else {
             0
         };
-        slot.write_simple_reply(ACT_FORK_PROC, fork_opts, 0);
+        slot.write_simple_reply(ACT_FORK_PROC, 0, fork_opts);
         wake_guest_slot(slot);
 
         // Wait for parent helper's RPC_FORK_DONE while holding `ctrl_op` so no concurrent thread
@@ -8162,17 +8325,20 @@ fn reply_cpu_state(
             };
             slot.write_simple_reply(act, 0, 0);
         }
-    } else {
-        slot.write_simple_reply(ACT_RESUME, cur.x[0], 0);
-        if let Some(io) = inline_out
-            && io.out_cnt > 0
-        {
-            slot.write_inline_out(
-                &io.out_buf[..usize::from(io.out_used)],
-                &io.out_slices,
-                io.out_cnt,
-            );
+    } else if let Some(io) = inline_out
+        && io.out_cnt > 0
+    {
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).action).write(ACT_RESUME);
+            std::ptr::addr_of_mut!((*slot.ptr).ret).write(cur.x[0]);
         }
+        slot.write_inline_out(
+            &io.out_buf[..usize::from(io.out_used)],
+            &io.out_slices,
+            io.out_cnt,
+        );
+    } else {
+        slot.write_resume_reply(cur.x[0]);
     }
     wake_guest_slot(slot);
 }
@@ -8750,14 +8916,14 @@ fn is_inline_path_syscall(nr: u64) -> bool {
     matches!(nr, 48 | 56 | 78 | 79 | 291 | 439)
 }
 
-/// Syscalls eligible for the BKL-free inline fast path (`faccessat`, `read`, `write`,
-/// `readlinkat`, `newfstatat`, `fstat`, `statx`, `faccessat2`, `writev`, `ppoll`,
-/// `getpeername`, `recvfrom`).
+/// Syscalls eligible for the BKL-free inline fast path (`fcntl`, `faccessat`, `read`, `write`,
+/// `writev`, `pread64`, `ppoll`, `readlinkat`, `newfstatat`, `fstat`, `getpeername`, `recvfrom`,
+/// `statx`, `faccessat2`).
 #[inline]
 fn is_fast_inline_syscall(nr: u64) -> bool {
     matches!(
         nr,
-        48 | 63 | 64 | 66 | 73 | 78 | 79 | 80 | 205 | 207 | 291 | 439
+        25 | 48 | 63 | 64 | 66 | 67 | 73 | 78 | 79 | 80 | 205 | 207 | 291 | 439
     )
 }
 
@@ -8787,7 +8953,7 @@ fn handle_release_hold_rpc(
                 .native_release_ovl_hold(hold_id);
         }
     }
-    slot.write_simple_reply(ACT_RESUME, 0, 0);
+    slot.write_resume_reply(0);
     wake_guest_slot(slot);
 }
 
@@ -8866,7 +9032,7 @@ fn try_fast_native_tty_write_rpc(
         fast.native_tty_write(shared, task, fd, data)
     }) {
         Some(Some(n)) => {
-            slot.write_simple_reply(ACT_RESUME, n as u64, 0);
+            slot.write_resume_reply(n as u64);
             wake_guest_slot(slot);
             FastNativeRpc::Handled
         }
@@ -8932,7 +9098,7 @@ fn try_fast_native_tty_writev_rpc_io(
         fast.native_tty_write(shared, task, fd, data)
     }) {
         Some(Some(n)) => {
-            slot.write_simple_reply(ACT_RESUME, n as u64, 0);
+            slot.write_resume_reply(n as u64);
             wake_guest_slot(slot);
             FastNativeRpc::Handled
         }
@@ -8996,7 +9162,7 @@ fn try_fast_native_ppoll_rpc_io(
     }) {
         Some(Some((n, out_tmo))) => {
             match (out_tmo, byte_len) {
-                (None, 0) => slot.write_simple_reply(ACT_RESUME, n, 0),
+                (None, 0) => slot.write_resume_reply(n),
                 (None, _) => {
                     // SAFETY: `out_uninit[16..16 + byte_len]` was initialized when `byte_len > 0`.
                     let poll_data = unsafe {
@@ -9026,7 +9192,10 @@ fn try_fast_native_ppoll_rpc_io(
                     } else {
                         1
                     };
-                    slot.write_reply(ACT_RESUME, n, 0, 0, 0, 0, 0);
+                    unsafe {
+                        std::ptr::addr_of_mut!((*slot.ptr).action).write(ACT_RESUME);
+                        std::ptr::addr_of_mut!((*slot.ptr).ret).write(n);
+                    }
                     slot.write_inline_out(combined, &slices, cnt);
                 }
             }
@@ -9035,6 +9204,148 @@ fn try_fast_native_ppoll_rpc_io(
         }
         Some(None) => FastNativeRpc::Fallback,
         None => FastNativeRpc::Exit(handle_fast_native_rpc_panic(shared, task, slot, 73)),
+    }
+}
+
+struct FastRoPosGuard<'a> {
+    pos: &'a crate::fd::FastRoPos,
+    next_pos: u64,
+}
+
+impl Drop for FastRoPosGuard<'_> {
+    fn drop(&mut self) {
+        self.pos.unlock_fast(self.next_pos);
+    }
+}
+
+/// BKL-free read-only regular-file `read` (63) and `pread64` (67) over cached clean store
+/// `Arc<File>` descriptors. Keeps small reads covered by a surviving inline-output capability
+/// on SHM `inline_out` (zero `process_vm_writev`), and fuses larger reads via off-BKL `pread` +
+/// `vm_write_partial` without contending on the kernel BKL.
+#[inline(never)]
+fn try_fast_native_ro_reg_read_rpc(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    proc: &NativeProc,
+    fast: &crate::syscall::fast::Fast,
+    slot: SlotRef<'_>,
+    nr: u64,
+    args: &[u64; 6],
+) -> FastNativeRpc {
+    const MAX_COPY: usize = 0x7fff_f000;
+    enum ReadOut {
+        Fallback,
+        InlineWritten,
+        Reply(u64),
+    }
+
+    let fd = args[0] as i32;
+    let buf_va = args[1];
+    let len = args[2] as usize;
+    let is_pread = nr == 67;
+    if is_pread && (args[3] as i64) < 0 {
+        return FastNativeRpc::Fallback;
+    }
+    let Some(io) = fast.native_ro_reg_io(shared, task, fd) else {
+        return FastNativeRpc::Fallback;
+    };
+    if len == 0 {
+        slot.write_resume_reply(0);
+        wake_guest_slot(slot);
+        return FastNativeRpc::Handled;
+    }
+
+    match crate::bug::catch(|| -> ReadOut {
+        let mut pos_guard = if is_pread {
+            None
+        } else {
+            let Some(cur_pos) = io.pos.try_lock_fast() else {
+                return ReadOut::Fallback;
+            };
+            Some(FastRoPosGuard {
+                pos: &io.pos,
+                next_pos: cur_pos,
+            })
+        };
+        let base_pos = if is_pread {
+            args[3]
+        } else {
+            pos_guard.as_ref().unwrap().next_pos
+        };
+        if base_pos.saturating_add(len as u64) > i64::MAX as u64 {
+            return ReadOut::Fallback;
+        }
+        let want_total = len.min(MAX_COPY);
+        let inline_cap = slot.nonstream_inline_out_cap(buf_va, proc.is_multithreaded());
+        let mut chunk = crate::syscall::IoScratch::take(want_total.min(crate::syscall::IO_CHUNK));
+        let Ok(batch) = pread_native_batch(
+            proc.host_pid(),
+            io.file.as_raw_fd(),
+            &mut chunk,
+            buf_va,
+            base_pos,
+            want_total,
+            want_total,
+            inline_cap,
+        ) else {
+            return ReadOut::Fallback;
+        };
+        match batch {
+            NativeReadBatch::Eof => ReadOut::Reply(0),
+            NativeReadBatch::InlineReady(k) => {
+                if let Some(g) = pos_guard.as_mut() {
+                    g.next_pos = base_pos + k as u64;
+                }
+                drop(pos_guard);
+                slot.write_inline_resume(k as u64, buf_va, &chunk[..k]);
+                ReadOut::InlineWritten
+            }
+            NativeReadBatch::Copied {
+                bytes: 0,
+                faulted: true,
+            } => ReadOut::Reply(Errno::EFAULT.to_syscall_return()),
+            NativeReadBatch::Copied { bytes, .. } => {
+                if let Some(g) = pos_guard.as_mut() {
+                    g.next_pos = base_pos + bytes as u64;
+                }
+                ReadOut::Reply(bytes as u64)
+            }
+        }
+    }) {
+        Some(ReadOut::InlineWritten) => {
+            wake_guest_slot(slot);
+            FastNativeRpc::Handled
+        }
+        Some(ReadOut::Reply(ret)) => {
+            slot.write_resume_reply(ret);
+            wake_guest_slot(slot);
+            FastNativeRpc::Handled
+        }
+        Some(ReadOut::Fallback) => FastNativeRpc::Fallback,
+        None => FastNativeRpc::Exit(handle_fast_native_rpc_panic(shared, task, slot, nr)),
+    }
+}
+
+#[inline(never)]
+fn try_fast_native_fcntl_rpc(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    fast: &crate::syscall::fast::Fast,
+    slot: SlotRef<'_>,
+    args: &[u64; 6],
+) -> FastNativeRpc {
+    match crate::bug::catch(|| fast.native_fcntl(shared, task, args[0] as i32, args[1] as u32)) {
+        Some(Some(res)) => {
+            let ret = match res {
+                Ok(v) => v,
+                Err(e) => e.to_syscall_return(),
+            };
+            slot.write_resume_reply(ret);
+            wake_guest_slot(slot);
+            FastNativeRpc::Handled
+        }
+        Some(None) => FastNativeRpc::Fallback,
+        None => FastNativeRpc::Exit(handle_fast_native_rpc_panic(shared, task, slot, 25)),
     }
 }
 
@@ -9063,7 +9374,7 @@ fn try_fast_native_net_rpc(
                 Ok(v) => v,
                 Err(e) => e.to_syscall_return(),
             };
-            slot.write_simple_reply(ACT_RESUME, ret, 0);
+            slot.write_resume_reply(ret);
             wake_guest_slot(slot);
             FastNativeRpc::Handled
         }
@@ -9099,7 +9410,7 @@ fn try_fast_native_pipe_rpc_io(
     }) {
         Some(Some(n)) => {
             if write {
-                slot.write_simple_reply(ACT_RESUME, n as u64, 0);
+                slot.write_resume_reply(n as u64);
             } else {
                 // SAFETY: `native_pipe_read` initialized `scratch[..n]`.
                 let data = unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), n) };
@@ -9139,7 +9450,7 @@ fn try_fast_native_rpc(
                     slot.write_inline_resume(ret, va, &out_buf[..len]);
                 }
                 _ => {
-                    slot.write_simple_reply(ACT_RESUME, ret, 0);
+                    slot.write_resume_reply(ret);
                 }
             }
             wake_guest_slot(slot);
@@ -9245,8 +9556,18 @@ pub(crate) fn run_loop(
 
             if op == RPC_SYSCALL && is_fast_inline_syscall(nr) && !task.sync.native_kick_pending() {
                 let rpc = match nr {
-                    63 | 64 => try_fast_native_pipe_rpc(shared, task, fast, slot, nr, &args),
+                    25 => try_fast_native_fcntl_rpc(shared, task, fast, slot, &args),
+                    63 => match try_fast_native_pipe_rpc(shared, task, fast, slot, nr, &args) {
+                        FastNativeRpc::Fallback => try_fast_native_ro_reg_read_rpc(
+                            shared, task, &proc, fast, slot, nr, &args,
+                        ),
+                        other => other,
+                    },
+                    64 => try_fast_native_pipe_rpc(shared, task, fast, slot, nr, &args),
                     66 => try_fast_native_tty_writev_rpc(shared, task, fast, slot, &args),
+                    67 => {
+                        try_fast_native_ro_reg_read_rpc(shared, task, &proc, fast, slot, nr, &args)
+                    }
                     73 => try_fast_native_ppoll_rpc(shared, task, fast, slot, &args),
                     205 | 207 => try_fast_native_net_rpc(shared, task, fast, slot, nr, &args),
                     _ => {
@@ -9362,12 +9683,20 @@ pub(crate) fn run_loop(
                         *cx.task.native_last_stat_out.borrow_mut() = None;
                         cx.task.native_last_stat_ovl_mnt.set(None);
                         {
+                            let slot = proc.shm.slot(slot_idx);
                             let mut slot_io = cx.task.native_inline_io.borrow_mut();
-                            let io =
-                                slot_io.get_or_insert_with(|| Box::new(NativeInlineIo::default()));
-                            proc.shm.slot(slot_idx).load_inline_io(io);
+                            if slot.has_inline_io() {
+                                let io = slot_io
+                                    .get_or_insert_with(|| Box::new(NativeInlineIo::default()));
+                                slot.load_inline_io(io);
+                                cx.task.native_inline_active.set(true);
+                            } else {
+                                if let Some(io) = slot_io.as_deref_mut() {
+                                    io.clear_all();
+                                }
+                                cx.task.native_inline_active.set(false);
+                            }
                         }
-                        cx.task.native_inline_active.set(true);
                         let f = syscall::dispatch(&mut cx, cpu);
                         *cx.task.native_inline_path.borrow_mut() = None;
                         let stat_out = cx.task.native_last_stat_out.borrow_mut().take();
@@ -13133,9 +13462,9 @@ VmFlags: rd wr mr mw me ac\n";
 
     #[test]
     fn native_slot_inline_path_out_roundtrip_and_version_check() {
-        assert_eq!(NATIVE_SHM_VERSION, 3);
+        assert_eq!(NATIVE_SHM_VERSION, 4);
         let shm = ShmMapping::create().expect("create shm");
-        assert_eq!(shm.hdr().version, 3);
+        assert_eq!(shm.hdr().version, 4);
         let slot = shm.slot(0);
 
         // Initially no inline path flag is set.
@@ -13162,15 +13491,15 @@ VmFlags: rd wr mr mw me ac\n";
         }
         assert!(slot.read_inline_path().is_none());
 
-        // write_inline_resume publishes INLINE_FLAG_OUT_VALID, 1 slice (va, off=0, len), and bytes.
+        // write_inline_resume publishes REPLY_FLAG_INLINE_OUT in CL0, 1 slice, and payload bytes.
         let payload = [0x5Au8; 128];
         slot.write_inline_resume(0, 0x2000_0000, &payload);
         unsafe {
             assert_eq!(std::ptr::addr_of!((*slot.ptr).action).read(), ACT_RESUME);
             assert_eq!(std::ptr::addr_of!((*slot.ptr).ret).read(), 0);
             assert_eq!(
-                std::ptr::addr_of!((*slot.ptr).inline_flags).read(),
-                INLINE_FLAG_OUT_VALID
+                std::ptr::addr_of!((*slot.ptr).reply_flags).read(),
+                REPLY_FLAG_INLINE_OUT
             );
             assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_out_cnt).read(), 1);
             assert_eq!(
@@ -13183,12 +13512,11 @@ VmFlags: rd wr mr mw me ac\n";
             assert_eq!(got, payload);
         }
 
-        // Any subsequent write_reply / write_simple_reply clears inline_flags and inline_out_cnt.
-        slot.write_simple_reply(ACT_RESUME, 42, 0);
+        // write_resume_reply / write_simple_reply clears CL0 reply_flags cleanly.
+        slot.write_resume_reply(42);
         unsafe {
             assert_eq!(std::ptr::addr_of!((*slot.ptr).ret).read(), 42);
-            assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_flags).read(), 0);
-            assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_out_cnt).read(), 0);
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).reply_flags).read(), 0);
         }
     }
 
@@ -13198,42 +13526,50 @@ VmFlags: rd wr mr mw me ac\n";
         let base_in = 0x10_0000u64;
         let base_out = 0x20_0000u64;
 
-        // Input boundary sizes: 0, 1, 4095, 4096 (exact fit) vs 4097 (overflow fallback).
-        let pattern: Vec<u8> = (0..=4096usize).map(|i| (i * 31 + 7) as u8).collect();
-        io.in_buf[..4096].copy_from_slice(&pattern[..4096]);
-        io.in_slices[0] = NativeInlineSlice::new(base_in, 0, 4096);
+        // Input boundary sizes: 0, 1, NATIVE_INLINE_IN_MAX - 1, NATIVE_INLINE_IN_MAX (exact fit)
+        // vs +1 (overflow fallback).
+        let in_pattern: Vec<u8> = (0..=NATIVE_INLINE_IN_MAX)
+            .map(|i| (i * 31 + 7) as u8)
+            .collect();
+        io.in_buf
+            .extend_from_slice(&in_pattern[..NATIVE_INLINE_IN_MAX]);
+        io.in_slices[0] = NativeInlineSlice::new(base_in, 0, NATIVE_INLINE_IN_MAX as u16);
         io.in_cnt = 1;
 
         assert!(!io.try_read(base_in, &mut []));
         let mut b1 = [0u8; 1];
         assert!(io.try_read(base_in, &mut b1));
-        assert_eq!(b1[0], pattern[0]);
-        let mut b4095 = vec![0u8; 4095];
-        assert!(io.try_read(base_in + 1, &mut b4095));
-        assert_eq!(&b4095[..], &pattern[1..4096]);
-        let mut b4096 = vec![0u8; 4096];
-        assert!(io.try_read(base_in, &mut b4096));
-        assert_eq!(&b4096[..], &pattern[..4096]);
-        let mut b4097 = vec![0u8; 4097];
-        assert!(!io.try_read(base_in, &mut b4097));
+        assert_eq!(b1[0], in_pattern[0]);
+        let mut b_minus1 = vec![0u8; NATIVE_INLINE_IN_MAX - 1];
+        assert!(io.try_read(base_in + 1, &mut b_minus1));
+        assert_eq!(&b_minus1[..], &in_pattern[1..NATIVE_INLINE_IN_MAX]);
+        let mut b_exact = vec![0u8; NATIVE_INLINE_IN_MAX];
+        assert!(io.try_read(base_in, &mut b_exact));
+        assert_eq!(&b_exact[..], &in_pattern[..NATIVE_INLINE_IN_MAX]);
+        let mut b_over = vec![0u8; NATIVE_INLINE_IN_MAX + 1];
+        assert!(!io.try_read(base_in, &mut b_over));
 
-        // Output staging boundary sizes: 0, 1, 4095, 4096 (exact fit) vs 4097 (fallback).
-        io.out_caps[0] = NativeInlineSlice::cap(base_out, 4096);
+        // Output staging boundary sizes: 0, 1, NATIVE_INLINE_OUT_MAX - 1, NATIVE_INLINE_OUT_MAX
+        // (exact fit) vs +1 (fallback).
+        let out_pattern: Vec<u8> = (0..=NATIVE_INLINE_OUT_MAX)
+            .map(|i| (i * 17 + 3) as u8)
+            .collect();
+        io.out_caps[0] = NativeInlineSlice::cap(base_out, NATIVE_INLINE_OUT_MAX as u16);
         io.out_cap_cnt = 1;
 
         assert!(!io.try_stage_write(base_out, &[]));
         // Any write attempt invalidates cached inputs.
         assert_eq!(io.in_cnt, 0);
-        assert!(io.try_stage_write(base_out, &pattern[..1]));
-        assert!(io.try_stage_write(base_out + 1, &pattern[1..4096]));
-        // Contiguous writes coalesce into 1 slice totaling 4096 B.
+        assert!(io.try_stage_write(base_out, &out_pattern[..1]));
+        assert!(io.try_stage_write(base_out + 1, &out_pattern[1..NATIVE_INLINE_OUT_MAX]));
+        // Contiguous writes coalesce into 1 slice totaling NATIVE_INLINE_OUT_MAX.
         assert_eq!(io.out_cnt, 1);
-        assert_eq!(io.out_used, 4096);
+        assert_eq!(usize::from(io.out_used), NATIVE_INLINE_OUT_MAX);
         assert_eq!(io.out_slices[0].va, base_out);
         assert_eq!(io.out_slices[0].off, 0);
-        assert_eq!(io.out_slices[0].len, 4096);
-        assert_eq!(&io.out_buf[..4096], &pattern[..4096]);
-        // Byte 4097 exceeds capacity -> rejects cleanly so caller flushes & falls back.
+        assert_eq!(usize::from(io.out_slices[0].len), NATIVE_INLINE_OUT_MAX);
+        assert_eq!(&io.out_buf[..], &out_pattern[..NATIVE_INLINE_OUT_MAX]);
+        // One extra byte exceeds capacity -> rejects cleanly so caller flushes & falls back.
         assert!(!io.try_stage_write(base_out, &[0xaa]));
 
         // > 4 non-contiguous slices within covered caps: first 4 stage, 5th triggers fallback.
@@ -13269,9 +13605,9 @@ VmFlags: rd wr mr mw me ac\n";
         // 2. Mixed malicious input slices: zero-len, OOB offset+len, u16 overflow, VA below min,
         //    VA at/above GUEST_VA_LIMIT, and VA straddling GUEST_VA_LIMIT -> all skipped.
         let bad_in = [
-            NativeInlineSlice::new(0x10_0000, 0, 0),     // zero length
-            NativeInlineSlice::new(0x10_0000, 4090, 10), // off + len = 4100 > 4096
-            NativeInlineSlice::new(0x10_0000, u16::MAX, 16), // off + len > 4096
+            NativeInlineSlice::new(0x10_0000, 0, 0), // zero length
+            NativeInlineSlice::new(0x10_0000, (NATIVE_INLINE_IN_MAX - 6) as u16, 10), // off + len > NATIVE_INLINE_IN_MAX
+            NativeInlineSlice::new(0x10_0000, u16::MAX, 16), // off + len > NATIVE_INLINE_IN_MAX
             NativeInlineSlice::new(GUEST_VA_LIMIT - 4, 0, 8), // straddles GUEST_VA_LIMIT
         ];
         unsafe {
@@ -13280,7 +13616,7 @@ VmFlags: rd wr mr mw me ac\n";
             std::ptr::addr_of_mut!((*slot.ptr).inline_out_cap_cnt).write(4);
             std::ptr::addr_of_mut!((*slot.ptr).inline_out_caps).write([
                 NativeInlineSlice::cap(GUEST_VA_MIN - 1, 8),
-                NativeInlineSlice::cap(0x10_0000, 4097), // > NATIVE_INLINE_OUT_MAX
+                NativeInlineSlice::cap(0x10_0000, (NATIVE_INLINE_OUT_MAX + 1) as u16),
                 NativeInlineSlice::cap(GUEST_VA_LIMIT, 16),
                 NativeInlineSlice::cap(0x10_0000, 0),
             ]);
@@ -13289,15 +13625,16 @@ VmFlags: rd wr mr mw me ac\n";
         assert_eq!(io.in_cnt, 0);
         assert_eq!(io.out_cap_cnt, 0);
 
-        // 3. Overlapping SHM slices whose combined length exceeds 4096 B: first 2 fit (4096 B),
-        //    3rd and 4th are cleanly skipped without overflowing host `in_buf`.
+        // 3. Overlapping SHM slices whose combined length exceeds NATIVE_INLINE_IN_MAX: first 2
+        //    fit exactly (8192 + 8192 = 16384 B), 3rd and 4th are cleanly skipped without OOB.
+        let half_in = (NATIVE_INLINE_IN_MAX / 2) as u16;
         unsafe {
             let in_base = std::ptr::addr_of_mut!((*slot.ptr).inline_in).cast::<u8>();
-            std::ptr::write_bytes(in_base, 0x5a, 2048);
+            std::ptr::write_bytes(in_base, 0x5a, usize::from(half_in));
             std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write(4);
             std::ptr::addr_of_mut!((*slot.ptr).inline_in_slices).write([
-                NativeInlineSlice::new(0x10_0000, 0, 2048),
-                NativeInlineSlice::new(0x20_0000, 0, 2048),
+                NativeInlineSlice::new(0x10_0000, 0, half_in),
+                NativeInlineSlice::new(0x20_0000, 0, half_in),
                 NativeInlineSlice::new(0x30_0000, 0, 1),
                 NativeInlineSlice::new(0x40_0000, 0, 16),
             ]);
@@ -13309,14 +13646,14 @@ VmFlags: rd wr mr mw me ac\n";
         // 4. Anti-TOCTOU: mutating SHM payload AFTER `load_inline_io` must not affect `try_read`.
         unsafe {
             let in_base = std::ptr::addr_of_mut!((*slot.ptr).inline_in).cast::<u8>();
-            std::ptr::write_bytes(in_base, 0xee, 2048);
+            std::ptr::write_bytes(in_base, 0xee, usize::from(half_in));
         }
         let mut check = [0u8; 16];
         assert!(io.try_read(0x10_0000, &mut check));
         assert_eq!(check, [0x5a; 16]);
         assert!(!io.try_read(0x30_0000, &mut check[..1]));
 
-        // 5. `write_inline_out` sets INLINE_FLAG_OUT_VALID + payload; `write_simple_reply` clears it.
+        // 5. `write_inline_out` sets CL0 REPLY_FLAG_INLINE_OUT + payload; `write_simple_reply` clears it.
         let slices = [
             NativeInlineSlice::new(0x50_0000, 0, 11),
             NativeInlineSlice::default(),
@@ -13326,8 +13663,8 @@ VmFlags: rd wr mr mw me ac\n";
         slot.write_inline_out(b"hello-world", &slices, 1);
         unsafe {
             assert_eq!(
-                std::ptr::addr_of!((*slot.ptr).inline_flags).read(),
-                INLINE_FLAG_OUT_VALID
+                std::ptr::addr_of!((*slot.ptr).reply_flags).read(),
+                REPLY_FLAG_INLINE_OUT
             );
             assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_out_cnt).read(), 1);
             assert_eq!(
@@ -13341,8 +13678,7 @@ VmFlags: rd wr mr mw me ac\n";
         }
         slot.write_simple_reply(ACT_DELIVER_SIG, 0, 0);
         unsafe {
-            assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_flags).read(), 0);
-            assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_out_cnt).read(), 0);
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).reply_flags).read(), 0);
         }
     }
 
@@ -13503,8 +13839,8 @@ VmFlags: rd wr mr mw me ac\n";
             assert_eq!(std::ptr::addr_of!((*slot.ptr).action).read(), ACT_RESUME);
             assert_eq!(std::ptr::addr_of!((*slot.ptr).ret).read(), PIPE_BUF as u64);
             assert_eq!(
-                std::ptr::addr_of!((*slot.ptr).inline_flags).read(),
-                INLINE_FLAG_OUT_VALID
+                std::ptr::addr_of!((*slot.ptr).reply_flags).read(),
+                REPLY_FLAG_INLINE_OUT
             );
             assert_eq!(std::ptr::addr_of!((*slot.ptr).inline_out_cnt).read(), 1);
             assert_eq!(
@@ -13667,9 +14003,10 @@ VmFlags: rd wr mr mw me ac\n";
     }
 
     fn stage_in_slices(io: &mut NativeInlineIo, items: &[(u64, &[u8])]) {
+        io.in_buf.clear();
         let mut off = 0usize;
         for (i, &(va, bytes)) in items.iter().enumerate() {
-            io.in_buf[off..off + bytes.len()].copy_from_slice(bytes);
+            io.in_buf.extend_from_slice(bytes);
             io.in_slices[i] = NativeInlineSlice::new(va, off as u16, bytes.len() as u16);
             off += bytes.len();
         }
@@ -14200,8 +14537,7 @@ VmFlags: rd wr mr mw me ac\n";
                 std::ptr::write_bytes(ptr.cast::<u8>(), 0xaa, 16);
             }
             let mut vm_io = NativeInlineIo::default();
-            vm_io.out_buf[0..4].copy_from_slice(b"FAIL");
-            vm_io.out_buf[4..8].copy_from_slice(b"LATE");
+            vm_io.out_buf.extend_from_slice(b"FAILLATE");
             vm_io.out_slices[0] = NativeInlineSlice::new(GUEST_VA_LIMIT, 0, 4); // guaranteed EFAULT
             vm_io.out_slices[1] = NativeInlineSlice::new(good_va, 4, 4);
             vm_io.out_cnt = 2;
@@ -15364,5 +15700,142 @@ SwapPss:            2048 kB\n";
             crate::unix::released_one(&mut k, closed);
             fast.refresh(&shared, &task, &state);
         }
+    }
+
+    #[test]
+    fn route_a_vm_write_partial_nonstream_cap_and_fast_fcntl() {
+        // 1. vm_write_partial against self: valid slice, partial RW->PROT_NONE page boundary, bad VA.
+        let page = host_page_size() as usize;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        assert_eq!(
+            unsafe { libc::mprotect(ptr.cast::<u8>().add(page).cast(), page, libc::PROT_NONE) },
+            0
+        );
+        let pid = std::process::id() as i32;
+        let payload = vec![0x5au8; page + 128];
+        if (ptr as u64) + (page as u64) * 2 <= GUEST_VA_LIMIT {
+            assert_eq!(
+                vm_write_partial(pid, ptr as u64, &payload[..256]),
+                256,
+                "valid RW write must copy full length"
+            );
+            assert_eq!(
+                vm_write_partial(pid, (ptr as u64) + (page as u64) - 64, &payload[..128]),
+                64,
+                "straddling RW->PROT_NONE must return exact readable prefix"
+            );
+            assert_eq!(
+                vm_write_partial(pid, (ptr as u64) + (page as u64), &payload[..64]),
+                0,
+                "PROT_NONE page must write 0 bytes"
+            );
+        }
+        assert_eq!(vm_write_partial(pid, GUEST_VA_LIMIT, &payload[..16]), 0);
+        unsafe { libc::munmap(ptr, page * 2) };
+
+        // 2. SlotRef::nonstream_inline_out_cap honors ST vs MT capability rules and 32 KiB cap.
+        let shm = ShmMapping::create().unwrap();
+        let slot = shm.slot(0);
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_out_cap_cnt).write(3);
+            std::ptr::addr_of_mut!((*slot.ptr).inline_out_caps).write([
+                NativeInlineSlice::cap_with_flags(
+                    0x10_0000,
+                    NATIVE_INLINE_OUT_MAX as u16,
+                    INLINE_OUT_CAP_PROBED,
+                ),
+                NativeInlineSlice::cap_with_flags(0x20_0000, 4096, INLINE_OUT_CAP_STATELESS),
+                NativeInlineSlice::cap_with_flags(0x30_0000, 16384, INLINE_OUT_CAP_MT_NONSTREAM),
+                NativeInlineSlice::default(),
+            ]);
+        }
+        assert_eq!(
+            slot.nonstream_inline_out_cap(0x10_0000, false),
+            NATIVE_INLINE_OUT_MAX
+        );
+        assert_eq!(slot.nonstream_inline_out_cap(0x10_0000, true), 0);
+        assert_eq!(slot.nonstream_inline_out_cap(0x20_0000, true), 4096);
+        assert_eq!(slot.nonstream_inline_out_cap(0x30_0000, true), 16384);
+        assert_eq!(slot.nonstream_inline_out_cap(0x30_1000, true), 12288);
+
+        // 3. BKL-free fcntl(F_GETFD / F_GETFL) via try_fast_native_fcntl_rpc + epoch invalidation.
+        let mut k = crate::kernel::Kernel::new(Tier::Native);
+        let (proc_info, _, _) = crate::pseudo::tests::add_task(&mut k, 31, 0, true, b"");
+        let task = k.tasks[&proc_info.pid].clone();
+        task.native_exec.set(true);
+        let shared = Arc::new(Shared::new(k));
+        let (mut fast, fd) = {
+            let _k = shared.lock();
+            let state = task.state.borrow();
+            let open = crate::fd::OpenFile::new(
+                crate::fd::FileKind::Host(0),
+                crate::fd::oflags::O_RDONLY | crate::fd::oflags::O_NONBLOCK,
+            );
+            let fd = state.fds.borrow_mut().install(open, true, 0..1024).unwrap();
+            let fast = crate::syscall::fast::Fast::new(&shared, &task, &state);
+            (fast, fd)
+        };
+        // F_GETFD -> 1 (FD_CLOEXEC), CL0 reply_flags == 0.
+        assert!(matches!(
+            try_fast_native_fcntl_rpc(&shared, &task, &fast, slot, &[fd as u64, 1, 0, 0, 0, 0]),
+            FastNativeRpc::Handled
+        ));
+        unsafe {
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).ret).read(), 1);
+            assert_eq!(std::ptr::addr_of!((*slot.ptr).reply_flags).read(), 0);
+        }
+        // F_GETFL -> O_RDONLY | O_NONBLOCK.
+        assert!(matches!(
+            try_fast_native_fcntl_rpc(&shared, &task, &fast, slot, &[fd as u64, 3, 0, 0, 0, 0]),
+            FastNativeRpc::Handled
+        ));
+        assert_eq!(
+            unsafe { std::ptr::addr_of!((*slot.ptr).ret).read() },
+            u64::from(crate::fd::oflags::O_RDONLY | crate::fd::oflags::O_NONBLOCK)
+        );
+        // Unsupported fcntl cmd (F_DUPFD = 0) falls back to BKL.
+        assert!(matches!(
+            try_fast_native_fcntl_rpc(&shared, &task, &fast, slot, &[fd as u64, 0, 0, 0, 0, 0]),
+            FastNativeRpc::Fallback
+        ));
+        // Bumping open_fl_epoch invalidates F_GETFL while leaving F_GETFD valid until refresh.
+        {
+            let k = shared.lock();
+            k.open_fl_changed();
+        }
+        assert!(matches!(
+            try_fast_native_fcntl_rpc(&shared, &task, &fast, slot, &[fd as u64, 3, 0, 0, 0, 0]),
+            FastNativeRpc::Fallback
+        ));
+        assert!(matches!(
+            try_fast_native_fcntl_rpc(&shared, &task, &fast, slot, &[fd as u64, 1, 0, 0, 0, 0]),
+            FastNativeRpc::Handled
+        ));
+        // Flipping cloexec invalidates both until fast.refresh, then reflects updated value.
+        {
+            let _k = shared.lock();
+            let state = task.state.borrow();
+            state.fds.borrow_mut().set_cloexec(fd, false).unwrap();
+            assert!(matches!(
+                try_fast_native_fcntl_rpc(&shared, &task, &fast, slot, &[fd as u64, 1, 0, 0, 0, 0]),
+                FastNativeRpc::Fallback
+            ));
+            fast.refresh(&shared, &task, &state);
+        }
+        assert!(matches!(
+            try_fast_native_fcntl_rpc(&shared, &task, &fast, slot, &[fd as u64, 1, 0, 0, 0, 0]),
+            FastNativeRpc::Handled
+        ));
+        assert_eq!(unsafe { std::ptr::addr_of!((*slot.ptr).ret).read() }, 0);
     }
 }

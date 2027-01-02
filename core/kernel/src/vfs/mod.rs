@@ -1055,6 +1055,8 @@ impl Mounts {
             usable: root_flags.is_some_and(|f| f & ms::NOSYMFOLLOW == 0),
             root_readonly: root_flags.is_some_and(|f| f & ms::RDONLY != 0) || sb_readonly,
             root_noexec: root_flags.is_some_and(|f| f & ms::NOEXEC != 0),
+            root_noatime: root_flags.is_some_and(|f| f & ms::NOATIME != 0),
+            root_relatime: root_flags.is_some_and(|f| f & ms::RELATIME != 0),
         }
     }
 }
@@ -1640,6 +1642,10 @@ pub(crate) struct Cached {
     root_readonly: bool,
     /// `ROOT_MOUNT` has `MS_NOEXEC`.
     root_noexec: bool,
+    /// `ROOT_MOUNT` has `MS_NOATIME`.
+    root_noatime: bool,
+    /// `ROOT_MOUNT` has `MS_RELATIME`.
+    root_relatime: bool,
 }
 
 impl Cached {
@@ -1668,6 +1674,28 @@ impl Cached {
             }
             Err(e) => Some(Err(e)),
         }
+    }
+
+    /// True when reading regular inode `ino` on `ROOT_MOUNT` can run BKL-free: the store is
+    /// sole-user (no peer connection or host writer that could replace the backing object) and
+    /// no guest `atime` update is due (`O_NOATIME`, `MS_RDONLY`, `MS_NOATIME`, inode `NOATIME`,
+    /// or fresh `MS_RELATIME`).
+    pub(crate) fn atime_is_fresh(&self, ino: Ino, open_noatime: bool) -> bool {
+        let Some(r) = self.meta.reader() else {
+            return false;
+        };
+        if !r.is_sole_user() {
+            return false;
+        }
+        if open_noatime || self.root_readonly || self.root_noatime {
+            return true;
+        }
+        if r.attrs(ino)
+            .is_some_and(|st| st.flags & store::inode_flags::NOATIME != 0)
+        {
+            return true;
+        }
+        self.root_relatime && r.relatime_is_fresh(ino)
     }
 
     /// Reads cached metadata for a live, already-open regular inode in `ROOT_MOUNT` without the
@@ -2241,9 +2269,10 @@ impl Vfs {
         self.executables.forget(ino);
     }
 
-    /// Drops the recorded program files (when host memory is tight).
+    /// Drops the recorded program files and cached read-only backing FDs (when memory is tight).
     pub(crate) fn trim(&self) {
         self.executables.clear();
+        self.store.clear_ro_file_cache();
     }
 
     /// The underlying inode store.

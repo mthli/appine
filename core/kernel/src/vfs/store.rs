@@ -647,6 +647,83 @@ pub struct Store {
     dirty_objects: RefCell<HashSet<Ino>>,
     /// Set once `dirty_objects` reaches [`Cache::MAX_ENTRIES`] so the set stays bounded.
     dirty_all: Cell<bool>,
+    /// Bounded LRU cache of shared read-only host object `Arc<File>` handles for clean, unheld,
+    /// sole-user persistent regular files (`clamp(fd_limit / 16, 16, 128)` entries).
+    ro_files: RefCell<RoFileCache>,
+}
+
+/// Bounded LRU cache of clean read-only host object descriptors keyed by guest inode.
+struct RoFileCache {
+    cap: usize,
+    tick: u64,
+    entries: HashMap<Ino, (Ino, Arc<File>, u64)>,
+}
+
+impl RoFileCache {
+    fn new() -> Self {
+        let cap = (appine_hal::fd_limit() / 16).clamp(16, 128) as usize;
+        Self {
+            cap,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, ino: Ino, object: Ino) -> Option<Arc<File>> {
+        let entry = self.entries.get_mut(&ino)?;
+        if entry.0 != object {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.2 = self.tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, ino: Ino, object: Ino, file: Arc<File>) {
+        if self.cap == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&ino)
+            && self.entries.len() >= self.cap
+            && let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, t))| *t)
+                .map(|(&k, _)| k)
+            && let Some((_, old, _)) = self.entries.remove(&victim)
+            && let Some(raw) = Arc::into_inner(old)
+        {
+            crate::fd::defer_file_close(raw);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        if let Some((_, old, _)) = self.entries.insert(ino, (object, file, self.tick))
+            && let Some(raw) = Arc::into_inner(old)
+        {
+            crate::fd::defer_file_close(raw);
+        }
+    }
+
+    fn evict(&mut self, ino: Ino) {
+        if self.entries.is_empty() {
+            return;
+        }
+        if let Some((_, old, _)) = self.entries.remove(&ino)
+            && let Some(raw) = Arc::into_inner(old)
+        {
+            crate::fd::defer_file_close(raw);
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        for (_, (_, old, _)) in self.entries.drain() {
+            if let Some(raw) = Arc::into_inner(old) {
+                crate::fd::defer_file_close(raw);
+            }
+        }
+    }
 }
 
 pub(crate) struct MappingObject {
@@ -1099,6 +1176,7 @@ impl Store {
             tmpfile_undo: RefCell::default(),
             dirty_objects: RefCell::default(),
             dirty_all: Cell::new(false),
+            ro_files: RefCell::new(RoFileCache::new()),
         };
         if creating {
             store.ensure_schema()?;
@@ -4235,6 +4313,7 @@ impl Store {
         self.doomed.borrow_mut().clear();
         self.replaced.borrow_mut().clear();
         self.clear_cache(None);
+        self.clear_ro_file_cache();
         *self.changed_backings.borrow_mut() = None;
         self.dirty_meta_pending.borrow_mut().clear();
         let current = self.meta.commits.get();
@@ -4527,7 +4606,11 @@ impl Store {
     }
 
     fn mark_dirty_object(&self, ino: Ino) {
-        if self.is_ephemeral(ino) || self.dirty_all.get() {
+        if self.is_ephemeral(ino) {
+            return;
+        }
+        self.ro_files.borrow_mut().evict(ino);
+        if self.dirty_all.get() {
             return;
         }
         let mut dirty = self.dirty_objects.borrow_mut();
@@ -4537,7 +4620,15 @@ impl Store {
         if dirty.len() >= Cache::MAX_ENTRIES {
             dirty.clear();
             self.dirty_all.set(true);
+            self.ro_files.borrow_mut().clear();
         }
+    }
+
+    /// Drops all cached clean read-only host object descriptors (used on `trim_memory`, OOM
+    /// reclaim, rollback, and multi-user transitions). Already-open guest files retain their own
+    /// `Arc<File>` clones cleanly.
+    pub(crate) fn clear_ro_file_cache(&self) {
+        self.ro_files.borrow_mut().clear();
     }
 
     fn is_dirty_object(&self, ino: Ino) -> bool {
@@ -4838,6 +4929,47 @@ impl Store {
         self.open_number(data.object, libc::O_RDONLY)
     }
 
+    /// Opens a regular file's object for strictly read-only, non-truncating guest opens, reusing
+    /// a cached shared `Arc<File>` when the file is a clean, unheld, live, sole-user persistent
+    /// object (avoiding host `openat`/`close` syscalls and enabling BKL-free reads).
+    pub(crate) fn open_object_shared_ro(&self, ino: Ino) -> Result<crate::fd::RegularFile, Errno> {
+        if !self.is_ephemeral(ino) {
+            let commits = &self.meta.commits;
+            let users = commits.users_state();
+            if self.joined && users == Commits::FIRST_USER && self.snapshot_at.get().is_none() {
+                let clean = !self.is_dirty_object(ino)
+                    && !self.writable_maps.borrow().contains(&ino)
+                    && self
+                        .changed_backings
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|changed| !changed.contains(&ino));
+                if clean
+                    && let Ok(Some(object)) = self.with_row(ino, |st, data| {
+                        (st.nlink > 0 && data.held.is_none() && data.atime.is_some())
+                            .then_some(data.object)
+                    })
+                    && commits.users_state() == users
+                {
+                    if let Some(cached) = self.ro_files.borrow_mut().get(ino, object) {
+                        return Ok(crate::fd::RegularFile::shared_ro(cached));
+                    }
+                    let file = Arc::new(self.open_number(object, libc::O_RDONLY)?);
+                    if commits.users_state() == users {
+                        self.ro_files
+                            .borrow_mut()
+                            .insert(ino, object, Arc::clone(&file));
+                    }
+                    return Ok(crate::fd::RegularFile::shared_ro(file));
+                }
+            } else if users != Commits::FIRST_USER {
+                self.ro_files.borrow_mut().clear();
+            }
+        }
+        self.open_object(ino, false)
+            .map(crate::fd::RegularFile::owned)
+    }
+
     /// True when an open read-only regular file descriptor in this store is guaranteed to point at
     /// an unmodified, non-held backing object with no peer connection, no writable open/write in
     /// this session, and no writable shared mapping. Safe for both read-only fd reuse (without
@@ -4943,6 +5075,7 @@ impl Store {
     }
 
     fn backing_changed(&self, ino: Ino) {
+        self.ro_files.borrow_mut().evict(ino);
         let mut history = self.changed_backings.borrow_mut();
         if let Some(changed) = history.as_mut() {
             if changed.insert(ino) {
@@ -5566,6 +5699,7 @@ impl Store {
     /// Regular file `ino` (described by `data`) stops using its object, which is deleted after the
     /// commit when no other file uses it.
     fn drop_object(&self, ino: Ino, data: Data) -> Result<(), Errno> {
+        self.ro_files.borrow_mut().evict(ino);
         // A plain file's object is its own: no row uses its number (module invariant), and
         // deleting files need not query for it
         self.mark_metadata(ino, true);
@@ -6272,6 +6406,46 @@ impl Reader<'_> {
         }
         let users = self.meta.sole_users_state()?;
         self.cache.cached_object_stat(ino, users)
+    }
+
+    /// True when this store has no peer SQLite connections or active Files-app host writers.
+    #[inline]
+    pub(crate) fn is_sole_user(&self) -> bool {
+        self.meta.sole_users_state().is_some()
+    }
+
+    /// True when `ino` is known to require no `relatime` update right now (sole-user store,
+    /// matching cache generation, and either cached `relatime_fresh` or clean cached timestamps
+    /// satisfy `atime > mtime && atime > ctime && now - atime < 24h`).
+    pub(crate) fn relatime_is_fresh(&self, ino: Ino) -> bool {
+        const DAY_NS: i64 = 86_400 * 1_000_000_000;
+        let Some(users) = self.meta.sole_users_state() else {
+            return false;
+        };
+        if self.cache.generation != self.meta.commits.get() {
+            return false;
+        }
+        let now = now_ns();
+        if self.cache.relatime_state == users
+            && let Some(atime) = self.cache.relatime(ino)
+        {
+            return now.saturating_sub(atime) < DAY_NS;
+        }
+        let Some((st, data)) = self.cache.row(ino) else {
+            return false;
+        };
+        if data.held.is_some() {
+            return false;
+        }
+        let Some(atime) = data.atime else {
+            return false;
+        };
+        let Some(obj) = persisted_object_stat(st, *data, true)
+            .or_else(|| self.cache.cached_object_stat(ino, users))
+        else {
+            return false;
+        };
+        atime > obj.mtime_ns && atime > obj.ctime_ns && now.saturating_sub(atime) < DAY_NS
     }
 }
 
@@ -11534,6 +11708,68 @@ mod tests {
         let (eph, _) = s.create_file(tmp, b"tmp.so", 0o755, 0, 0).unwrap();
         assert!(!s.can_reuse_readonly_mapping_fd(eph));
 
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ro_file_cache_reuses_clean_handles_and_evicts_on_mutation_and_clear() {
+        let (s, dir) = temp_store("ro-file-cache");
+        let (a, mut fa) = s.create_file(ROOT, b"a.bin", 0o644, 0, 0).unwrap();
+        fa.write_all(b"alpha-content").unwrap();
+        drop(fa);
+        let (b, mut fb) = s.create_file(ROOT, b"b.bin", 0o644, 0, 0).unwrap();
+        fb.write_all(b"beta-content").unwrap();
+        drop(fb);
+        drop(s);
+
+        // Fresh session: clean persistent files share Arc<File> handles via RoFileCache.
+        let s = Store::open(&dir, &[]).unwrap();
+        let r1 = s.open_object_shared_ro(a).unwrap();
+        let r2 = s.open_object_shared_ro(a).unwrap();
+        let a1 = r1.shared_arc().expect("first clean open must be SharedRo");
+        let a2 = r2
+            .shared_arc()
+            .expect("second clean open must hit RoFileCache");
+        assert!(
+            Arc::ptr_eq(&a1, &a2),
+            "cached clean opens must share one Arc<File>"
+        );
+
+        let rb1 = s.open_object_shared_ro(b).unwrap();
+        let b1 = rb1.shared_arc().expect("b clean open must be SharedRo");
+
+        // Mutating `a` evicts it and prevents subsequent SharedRo caching while keeping `b` cached.
+        s.object_modified(a);
+        let r3 = s.open_object_shared_ro(a).unwrap();
+        assert!(r3.shared_arc().is_none(), "dirty inode must open as Owned");
+        let rb2 = s.open_object_shared_ro(b).unwrap();
+        assert!(Arc::ptr_eq(&b1, &rb2.shared_arc().unwrap()));
+
+        // Clearing the cache (trim/OOM) drops cached references without breaking live handles.
+        s.clear_ro_file_cache();
+        let rb3 = s.open_object_shared_ro(b).unwrap();
+        let b3 = rb3
+            .shared_arc()
+            .expect("clean b repopulates cache after clear");
+        assert!(
+            !Arc::ptr_eq(&b1, &b3),
+            "clear_ro_file_cache must drop prior cached Arc"
+        );
+
+        // Reader::relatime_is_fresh tracks relatime updates and invalidates on mutation.
+        let _ = s.accessed(b, Some(&*rb3), true).unwrap();
+        assert!(
+            s.meta().reader().unwrap().relatime_is_fresh(b),
+            "freshly accessed clean inode must report relatime_is_fresh"
+        );
+        s.object_modified(b);
+        assert!(
+            !s.meta().reader().unwrap().relatime_is_fresh(b),
+            "object_modified must invalidate Reader::relatime_is_fresh"
+        );
+
+        drop((r1, r2, a1, a2, r3, rb1, b1, rb2, rb3, b3));
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }

@@ -296,49 +296,47 @@ safe_copy_to_guest:
 .size safe_copy_to_guest, . - safe_copy_to_guest
 
 /* safe_probe_writable(struct ThreadCtx *tctx, void *addr, size_t len, uint64_t page_mask):
- * Probes that [addr, addr + len) (1 <= len <= 4096) is writable using non-destructive LL/SC byte
- * probes on the first byte and (only when crossing a host page boundary per `page_mask`) the last
- * byte, protected by tctx->fault_recover_pc (offset 24). Since host page size is >= 4 KiB, any
- * range <= 4096 B spans at most two host pages. Caller excludes MAP_SHARED ranges so this never
- * dirties shared file mappings. Returns 0 if writable, -EFAULT (-14) on fault, or -1 if rejected. */
+ * Probes that [addr, addr + len) (1 <= len <= NATIVE_INLINE_OUT_MAX = 32768) is writable using
+ * non-destructive LL/SC byte probes on `addr` and each subsequent host page boundary up to
+ * `addr + len - 1`, protected by tctx->fault_recover_pc (offset 24). `page_mask` is
+ * `~(page_size - 1)` so `neg x8, x3` recovers `page_size`. Caller excludes MAP_SHARED ranges so
+ * this never dirties shared file mappings. Returns 0 if writable, -EFAULT (-14) on fault, or -1
+ * if rejected. */
 .global safe_probe_writable
 .hidden safe_probe_writable
 .type safe_probe_writable, %function
 safe_probe_writable:
     cbz  x2, .Lsafe_probe_reject
-    cmp  x2, #4096
+    cmp  x2, #32768
     b.hi .Lsafe_probe_reject
     adr  x4, .Lsafe_probe_fault
     str  x4, [x0, #24]
     add  x4, x1, x2
     sub  x4, x4, #1
+    neg  x8, x3
+    mov  x9, x1
+.Lsafe_probe_page:
     mov  x7, #4
-.Lsafe_probe_first:
-    ldxrb w5, [x1]
-    stxrb w6, w5, [x1]
-    cbz  w6, .Lsafe_probe_second_check
+.Lsafe_probe_retry:
+    ldxrb w5, [x9]
+    stxrb w6, w5, [x9]
+    cbz  w6, .Lsafe_probe_next
     subs x7, x7, #1
-    b.ne .Lsafe_probe_first
+    b.ne .Lsafe_probe_retry
     b    .Lsafe_probe_fail
-.Lsafe_probe_second_check:
-    eor  x5, x1, x4
-    and  x5, x5, x3
-    cbz  x5, .Lsafe_probe_ok
-    mov  x7, #4
-.Lsafe_probe_second:
-    ldxrb w5, [x4]
-    stxrb w6, w5, [x4]
-    cbz  w6, .Lsafe_probe_ok
-    subs x7, x7, #1
-    b.ne .Lsafe_probe_second
+.Lsafe_probe_next:
+    and  x9, x9, x3
+    add  x9, x9, x8
+    cmp  x9, x4
+    b.ls .Lsafe_probe_page
+.Lsafe_probe_ok:
+    str  xzr, [x0, #24]
+    mov  x0, #0
+    ret
 .Lsafe_probe_fail:
     str  xzr, [x0, #24]
 .Lsafe_probe_reject:
     mov  x0, #-1
-    ret
-.Lsafe_probe_ok:
-    str  xzr, [x0, #24]
-    mov  x0, #0
     ret
 .Lsafe_probe_fault:
     str  xzr, [x0, #24]

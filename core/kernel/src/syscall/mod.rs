@@ -43,7 +43,7 @@ mod xattr;
 
 pub(crate) use aio::{AioContext, check_polls as check_aio_polls, released as aio_released};
 pub(crate) use fs::ENTROPY;
-pub(crate) use fs::{close_replaced, create_exclusive, dev_ino, unlink_path, write_at};
+pub(crate) use fs::{IoScratch, close_replaced, create_exclusive, dev_ino, unlink_path, write_at};
 pub(crate) use inotify::unlinked as dentry_unlinked;
 pub(crate) use inotify::{Inotify, NsPin, Opened, Registry, host_change, kernfs_modified, pin_ns};
 pub(crate) use lease::Lease;
@@ -88,7 +88,7 @@ type SysResult = Result<u64, Errno>;
 
 /// The most bytes copied between guest and host at once, so as not to allocate memory in one go
 /// by a length the guest gives.
-const IO_CHUNK: usize = 64 * 1024;
+pub(crate) const IO_CHUNK: usize = 64 * 1024;
 
 /// The most one read or write of `/dev/fuse` or of a FUSE file moves at once: a FUSE message must
 /// be read and written whole (up to 256 pages of data and its header), and a FUSE file's reads and
@@ -1445,7 +1445,7 @@ mod tests {
             let tracked = vfs.store().open_object(tmp_ino, true).unwrap();
             let fd_file = crate::fd::OpenFile::new(
                 crate::fd::FileKind::Regular {
-                    file: opened,
+                    file: crate::fd::RegularFile::owned(opened),
                     ino: tmp_ino,
                     cow: false,
                 },

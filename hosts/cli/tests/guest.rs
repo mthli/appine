@@ -3649,15 +3649,15 @@ static void verify_worker(char **envp, u64 *auxv) {
     if (!buf_contains(maps_buf, total, "[vdso]")) die("FAIL_MAPS_VDSO\n", 19);
     if (buf_contains(maps_buf, total, "3ff8000000-")) die("FAIL_MAPS_SIGRET_LEAK\n", 20);
 
-    /* 6. If BIG_ENV is present, verify all 24576 payload bytes arrived verbatim (large-stack path). */
+    /* 6. If BIG_ENV is present, verify all 65536 payload bytes arrived verbatim (large-stack path > 48 KiB). */
     for (int i = 0; envp[i]; i++) {
         if (starts_with(envp[i], "BIG_ENV=")) {
             const char *val = envp[i] + 8;
-            for (u64 k = 0; k < 24576; k++) {
+            for (u64 k = 0; k < 65536; k++) {
                 char want = (char)('A' + (k % 26));
                 if (val[k] != want) die("FAIL_BIG_ENV_BYTE\n", 21);
             }
-            if (val[24576] != '\0') die("FAIL_BIG_ENV_LEN\n", 22);
+            if (val[65536] != '\0') die("FAIL_BIG_ENV_LEN\n", 22);
         }
     }
 }
@@ -3739,15 +3739,15 @@ __asm__(
         .expect("import phase2 store");
     assert!(import_st.success(), "store import failed");
 
-    let big_env: String = (0..24576)
+    let big_env: String = (0..65536)
         .map(|k| (b'A' + (k % 26) as u8) as char)
         .collect();
 
     // Test 5 matrix combinations:
     //   1) Zygote prewarm + inline stack + Fast-SVC
     //   2) Direct fallback (APPINE_NATIVE_ZYGOTE=0) + inline stack
-    //   3) Zygote prewarm + large (> 8 KiB) stack vm_write fallback + cap=3 (stays native)
-    //   4) Direct fallback + large (> 8 KiB) stack + Fast-SVC disabled (seccomp SIGSYS path)
+    //   3) Zygote prewarm + large (> 48 KiB) stack vm_write fallback + cap=3 (stays native)
+    //   4) Direct fallback + large (> 48 KiB) stack + Fast-SVC disabled (seccomp SIGSYS path)
     //   5) Zygote prewarm + APPINE_NATIVE_MAX_PROCS=2 (clean DBT fallback when cap saturates)
     let cases: &[(&str, &[(&str, &str)])] = &[
         (
@@ -5904,7 +5904,7 @@ static void wait_ok(long pid, const char *tag) {
     }
 }
 
-static char g_big_env[24576];
+static char g_big_env[65536];
 
 void _start_c(uint64_t *sp) {
     /* First syscalls verify pre-populated SHM ID cache works immediately on pipelined boot. */
@@ -5946,7 +5946,7 @@ void _start_c(uint64_t *sp) {
     }
     write_str("OK_PARALLEL_PIPELINE\n");
 
-    /* 2. Pipelined large-stack (> 8 KiB) execve worker (vm_write fallback). */
+    /* 2. Pipelined large-stack (> 48 KiB) execve worker (vm_write fallback). */
     g_big_env[0] = 'B'; g_big_env[1] = 'I'; g_big_env[2] = 'G'; g_big_env[3] = '=';
     for (int i = 4; i < (int)sizeof(g_big_env) - 1; i++) g_big_env[i] = 'X';
     g_big_env[sizeof(g_big_env) - 1] = '\0';
@@ -6578,6 +6578,425 @@ __asm__(
         assert!(
             out.status.success() && out_s.contains("OK_ST_T10") && out_s.contains("OK_MT_T10"),
             "tier3_t10 ({label}) failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
+            out.status
+        );
+    }
+}
+
+#[test]
+fn tier3_route_a_inline_io_ro_cache_and_fast_reads() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping tier3_route_a_inline_io_ro_cache_and_fast_reads: no C compiler");
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_route_a.so");
+    let (_, guest_src_base) = output("tier3_route_a_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_route_a_bin");
+    let (_, rootfs_dir) = output("tier3_route_a_rootfs");
+    let (_, tar_base) = output("tier3_route_a_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let (_, store_dir) = output("tier3_route_a_store");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        rootfs_dir.clone(),
+        tar_path.clone(),
+        store_dir.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+#include <stddef.h>
+
+#define SYS_fcntl               25
+#define SYS_inotify_init1       26
+#define SYS_inotify_add_watch   27
+#define SYS_unlinkat            35
+#define SYS_openat              56
+#define SYS_close               57
+#define SYS_getdents64          61
+#define SYS_lseek               62
+#define SYS_read                63
+#define SYS_write               64
+#define SYS_pread64             67
+#define SYS_pwrite64            68
+#define SYS_exit                93
+#define SYS_exit_group          94
+#define SYS_futex               98
+#define SYS_clone               220
+#define SYS_mmap                222
+#define SYS_mprotect            226
+
+#define AT_FDCWD      (-100)
+#define O_RDONLY      0
+#define O_RDWR        2
+#define O_CREAT       0100
+#define O_TRUNC       01000
+#define O_NONBLOCK    04000
+#define O_DIRECTORY   040000
+#define O_CLOEXEC     02000000
+#define F_GETFD       1
+#define F_SETFD       2
+#define F_GETFL       3
+#define F_SETFL       4
+#define FD_CLOEXEC    1
+#define SEEK_SET      0
+#define SEEK_CUR      1
+#define IN_ACCESS     0x00000001u
+#define IN_NONBLOCK   04000
+#define PROT_NONE     0
+#define PROT_READ     1
+#define PROT_WRITE    2
+#define MAP_PRIVATE   0x02
+#define MAP_ANONYMOUS 0x20
+#define EFAULT        14
+#define EINVAL        22
+#define CLONE_VM      0x00000100ULL
+#define CLONE_FS      0x00000200ULL
+#define CLONE_FILES   0x00000400ULL
+#define CLONE_SIGHAND 0x00000800ULL
+#define CLONE_THREAD  0x00010000ULL
+#define FUTEX_WAIT    0
+#define FUTEX_WAKE    1
+
+#define BIG_SIZE      (128 * 1024)
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory");
+    return x0;
+}
+
+static void write_str(int fd, const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    sc6(SYS_write, fd, (long)s, (long)n, 0, 0, 0);
+}
+
+static void die(const char *msg, int code) {
+    write_str(2, msg);
+    sc6(SYS_exit_group, code, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+static inline uint8_t pattern_byte(size_t idx) {
+    return (uint8_t)(((idx * 31u) ^ (idx >> 7)) & 0xffu);
+}
+
+static void check_pattern(const uint8_t *buf, size_t off, size_t len, const char *msg, int code) {
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] != pattern_byte(off + i)) die(msg, code);
+    }
+}
+
+extern long spawn_thread(uint64_t flags, void *stack_top, void (*fn)(void *), void *arg);
+__asm__(
+    ".global spawn_thread\n"
+    ".type spawn_thread, %function\n"
+    "spawn_thread:\n"
+    "  stp x29, x30, [sp, #-32]!\n"
+    "  stp x19, x20, [sp, #16]\n"
+    "  mov x19, x2\n"
+    "  mov x20, x3\n"
+    "  mov x8, #220\n"
+    "  mov x2, #0\n"
+    "  mov x3, #0\n"
+    "  mov x4, #0\n"
+    "  svc #0\n"
+    "  cbnz x0, 1f\n"
+    "  mov x0, x20\n"
+    "  blr x19\n"
+    "  mov x0, #0\n"
+    "  mov x8, #93\n"
+    "  svc #0\n"
+    "1:\n"
+    "  ldp x19, x20, [sp, #16]\n"
+    "  ldp x29, x30, [sp], #32\n"
+    "  ret\n"
+);
+
+struct WorkerCtx {
+    int shared_fd;
+    int id;
+    uint32_t done;
+    int failed;
+};
+
+static uint8_t g_worker_stacks[4][65536] __attribute__((aligned(16)));
+static uint8_t g_worker_bufs[4][96 * 1024] __attribute__((aligned(65536)));
+static struct WorkerCtx g_workers[4];
+
+static void worker_fn(void *arg) {
+    struct WorkerCtx *w = (struct WorkerCtx *)arg;
+    uint8_t *buf = g_worker_bufs[w->id];
+
+    /* 1. Parallel single-page stateless pread64 + 24 KiB MT_NONSTREAM pread64 + 96 KiB vm_write pread64. */
+    for (int iter = 0; iter < 16; iter++) {
+        size_t off1 = (size_t)((w->id * 4096 + iter * 137) % (BIG_SIZE - 4096));
+        long r1 = sc6(SYS_pread64, w->shared_fd, (long)buf, 2048, (long)off1, 0, 0);
+        if (r1 != 2048) { w->failed = 1; goto out; }
+        for (size_t i = 0; i < 2048; i++) {
+            if (buf[i] != pattern_byte(off1 + i)) { w->failed = 2; goto out; }
+        }
+
+        size_t off2 = (size_t)((w->id * 8192 + iter * 251) % (BIG_SIZE - 24576));
+        long r2 = sc6(SYS_pread64, w->shared_fd, (long)buf, 24576, (long)off2, 0, 0);
+        if (r2 != 24576) { w->failed = 3; goto out; }
+        for (size_t i = 0; i < 24576; i++) {
+            if (buf[i] != pattern_byte(off2 + i)) { w->failed = 4; goto out; }
+        }
+
+        size_t off3 = (size_t)(w->id * 4096);
+        long r3 = sc6(SYS_pread64, w->shared_fd, (long)buf, 96 * 1024, (long)off3, 0, 0);
+        if (r3 != 96 * 1024) { w->failed = 5; goto out; }
+        for (size_t i = 0; i < 96 * 1024; i++) {
+            if (buf[i] != pattern_byte(off3 + i)) { w->failed = 6; goto out; }
+        }
+
+        /* BKL-free fcntl(F_GETFL) in parallel. */
+        long fl = sc6(SYS_fcntl, w->shared_fd, F_GETFL, 0, 0, 0, 0);
+        if ((fl & 3) != O_RDONLY) { w->failed = 7; goto out; }
+    }
+
+    /* 2. Per-thread openat(O_RDONLY) -> RoFileCache hit + BKL-free read + lseek interleaving. */
+    int fd = (int)sc6(SYS_openat, AT_FDCWD, (long)"/data/big.bin", O_RDONLY, 0, 0, 0);
+    if (fd < 0) { w->failed = 8; goto out; }
+    long n1 = sc6(SYS_read, fd, (long)buf, 20000, 0, 0, 0);
+    if (n1 != 20000) { w->failed = 9; goto out; }
+    for (size_t i = 0; i < 20000; i++) {
+        if (buf[i] != pattern_byte(i)) { w->failed = 10; goto out; }
+    }
+    long cur = sc6(SYS_lseek, fd, 0, SEEK_CUR, 0, 0, 0);
+    if (cur != 20000) { w->failed = 11; goto out; }
+    long n2 = sc6(SYS_read, fd, (long)buf, 40000, 0, 0, 0);
+    if (n2 != 40000) { w->failed = 12; goto out; }
+    for (size_t i = 0; i < 40000; i++) {
+        if (buf[i] != pattern_byte(20000 + i)) { w->failed = 13; goto out; }
+    }
+    if (sc6(SYS_lseek, fd, 0, SEEK_CUR, 0, 0, 0) != 60000) { w->failed = 14; goto out; }
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+
+out:
+    __atomic_store_n(&w->done, 1u, __ATOMIC_RELEASE);
+    sc6(SYS_futex, (long)&w->done, FUTEX_WAKE, 1, 0, 0, 0);
+}
+
+static uint8_t g_buf[BIG_SIZE] __attribute__((aligned(65536)));
+static uint8_t g_wbuf[BIG_SIZE] __attribute__((aligned(65536)));
+
+void _start(void) {
+    /* Map 128 KiB RW + 64 KiB PROT_NONE guard so page-boundary faults work on 4 KiB & 16 KiB hosts. */
+    long map_res = sc6(SYS_mmap, 0, 192 * 1024, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map_res < 0) die("FAIL_MMAP\n", 1);
+    uint8_t *guarded = (uint8_t *)map_res;
+    if (sc6(SYS_mprotect, (long)(guarded + 128 * 1024), 64 * 1024, PROT_NONE, 0, 0, 0) != 0)
+        die("FAIL_MPROT\n", 2);
+
+    /* 1. T12 fcntl(F_GETFD / F_GETFL) fast path & invalidation across F_SETFD / F_SETFL. */
+    int fd = (int)sc6(SYS_openat, AT_FDCWD, (long)"/data/big.bin", O_RDONLY, 0, 0, 0);
+    if (fd < 0) die("FAIL_OPEN_BIG\n", 3);
+    if (sc6(SYS_fcntl, fd, F_GETFD, 0, 0, 0, 0) != 0) die("FAIL_GETFD0\n", 4);
+    if (sc6(SYS_fcntl, fd, F_SETFD, FD_CLOEXEC, 0, 0, 0) != 0) die("FAIL_SETFD\n", 5);
+    if (sc6(SYS_fcntl, fd, F_GETFD, 0, 0, 0, 0) != FD_CLOEXEC) die("FAIL_GETFD1\n", 6);
+    long fl0 = sc6(SYS_fcntl, fd, F_GETFL, 0, 0, 0, 0);
+    if ((fl0 & 3) != O_RDONLY || (fl0 & O_NONBLOCK) != 0) die("FAIL_GETFL0\n", 7);
+    if (sc6(SYS_fcntl, fd, F_SETFL, O_NONBLOCK, 0, 0, 0) != 0) die("FAIL_SETFL\n", 8);
+    long fl1 = sc6(SYS_fcntl, fd, F_GETFL, 0, 0, 0, 0);
+    if ((fl1 & O_NONBLOCK) == 0) die("FAIL_GETFL1\n", 9);
+    if (sc6(SYS_fcntl, fd, F_SETFL, 0, 0, 0, 0) != 0) die("FAIL_SETFL0\n", 10);
+
+    /* 2. T13 + T11-b: 32 KiB exact inline read, single-page stateless pread64, > 32 KiB vm_write read. */
+    if (sc6(SYS_read, fd, (long)g_buf, 32768, 0, 0, 0) != 32768) die("FAIL_RD32K\n", 11);
+    check_pattern(g_buf, 0, 32768, "FAIL_RD32K_PAT\n", 12);
+    if (sc6(SYS_lseek, fd, 0, SEEK_CUR, 0, 0, 0) != 32768) die("FAIL_POS32K\n", 13);
+
+    /* Second 32 KiB read hits BKL-free path (relatime now fresh). */
+    if (sc6(SYS_read, fd, (long)g_buf, 32768, 0, 0, 0) != 32768) die("FAIL_RD32K_2\n", 14);
+    check_pattern(g_buf, 32768, 32768, "FAIL_RD32K_2_PAT\n", 15);
+    if (sc6(SYS_lseek, fd, 0, SEEK_CUR, 0, 0, 0) != 65536) die("FAIL_POS64K\n", 16);
+
+    /* Single-page pread64 (stateless inline_out cap) + hostile PROT_NONE EFAULT + negative offset. */
+    if (sc6(SYS_pread64, fd, (long)g_buf, 1024, 12345, 0, 0) != 1024) die("FAIL_PREAD_1P\n", 17);
+    check_pattern(g_buf, 12345, 1024, "FAIL_PREAD_1P_PAT\n", 18);
+    if (sc6(SYS_pread64, fd, (long)(guarded + 128 * 1024), 1024, 0, 0, 0) != -EFAULT)
+        die("FAIL_PREAD_EF\n", 19);
+    if (sc6(SYS_pread64, fd, (long)g_buf, 16, -1, 0, 0) != -EINVAL) die("FAIL_PREAD_NEG\n", 20);
+    if (sc6(SYS_read, fd, (long)(guarded + 128 * 1024), 0, 0, 0, 0) != 0) die("FAIL_RD0\n", 21);
+
+    /* Multi-page read straddling RW -> PROT_NONE at 32 KiB window (16 KiB RW + 16 KiB PROT_NONE):
+     * safe_probe_writable must reject the unmapped tail page and kernel must return exact 16 KiB
+     * partial read with f_pos advancing by 16 KiB! */
+    if (sc6(SYS_lseek, fd, 1000, SEEK_SET, 0, 0, 0) != 1000) die("FAIL_SEEK1000\n", 22);
+    uint8_t *straddle = guarded + 112 * 1024; /* 16 KiB before PROT_NONE */
+    long part = sc6(SYS_read, fd, (long)straddle, 32768, 0, 0, 0);
+    if (part != 16384) die("FAIL_PART_RD\n", 23);
+    check_pattern(straddle, 1000, 16384, "FAIL_PART_PAT\n", 24);
+    if (sc6(SYS_lseek, fd, 0, SEEK_CUR, 0, 0, 0) != 17384) die("FAIL_PART_POS\n", 25);
+
+    /* Byte-0 fault must return -EFAULT and leave f_pos untouched at 17384. */
+    if (sc6(SYS_read, fd, (long)(guarded + 128 * 1024), 4096, 0, 0, 0) != -EFAULT)
+        die("FAIL_RD_EF\n", 26);
+    if (sc6(SYS_lseek, fd, 0, SEEK_CUR, 0, 0, 0) != 17384) die("FAIL_RD_EF_POS\n", 27);
+
+    /* Full 128 KiB (> 32 KiB inline window) BKL-free read via vm_write_partial. */
+    if (sc6(SYS_lseek, fd, 0, SEEK_SET, 0, 0, 0) != 0) die("FAIL_SEEK0\n", 28);
+    if (sc6(SYS_read, fd, (long)g_buf, BIG_SIZE, 0, 0, 0) != BIG_SIZE) die("FAIL_RD128K\n", 29);
+    check_pattern(g_buf, 0, BIG_SIZE, "FAIL_RD128K_PAT\n", 30);
+    /* EOF into bad pointer must still return 0 (not EFAULT). */
+    if (sc6(SYS_read, fd, (long)(guarded + 128 * 1024), 4096, 0, 0, 0) != 0)
+        die("FAIL_EOF_BADPTR\n", 31);
+
+    /* 3. T13 32 KiB getdents64. */
+    int dfd = (int)sc6(SYS_openat, AT_FDCWD, (long)"/data", O_RDONLY | O_DIRECTORY, 0, 0, 0);
+    if (dfd < 0) die("FAIL_OPEN_DIR\n", 32);
+    if (sc6(SYS_getdents64, dfd, (long)g_buf, 32768, 0, 0, 0) <= 0) die("FAIL_DENTS\n", 33);
+    sc6(SYS_close, dfd, 0, 0, 0, 0, 0);
+
+    /* 4. T13 (16 KiB inline_in) + T11-a (128 KiB off-BKL write + EFAULT/partial fault). */
+    int wfd = (int)sc6(SYS_openat, AT_FDCWD, (long)"/data/out.bin",
+                       O_RDWR | O_CREAT | O_TRUNC, 0644, 0, 0);
+    if (wfd < 0) die("FAIL_OPEN_OUT\n", 34);
+    for (size_t i = 0; i < BIG_SIZE; i++) g_wbuf[i] = (uint8_t)(pattern_byte(i) ^ 0x5au);
+
+    /* 16 KiB exact inline-in write. */
+    if (sc6(SYS_write, wfd, (long)g_wbuf, 16384, 0, 0, 0) != 16384) die("FAIL_WR16K\n", 35);
+    /* Remaining 112 KiB (> 16 KiB) via T11-a off-BKL vm_read_partial + pwrite. */
+    if (sc6(SYS_write, wfd, (long)(g_wbuf + 16384), BIG_SIZE - 16384, 0, 0, 0) != BIG_SIZE - 16384)
+        die("FAIL_WR112K\n", 36);
+    /* Byte-0 write fault returns -EFAULT cleanly. */
+    if (sc6(SYS_pwrite64, wfd, (long)(guarded + 128 * 1024), 4096, 0, 0, 0) != -EFAULT)
+        die("FAIL_WR_EF\n", 37);
+    /* Partial write straddling RW -> PROT_NONE writes exact readable 16 KiB prefix. */
+    for (size_t i = 0; i < 16384; i++) straddle[i] = (uint8_t)(i & 0xffu);
+    if (sc6(SYS_pwrite64, wfd, (long)straddle, 32768, 0, 0, 0) != 16384) die("FAIL_WR_PART\n", 38);
+    /* Verify written content via pread64. */
+    if (sc6(SYS_pread64, wfd, (long)g_buf, BIG_SIZE, 0, 0, 0) != BIG_SIZE) die("FAIL_RD_OUT\n", 39);
+    for (size_t i = 0; i < 16384; i++) {
+        if (g_buf[i] != (uint8_t)(i & 0xffu)) die("FAIL_OUT_HEAD\n", 40);
+    }
+    for (size_t i = 16384; i < BIG_SIZE; i++) {
+        if (g_buf[i] != g_wbuf[i]) die("FAIL_OUT_TAIL\n", 41);
+    }
+    sc6(SYS_close, wfd, 0, 0, 0, 0, 0);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/data/out.bin", 0, 0, 0, 0) != 0)
+        die("FAIL_UNLINK\n", 42);
+
+    /* 5. Multi-threaded parallel BKL-free pread64/read/fcntl + RoFileCache reuse. */
+    for (int i = 0; i < 4; i++) {
+        g_workers[i].shared_fd = fd;
+        g_workers[i].id = i;
+        g_workers[i].done = 0;
+        g_workers[i].failed = 0;
+        long tid = spawn_thread(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD,
+                                g_worker_stacks[i] + sizeof(g_worker_stacks[i]),
+                                worker_fn, &g_workers[i]);
+        if (tid <= 0) die("FAIL_CLONE\n", 43);
+    }
+    for (int i = 0; i < 4; i++) {
+        while (__atomic_load_n(&g_workers[i].done, __ATOMIC_ACQUIRE) == 0u) {
+            sc6(SYS_futex, (long)&g_workers[i].done, FUTEX_WAIT, 0, 0, 0, 0);
+        }
+        if (g_workers[i].failed != 0) die("FAIL_WORKER\n", 44 + g_workers[i].failed);
+    }
+
+    /* 6. inotify watch gating: adding IN_ACCESS disables T11-b fast read so IN_ACCESS fires! */
+    int ifd = (int)sc6(SYS_inotify_init1, IN_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0, 0);
+    if (ifd < 0) die("FAIL_INOTIFY_INIT\n", 60);
+    int wd = (int)sc6(SYS_inotify_add_watch, ifd, (long)"/data/big.bin", IN_ACCESS, 0, 0, 0);
+    if (wd < 0) die("FAIL_INOTIFY_ADD\n", 61);
+    if (sc6(SYS_pread64, fd, (long)g_buf, 1024, 0, 0, 0) != 1024) die("FAIL_INOTIFY_PREAD\n", 62);
+    long ev = sc6(SYS_read, ifd, (long)g_buf, 4096, 0, 0, 0);
+    if (ev < 16) die("FAIL_INOTIFY_EV\n", 63);
+    sc6(SYS_close, ifd, 0, 0, 0, 0, 0);
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+
+    write_str(1, "OK_ROUTE_A\n");
+    sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+}
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    let cc_status = Command::new(&cc)
+        .args([
+            "-O2",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-fno-stack-protector",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wl,--build-id=none",
+            "-o",
+        ])
+        .arg(&guest_bin_path)
+        .arg(&guest_src_path)
+        .status()
+        .expect("compile route_a guest");
+    assert!(cc_status.success(), "route_a guest compile failed");
+
+    std::fs::create_dir_all(rootfs_dir.join("data")).unwrap();
+    std::fs::copy(&guest_bin_path, rootfs_dir.join("route_a_guest")).unwrap();
+    let big: Vec<u8> = (0..(128 * 1024))
+        .map(|i| (((i * 31) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    std::fs::write(rootfs_dir.join("data/big.bin"), &big).unwrap();
+
+    let tar_status = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&rootfs_dir)
+        .arg(".")
+        .status()
+        .expect("tar");
+    assert!(tar_status.success());
+
+    let import = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs", store_dir.to_str().unwrap(), "--import"])
+        .arg(&tar_path)
+        .output()
+        .expect("import store");
+    assert!(import.status.success(), "import: {}", stderr(&import));
+
+    for (label, zygote_val) in [("zygote", "1"), ("direct", "0")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args([
+                "--tier",
+                "3",
+                "--rootfs",
+                store_dir.to_str().unwrap(),
+                "--native-guest",
+                helper_path.to_str().unwrap(),
+                "--",
+                "/route_a_guest",
+            ])
+            .env("APPINE_NATIVE_EXEC", "1")
+            .env("APPINE_NATIVE_ZYGOTE", zygote_val)
+            .output()
+            .expect("run route_a guest");
+        let out_s = stdout(&out);
+        let err_s = stderr(&out);
+        assert!(
+            out.status.success() && out_s.contains("OK_ROUTE_A"),
+            "tier3_route_a ({label}) failed (status={:?}):\nstdout:\n{out_s}\nstderr:\n{err_s}",
             out.status
         );
     }
