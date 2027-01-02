@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 17 claims independently verified — 14 confirmed, 2 partial patched, 0 refuted, 1 external_unverifiable; 1 confirmed bug)
 >
-> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: RoFileCache clean RO Arc<File> LRU, Store::open_object_shared_ro/clear_ro_file_cache, and Reader::{is_sole_user, relatime_is_fresh})
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: RoFileCache upgraded to O(1) CLOCK eviction capped at clamp(fd_limit/16, 16, 2048))
 
 ## Responsibilities
 
@@ -15,7 +15,7 @@ Outside: import/export/validation, host browse API, and `lib.rs` wrappers (`kern
 
 ## Key types
 
-- `Store` — `!Sync` SQLite connection (BKL-checked in debug/`borrow-check` builds) holding transaction/savepoint state, flush/reap/rollback queues (`doomed`, `replaced`, `created`, `tx_created`, `fills`, `inline_pending`), per-inode durability history (`dirty_meta_pending`, `meta_commits`, `meta_commits_floor`), sharing/sweep/dirty trackers (`writable_maps`, `host_writers: Arc<HostWriterState>`, `changed_backings`, `pending_release`, `mapped_ephemeral`, `linkable_tmpfiles`, `sweep_bits`, `dirty_objects`/`dirty_all`, `ro_files: RefCell<RoFileCache>` bounded LRU of `(fd_limit/16).clamp(16, 128)` clean read-only `Arc<File>` handles), `changed_dirs`, `waker`, lazy `reaper` handle, `store_id` (`objects/` dev/ino), `EphemeralStore`, lazy 16-byte `ephemeral_id`, and lazy `ephemeral_dir`.
+- `Store` — `!Sync` SQLite connection (BKL-checked in debug/`borrow-check` builds) holding transaction/savepoint state, flush/reap/rollback queues (`doomed`, `replaced`, `created`, `tx_created`, `fills`, `inline_pending`), per-inode durability history (`dirty_meta_pending`, `meta_commits`, `meta_commits_floor`), sharing/sweep/dirty trackers (`writable_maps`, `host_writers: Arc<HostWriterState>`, `changed_backings`, `pending_release`, `mapped_ephemeral`, `linkable_tmpfiles`, `sweep_bits`, `dirty_objects`/`dirty_all`, `ro_files: RefCell<RoFileCache>` bounded O(1)-CLOCK slab of `(fd_limit/16).clamp(16, 2048)` clean read-only `Arc<File>` handles), `changed_dirs`, `waker`, lazy `reaper` handle, `store_id` (`objects/` dev/ino), `EphemeralStore`, lazy 16-byte `ephemeral_id`, and lazy `ephemeral_dir`.
 - `HostWriterState` — per-`store_id` packed `AtomicU64` (`(epoch << 20) | active_writers`), shared across all open `Store` and `vfs::browse` connections via weak registry `HOST_WRITER_STATES` and exposed via `Store::host_writer_state()` (`enter`/`leave` on `host_opened`/`host_closed` and persistent `OvlWritableMapHold`s; `bump` on `Store::commit`/`object_modified` when `active_users() > 1` and on `truncate_host_object`).
 - `Meta` — `Arc`-shared state for no-BKL readers and the reaper: `RwLock`-guarded `Cache`, `Commits` header, monotonic `mutations` and `obj_mutations` atomics (`obj_mutations` excludes atime-only `Fill::Atime`), `store_id`, `objects_dir` (`O_PATH`), `Reaper`, separate `fs` fd (for `syncfs` without pinning `lock`'s `flock`), WAL path + `CachedWal` mutex, `durable` watermark (`commit_id + 1`), and bounded `pending_obj_stats` backfill queue (max 4,096) with atomic count mirror.
 - `Reader<'a>` — read-locked no-BKL view of `Cache` (`Meta::reader`).

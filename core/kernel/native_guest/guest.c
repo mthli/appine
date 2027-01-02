@@ -19,27 +19,36 @@
 /* ---- AArch64 Linux syscall numbers ---- */
 #define SYS_io_getevents    4
 #define SYS_getcwd          17
+#define SYS_epoll_ctl       21
 #define SYS_epoll_pwait     22
 #define SYS_dup3            24
 #define SYS_fcntl           25
 #define SYS_ioctl           29
 #define SYS_flock           32
+#define SYS_mkdirat         34
+#define SYS_unlinkat        35
 #define SYS_statfs          43
 #define SYS_fstatfs         44
 #define SYS_faccessat       48
+#define SYS_fchmodat        53
+#define SYS_fchownat        54
 #define SYS_openat          56
 #define SYS_close           57
 #define SYS_getdents64      61
 #define SYS_read            63
 #define SYS_write           64
+#define SYS_readv           65
 #define SYS_writev          66
 #define SYS_pread64         67
 #define SYS_pwrite64        68
+#define SYS_preadv          69
+#define SYS_pwritev         70
 #define SYS_pselect6        72
 #define SYS_ppoll           73
 #define SYS_readlinkat      78
 #define SYS_newfstatat      79
 #define SYS_fstat           80
+#define SYS_utimensat       88
 #define SYS_exit            93
 #define SYS_exit_group      94
 #define SYS_waitid          95
@@ -99,17 +108,21 @@
 #define SYS_prlimit64         261
 #define SYS_seccomp           277
 #define SYS_mlock2            284
+#define SYS_preadv2           286
+#define SYS_pwritev2          287
 #define SYS_statx             291
 #define SYS_io_pgetevents     292
 #define SYS_rseq              293
 #define SYS_io_uring_enter    426
 #define SYS_clone3            435
 #define SYS_close_range       436
+#define SYS_openat2           437
 #define SYS_faccessat2        439
 #define SYS_epoll_pwait2      441
 #define SYS_mseal             462
 
 #define WNOHANG                         1ULL
+#define EPOLL_CTL_DEL                   2ULL
 #define F_SETLKW                        7ULL
 #define F_OFD_SETLKW                    38ULL
 #define IOCTL_DMABUF_EXPORT_SYNC_FILE   0x6202u
@@ -133,6 +146,12 @@
 #define ABI_STATX_SIZE           256u
 #define ABI_STATFS_SIZE          120u
 #define ABI_POLLFD_SIZE          8u
+#define ABI_EPOLL_EVENT_SIZE     16u
+#define ABI_SIGACTION_SIZE       32u
+#define ABI_SIGSET_SIZE          8u
+#define ABI_STACK_T_SIZE         24u
+#define ABI_TIMESPEC_SIZE        16u
+#define ABI_OPEN_HOW_SIZE        24u
 #define ABI_SYNC_FILE_INFO_SIZE  56u
 #define ABI_SYNC_FENCE_INFO_SIZE 80u
 
@@ -2784,12 +2803,14 @@ static struct NativeSlot *fork_child_reinit(struct ThreadCtx *tctx,
     return slot;
 }
 
-/* Copies a short NUL-terminated path (`path_va`) into `slot->inline_path` for path-stat and
- * `openat` syscalls so the host avoids `process_vm_readv` and serves BKL-free cache hits inline. */
+/* Copies a short NUL-terminated path (`path_va`, `a1`) into `slot->inline_path` for single-path
+ * `*at` syscalls so the host avoids `process_vm_readv` and serves BKL-free cache hits inline. */
 static void maybe_fill_inline_path(struct ThreadCtx *tctx, struct NativeSlot *slot,
                                    uint64_t nr, uint64_t path_va) {
-    if (nr != SYS_faccessat && nr != SYS_openat && nr != SYS_readlinkat &&
-        nr != SYS_newfstatat && nr != SYS_statx && nr != SYS_faccessat2) {
+    if (nr != SYS_mkdirat && nr != SYS_unlinkat && nr != SYS_faccessat &&
+        nr != SYS_fchmodat && nr != SYS_fchownat && nr != SYS_openat &&
+        nr != SYS_readlinkat && nr != SYS_newfstatat && nr != SYS_utimensat &&
+        nr != SYS_statx && nr != SYS_openat2 && nr != SYS_faccessat2) {
         return;
     }
     if (path_va < NATIVE_GUEST_VA_MIN || path_va >= NATIVE_GUEST_VA_LIMIT) {
@@ -2871,6 +2892,39 @@ static void push_inline_out_cap(struct ThreadCtx *tctx, struct NativeSlot *slot,
     }
 }
 
+/* Registers an inline output capability for stateless syscalls (stat/readlink/getcwd/statfs,
+ * single-page pread64/preadv, ppoll pollfds, pure-query signal syscalls) without LL/SC
+ * pre-probing or g_mem_lock: if the destination VA is unwritable, core/kernel has mutated zero
+ * state and apply_inline_out_slices catches the fault cleanly -> -EFAULT. */
+static inline void push_inline_out_cap_stateless(struct NativeSlot *slot,
+                                                 uint64_t va, size_t len) {
+    uint8_t idx = slot->inline_out_cap_cnt;
+    if (idx >= NATIVE_INLINE_MAX_SLICES || len == 0 || len > NATIVE_INLINE_OUT_MAX) {
+        return;
+    }
+    if (!in_guest_va(va, len)) return;
+    slot->inline_out_caps[idx].va = va;
+    slot->inline_out_caps[idx].off = 0;
+    slot->inline_out_caps[idx].len = (uint16_t)len;
+    slot->inline_out_caps[idx].flags = INLINE_OUT_CAP_STATELESS;
+    slot->inline_out_cap_cnt = (uint8_t)(idx + 1u);
+}
+
+static void stage_inline_query_or_swap(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                                       size_t *in_used, uint64_t in_va, uint64_t out_va,
+                                       size_t sz, int single_threaded) {
+    if (in_va != 0) {
+        push_inline_in(tctx, slot, in_used, in_va, sz);
+    }
+    if (out_va != 0) {
+        if (in_va == 0) {
+            push_inline_out_cap_stateless(slot, out_va, sz);
+        } else if (single_threaded) {
+            push_inline_out_cap(tctx, slot, out_va, sz, 1, INLINE_OUT_CAP_PROBED);
+        }
+    }
+}
+
 static void stage_inline_writev(struct ThreadCtx *tctx, struct NativeSlot *slot,
                                 size_t *in_used, uint64_t fd, uint64_t iov_va, uint64_t iovcnt) {
     if ((int32_t)fd < 0 || iovcnt == 0 || iovcnt > 3 || iov_va == 0) return;
@@ -2883,6 +2937,26 @@ static void stage_inline_writev(struct ThreadCtx *tctx, struct NativeSlot *slot,
         if (iv.iov_len > 0) {
             push_inline_in(tctx, slot, in_used, (uint64_t)(uintptr_t)iv.iov_base, iv.iov_len);
         }
+    }
+}
+
+static void stage_inline_readv(struct ThreadCtx *tctx, struct NativeSlot *slot,
+                               size_t *in_used, uint64_t fd, uint64_t iov_va, uint64_t iovcnt,
+                               int single_threaded, int is_positional) {
+    if ((int32_t)fd < 0 || iovcnt != 1 || iov_va == 0) return;
+    int iv_off = push_inline_in(tctx, slot, in_used, iov_va, sizeof(struct k_iovec));
+    if (iv_off < 0) return;
+    struct k_iovec iv;
+    memcpy(&iv, slot->inline_in + iv_off, sizeof(iv));
+    if (iv.iov_len == 0) return;
+    size_t cap = (iv.iov_len > NATIVE_INLINE_OUT_MAX) ? (size_t)NATIVE_INLINE_OUT_MAX
+                                                      : (size_t)iv.iov_len;
+    uint64_t base = (uint64_t)(uintptr_t)iv.iov_base;
+    if (is_positional && (((base & (g_page_size - 1ULL)) + (uint64_t)cap) <= g_page_size)) {
+        push_inline_out_cap_stateless(slot, base, cap);
+    } else {
+        uint32_t cflags = single_threaded ? INLINE_OUT_CAP_PROBED : INLINE_OUT_CAP_MT_NONSTREAM;
+        push_inline_out_cap(tctx, slot, base, cap, single_threaded, cflags);
     }
 }
 
@@ -3011,24 +3085,6 @@ static void stage_inline_ioctl(struct ThreadCtx *tctx, struct NativeSlot *slot,
     }
 }
 
-/* Registers an inline output capability for stateless syscalls (stat/readlink/getcwd/statfs,
- * single-page pread64, ppoll pollfds) without LL/SC pre-probing or g_mem_lock: if the destination
- * VA is unwritable, core/kernel has mutated zero stream state and apply_inline_out_slices catches
- * the fault cleanly -> -EFAULT. */
-static inline void push_inline_out_cap_stateless(struct NativeSlot *slot,
-                                                 uint64_t va, size_t len) {
-    uint8_t idx = slot->inline_out_cap_cnt;
-    if (idx >= NATIVE_INLINE_MAX_SLICES || len == 0 || len > NATIVE_INLINE_OUT_MAX) {
-        return;
-    }
-    if (!in_guest_va(va, len)) return;
-    slot->inline_out_caps[idx].va = va;
-    slot->inline_out_caps[idx].off = 0;
-    slot->inline_out_caps[idx].len = (uint16_t)len;
-    slot->inline_out_caps[idx].flags = INLINE_OUT_CAP_STATELESS;
-    slot->inline_out_cap_cnt = (uint8_t)(idx + 1u);
-}
-
 static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlot *slot,
                                         uint64_t nr, uint64_t a0, uint64_t a1,
                                         uint64_t a2, uint64_t a3, uint64_t a4) {
@@ -3083,7 +3139,64 @@ static void stage_inline_io_for_syscall(struct ThreadCtx *tctx, struct NativeSlo
         }
         break;
     case SYS_writev:
+    case SYS_pwritev:
+    case SYS_pwritev2:
         stage_inline_writev(tctx, slot, &in_used, a0, a1, a2);
+        break;
+    case SYS_readv:
+        stage_inline_readv(tctx, slot, &in_used, a0, a1, a2, single_threaded, 0);
+        break;
+    case SYS_preadv:
+        stage_inline_readv(tctx, slot, &in_used, a0, a1, a2, single_threaded, 1);
+        break;
+    case SYS_preadv2: {
+        int is_pos = ((int64_t)a3 != -1);
+        stage_inline_readv(tctx, slot, &in_used, a0, a1, a2, single_threaded, is_pos);
+        break;
+    }
+    case SYS_epoll_ctl:
+        if (a1 != EPOLL_CTL_DEL && a3 != 0) {
+            push_inline_in(tctx, slot, &in_used, a3, ABI_EPOLL_EVENT_SIZE);
+        }
+        break;
+    case SYS_epoll_pwait:
+        if (a4 != 0) {
+            push_inline_in(tctx, slot, &in_used, a4, ABI_SIGSET_SIZE);
+        }
+        break;
+    case SYS_epoll_pwait2:
+        if (a3 != 0) {
+            push_inline_in(tctx, slot, &in_used, a3, ABI_TIMESPEC_SIZE);
+        }
+        if (a4 != 0) {
+            push_inline_in(tctx, slot, &in_used, a4, ABI_SIGSET_SIZE);
+        }
+        break;
+    case SYS_rt_sigaction:
+        if (a3 == ABI_SIGSET_SIZE) {
+            stage_inline_query_or_swap(tctx, slot, &in_used, a1, a2, ABI_SIGACTION_SIZE,
+                                       single_threaded);
+        }
+        break;
+    case SYS_rt_sigprocmask:
+        if (a3 == ABI_SIGSET_SIZE) {
+            stage_inline_query_or_swap(tctx, slot, &in_used, a1, a2, ABI_SIGSET_SIZE,
+                                       single_threaded);
+        }
+        break;
+    case SYS_sigaltstack:
+        stage_inline_query_or_swap(tctx, slot, &in_used, a0, a1, ABI_STACK_T_SIZE,
+                                   single_threaded);
+        break;
+    case SYS_openat2:
+        if (a2 != 0 && a3 >= ABI_OPEN_HOW_SIZE && a3 <= 64u) {
+            push_inline_in(tctx, slot, &in_used, a2, (size_t)a3);
+        }
+        break;
+    case SYS_utimensat:
+        if (a2 != 0) {
+            push_inline_in(tctx, slot, &in_used, a2, 2u * ABI_TIMESPEC_SIZE);
+        }
         break;
     case SYS_fstat:
         if ((int32_t)a0 >= 0) {

@@ -1429,7 +1429,11 @@ pub(crate) fn clear_exec_cache() {
 }
 
 const SVC_SCAN_CACHE_MAX_ENTRIES: usize = 1024;
-const MAX_SVC_SCAN_SEG_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound for scanning dynamically linked main executable `.text` segments for direct
+/// `svc #0` instructions (such as Go's `go`/`compile`/`dockerd` PIE binaries in the 5–30 MiB
+/// range, which cache cleanly in `ExecMemfdCache` up to `FAST_SVC_PIC_MAX_SEG_BYTES = 60 MiB`,
+/// while still skipping huge C++/JS runtimes like `node` (~46 MiB) and Chromium (>100 MiB)).
+const MAX_SVC_SCAN_SEG_BYTES: u64 = 32 * 1024 * 1024;
 const INSN_SVC0: u32 = 0xd400_0001;
 const ELF_EM_AARCH64: u16 = 183;
 const ELF_MAX_SHNUM: u16 = 256;
@@ -1644,7 +1648,7 @@ fn elf_exec_seg_has_patchable_svc(
     Ok(false)
 }
 
-/// Cached `has_svc` probe for dynamically linked main executable segments (`<= 4 MiB`).
+/// Cached `has_svc` probe for dynamically linked main executable segments (`<= MAX_SVC_SCAN_SEG_BYTES`).
 /// On any I/O error or concurrent file/epoch change, fails safe to `true` (uncached) so the
 /// helper falls back to its normal anonymous copy + scan path.
 #[allow(clippy::too_many_arguments)]
@@ -4111,8 +4115,7 @@ impl<'a> SlotRef<'a> {
 
     /// Copies a guest-staged inline input slice covering `[va, va + dst.len())` into `dst` using
     /// single volatile reads from untrusted shared memory, returning the initialized byte slice.
-    fn read_inline_in_slice(self, va: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> Option<&[u8]> {
-        let len = dst.len();
+    fn find_inline_in_slice(self, va: u64, len: usize) -> Option<usize> {
         if len == 0 || len > NATIVE_INLINE_IN_MAX || !is_valid_inline_va(va, len) {
             return None;
         }
@@ -4123,23 +4126,27 @@ impl<'a> SlotRef<'a> {
         }
         for i in 0..raw_in_cnt {
             let s = unsafe { std::ptr::addr_of!((*self.ptr).inline_in_slices[i]).read_volatile() };
-            if !s.is_valid_in() {
-                continue;
-            }
-            if let Some(rel) = s.offset_of(va, len) {
-                let start = usize::from(s.off) + rel;
-                unsafe {
-                    let src_base = std::ptr::addr_of!((*self.ptr).inline_in).cast::<u8>();
-                    volatile_copy_from_shm_raw(
-                        src_base.add(start),
-                        dst.as_mut_ptr().cast::<u8>(),
-                        len,
-                    );
-                    return Some(std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len));
-                }
+            if s.is_valid_in()
+                && let Some(rel) = s.offset_of(va, len)
+            {
+                return Some(usize::from(s.off) + rel);
             }
         }
         None
+    }
+
+    fn has_inline_in_slice(self, va: u64, len: usize) -> bool {
+        self.find_inline_in_slice(va, len).is_some()
+    }
+
+    fn read_inline_in_slice(self, va: u64, dst: &mut [std::mem::MaybeUninit<u8>]) -> Option<&[u8]> {
+        let len = dst.len();
+        let start = self.find_inline_in_slice(va, len)?;
+        unsafe {
+            let src_base = std::ptr::addr_of!((*self.ptr).inline_in).cast::<u8>();
+            volatile_copy_from_shm_raw(src_base.add(start), dst.as_mut_ptr().cast::<u8>(), len);
+            Some(std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len))
+        }
     }
 
     /// Returns `true` if untrusted shared memory advertises a valid single-threaded guest-probed
@@ -7663,7 +7670,7 @@ fn try_direct_boot_segment<'a>(
 }
 
 /// Attempts to map an isolated, non-writable, Fast-SVC-eligible executable `PT_LOAD` segment
-/// (such as `ld-musl`, `ld-linux`, static PIE binaries, or `<= 4 MiB` mains containing `svc #0`)
+/// (such as `ld-musl`, `ld-linux`, static PIE binaries, or `<= MAX_SVC_SCAN_SEG_BYTES` mains containing `svc #0`)
 /// directly from a pre-patched sealed `ExecMemfdCache` entry with an appended PIC island at
 /// `seg_start + FAST_SVC_PIC_ISLAND_DELTA`.
 #[allow(clippy::too_many_arguments)]
@@ -7774,9 +7781,10 @@ fn enqueue_plan_segments<'a>(
     fast_flag: u64,
     host_page: u64,
 ) -> Result<(), LoadError> {
-    // Always scan the dynamic linker and static binaries; for dynamically linked mains only scan
-    // segments <= 4 MiB so large C++/Qt/LLVM executables skip pointless `.text` scanning (seccomp
-    // stays 100% armed as fallback).
+    // Always scan the dynamic linker and static binaries; for dynamically linked mains scan
+    // segments <= MAX_SVC_SCAN_SEG_BYTES (32 MiB) so Go PIE toolchains (`go`, `compile`, etc.) get
+    // pre-patched PIC memfds while huge C++/JS runtimes (`node`, Chromium) skip `.text` scanning
+    // (seccomp stays 100% armed as fallback).
     let has_interp = plan.interp_path.is_some();
     let expected_epoch = exec_cache_epoch();
     let mut fd_ids = FdIdentityCache::new();
@@ -9439,17 +9447,20 @@ fn handle_pending_clone_thread(
 /// Syscalls for which `guest.c` copies a short NUL-terminated path (`a1`) into `NativeSlot`.
 #[inline]
 fn is_inline_path_syscall(nr: u64) -> bool {
-    matches!(nr, 48 | 56 | 78 | 79 | 291 | 439)
+    matches!(
+        nr,
+        34 | 35 | 48 | 53 | 54 | 56 | 78 | 79 | 88 | 291 | 437 | 439
+    )
 }
 
-/// Syscalls eligible for the BKL-free inline fast path (`fcntl`, `faccessat`, `read`, `write`,
-/// `writev`, `pread64`, `ppoll`, `readlinkat`, `newfstatat`, `fstat`, `getpeername`, `recvfrom`,
-/// `statx`, `faccessat2`).
+/// Syscalls eligible for the BKL-free inline fast path (`epoll_ctl`, `fcntl`, `faccessat`,
+/// `read`, `write`, `writev`, `pread64`, `ppoll`, `readlinkat`, `newfstatat`, `fstat`,
+/// `getpeername`, `recvfrom`, `statx`, `faccessat2`).
 #[inline]
 fn is_fast_inline_syscall(nr: u64) -> bool {
     matches!(
         nr,
-        25 | 48 | 63 | 64 | 66 | 67 | 73 | 78 | 79 | 80 | 205 | 207 | 291 | 439
+        21 | 25 | 48 | 63 | 64 | 66 | 67 | 73 | 78 | 79 | 80 | 205 | 207 | 291 | 439
     )
 }
 
@@ -9853,6 +9864,43 @@ fn try_fast_native_ro_reg_read_rpc(
 }
 
 #[inline(never)]
+fn try_fast_native_epoll_ctl_rpc(
+    shared: &Arc<Shared>,
+    task: &Rc<Task>,
+    fast: &crate::syscall::fast::Fast,
+    slot: SlotRef<'_>,
+    args: &[u64; 6],
+) -> FastNativeRpc {
+    const EPOLL_CTL_ADD: u64 = 1;
+    const EPOLL_CTL_DEL: u64 = 2;
+    const EPOLL_CTL_MOD: u64 = 3;
+    let op = args[1];
+    match op {
+        EPOLL_CTL_ADD | EPOLL_CTL_MOD => {
+            // Linux checks `copy_from_user(&epds, event, 16)` before fd lookup / EPERM.
+            if !slot.has_inline_in_slice(args[3], 16) {
+                return FastNativeRpc::Fallback;
+            }
+        }
+        EPOLL_CTL_DEL => {}
+        _ => return FastNativeRpc::Fallback,
+    }
+    match crate::bug::catch(|| fast.native_epoll_ctl_eperm(task, args[0] as i32, args[2] as i32)) {
+        Some(Some(res)) => {
+            let ret = match res {
+                Ok(v) => v,
+                Err(e) => e.to_syscall_return(),
+            };
+            slot.write_resume_reply(ret);
+            wake_guest_slot(slot);
+            FastNativeRpc::Handled
+        }
+        Some(None) => FastNativeRpc::Fallback,
+        None => FastNativeRpc::Exit(handle_fast_native_rpc_panic(shared, task, slot, 21)),
+    }
+}
+
+#[inline(never)]
 fn try_fast_native_fcntl_rpc(
     shared: &Arc<Shared>,
     task: &Rc<Task>,
@@ -10082,6 +10130,7 @@ pub(crate) fn run_loop(
 
             if op == RPC_SYSCALL && is_fast_inline_syscall(nr) && !task.sync.native_kick_pending() {
                 let rpc = match nr {
+                    21 => try_fast_native_epoll_ctl_rpc(shared, task, fast, slot, &args),
                     25 => try_fast_native_fcntl_rpc(shared, task, fast, slot, &args),
                     63 => match try_fast_native_pipe_rpc(shared, task, fast, slot, nr, &args) {
                         FastNativeRpc::Fallback => try_fast_native_ro_reg_read_rpc(
@@ -16535,5 +16584,150 @@ SwapPss:            2048 kB\n";
         );
         assert_eq!(unsafe { libc::kill(zpid, 0) }, 0);
         drop(client);
+    }
+
+    #[test]
+    fn phase9_epoll_ctl_fast_rpc_and_large_pie_svc_cap() {
+        use crate::fd::{FileKind, OpenFile, RegularFile, oflags};
+        use crate::kernel::{Kernel, Shared};
+        use crate::process::Tier;
+        use crate::syscall::fast::Fast;
+
+        // 1. T15: large PIE scan threshold covers Go toolchains (5–30 MiB) while staying <= PIC cap.
+        const {
+            assert!(MAX_SVC_SCAN_SEG_BYTES == 32 * 1024 * 1024);
+            assert!(MAX_SVC_SCAN_SEG_BYTES <= FAST_SVC_PIC_MAX_SEG_BYTES);
+        }
+        for nr in [34u64, 35, 48, 53, 54, 56, 78, 79, 88, 291, 437, 439] {
+            assert!(is_inline_path_syscall(nr), "nr={nr} should use inline path");
+        }
+        assert!(is_fast_inline_syscall(21));
+
+        // 2. T17: try_fast_native_epoll_ctl_rpc rejects regular files with -EPERM only when
+        //    event readability is proven by inline_in (or op == EPOLL_CTL_DEL), and falls back
+        //    for O_PATH, non-eperm fds, bad ops, or missing inline_in.
+        let mut k = Kernel::new(Tier::Native);
+        let (proc_info, _, _) = crate::pseudo::tests::add_task(&mut k, 37, 0, true, b"");
+        let task = k.tasks[&proc_info.pid].clone();
+        task.native_exec.set(true);
+        let shared = Arc::new(Shared::new(k));
+        let (fast, epfd, reg_fd, opath_fd, host_fd) = {
+            let _k = shared.lock();
+            let st = task.state.borrow();
+            let mut fds = st.fds.borrow_mut();
+            let host_ep = appine_hal::memfd(c"t17-ep").unwrap();
+            let epfd = fds
+                .install(
+                    OpenFile::new(FileKind::HostOwned(host_ep.into()), oflags::O_RDWR),
+                    true,
+                    0..1024,
+                )
+                .unwrap();
+            let reg_file = RegularFile::owned(appine_hal::memfd(c"t17-reg").unwrap());
+            let of_reg = OpenFile::new(
+                FileKind::Regular {
+                    ino: 100,
+                    file: reg_file,
+                    cow: false,
+                },
+                oflags::O_RDWR,
+            );
+            let reg_fd = fds.install(of_reg, false, 0..1024).unwrap();
+
+            let opath_file = RegularFile::owned(appine_hal::memfd(c"t17-opath").unwrap());
+            let of_opath = OpenFile::new(
+                FileKind::Regular {
+                    ino: 101,
+                    file: opath_file,
+                    cow: false,
+                },
+                oflags::O_PATH,
+            );
+            let opath_fd = fds.install(of_opath, false, 0..1024).unwrap();
+
+            let host_fd = fds
+                .install(
+                    OpenFile::new(FileKind::Host(1), oflags::O_RDONLY),
+                    false,
+                    0..1024,
+                )
+                .unwrap();
+            drop(fds);
+            let fast = Fast::new(&shared, &task, &st);
+            (fast, epfd, reg_fd, opath_fd, host_fd)
+        };
+
+        let shm = ShmMapping::create().unwrap();
+        let slot = shm.slot(0);
+        let ev_va = 0x20_0000u64;
+
+        // Missing inline_in on EPOLL_CTL_ADD must fall back so host preserves EFAULT precedence.
+        assert!(matches!(
+            try_fast_native_epoll_ctl_rpc(
+                &shared,
+                &task,
+                &fast,
+                slot,
+                &[epfd as u64, 1, reg_fd as u64, ev_va, 0, 0]
+            ),
+            FastNativeRpc::Fallback
+        ));
+
+        // Stage 16 B epoll_event in inline_in -> fast -EPERM on regular file.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_slices[0])
+                .write_volatile(NativeInlineSlice::new(ev_va, 0, 16));
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write_volatile(1);
+        }
+        assert!(matches!(
+            try_fast_native_epoll_ctl_rpc(
+                &shared,
+                &task,
+                &fast,
+                slot,
+                &[epfd as u64, 1, reg_fd as u64, ev_va, 0, 0]
+            ),
+            FastNativeRpc::Handled
+        ));
+        assert_eq!(
+            unsafe { std::ptr::addr_of!((*slot.ptr).ret).read_volatile() },
+            Errno::EPERM.to_syscall_return()
+        );
+
+        // EPOLL_CTL_DEL does not require event readability and still returns -EPERM on regular fd.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write_volatile(0);
+        }
+        assert!(matches!(
+            try_fast_native_epoll_ctl_rpc(
+                &shared,
+                &task,
+                &fast,
+                slot,
+                &[epfd as u64, 2, reg_fd as u64, 0, 0, 0]
+            ),
+            FastNativeRpc::Handled
+        ));
+        assert_eq!(
+            unsafe { std::ptr::addr_of!((*slot.ptr).ret).read_volatile() },
+            Errno::EPERM.to_syscall_return()
+        );
+
+        // O_PATH, non-eperm host fd, and unknown op (99) must fall back to BKL.
+        unsafe {
+            std::ptr::addr_of_mut!((*slot.ptr).inline_in_cnt).write_volatile(1);
+        }
+        for (op, target) in [(1u64, opath_fd), (1, host_fd), (99, reg_fd)] {
+            assert!(matches!(
+                try_fast_native_epoll_ctl_rpc(
+                    &shared,
+                    &task,
+                    &fast,
+                    slot,
+                    &[epfd as u64, op, target as u64, ev_va, 0, 0]
+                ),
+                FastNativeRpc::Fallback
+            ));
+        }
     }
 }

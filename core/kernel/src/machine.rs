@@ -168,6 +168,7 @@ impl Machine {
         } else {
             None
         };
+        appine_hal::raise_fd_limit();
         let vfs = match &options.rootfs {
             Some(dir) => Some(Rc::new(
                 Vfs::open_with_devices(dir, gpu.is_some(), audio.is_some(), display.is_some())
@@ -175,7 +176,6 @@ impl Machine {
             )),
             None => None,
         };
-        appine_hal::raise_fd_limit();
         // An engine bug ends only the guest process that hits it (crate::bug), and Tier 2
         // (Direct Arena) relies on the fault guard to recover guest page faults from host SIGSEGV.
         if crate::bug::contain() || options.tier.uses_direct_arena() {

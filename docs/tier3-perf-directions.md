@@ -405,7 +405,46 @@ Same-machine ARM64 Linux VM (`scripts/bench-proot --tier2 --tier3`, post-Route-A
 
 ---
 
-## 7. Deliberate Constraints and Diminishing Returns
+## 7. Track V: Direction 2 Runtime Syscall & Multi-Threaded Scaling (T15–T18)
+
+After Phase 1–8, `scripts/bench-proot` showed `git-grep` (`1.55×`), `go-build` (`1.45×`), `sqlite-file` (`1.40×`), and `node-startup` (`1.25–1.34×`) as the main remaining Tier 3 / cross-tier gaps. Direct syscall profiling of those workloads exposed four concrete bottlenecks fixed in Phase 9 (**T15–T18**):
+
+### T15. Raise `MAX_SVC_SCAN_SEG_BYTES` to `32 MiB` for Large PIE Toolchains *(Completed — 2027-01-02)*
+
+- **Root cause**: `core/kernel/src/native.rs` capped `MAX_SVC_SCAN_SEG_BYTES` at `4 MiB`, causing dynamically linked PIE Go binaries (`go` `5.63 MiB`, `compile` `9.88 MiB`, `dockerd`, etc.) to skip `ExecMemfdCache` pre-patching and either trap `seccomp-bpf` (`SIGSYS`) or rewrite privately per exec.
+- **Change**: Raised `MAX_SVC_SCAN_SEG_BYTES` from `4 MiB` to `32 MiB` (`<= FAST_SVC_PIC_MAX_SEG_BYTES = 60 MiB`), covering Go/Rust PIE binaries while still skipping giant C++/JS runtimes (`node` `45.9 MiB`, Chromium). Live `/proc/<pid>/maps` verified `/usr/lib/go/pkg/tool/linux_arm64/compile` maps the shared sealed `3fe000000-3fe001000 r-xp` PIC island at `seg_start - 32 MiB` alongside `400000000-4009e2000`.
+
+### T16. Broaden Inline Path & Control/Vectored I/O Staging *(Completed — 2027-01-02)*
+
+- **Root cause**: High-frequency Go/SQLite/coreutils syscalls (`rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `epoll_ctl`, `epoll_pwait{,2}`, `pwritev{,2}`, `readv`/`preadv{,2}`, `openat2`, `utimensat`, `mkdirat`, `unlinkat`, `fchmodat`, `fchownat`) still paid cross-process `process_vm_{readv,writev}` on every RPC.
+- **Change**: Extended `guest.c::maybe_fill_inline_path` and `native.rs::is_inline_path_syscall` to cover `mkdirat` (34), `unlinkat` (35), `fchmodat` (53), `fchownat` (54), `utimensat` (88), and `openat2` (437), and extended `guest.c::stage_inline_io_for_syscall` (adding `stage_inline_query_or_swap` and `stage_inline_readv`) to stage `epoll_ctl`, `epoll_pwait{,2}` (`timespec`/`sigmask`), `rt_sigaction`/`rt_sigprocmask`/`sigaltstack` (stateless pure-query caps or single-threaded probed swap caps preserving `EFAULT`-before-mutation), `openat2`, `utimensat`, `pwritev{,2}` (`<= 3` iovecs), and single-iovec `readv`/`preadv`/`preadv2` (`(int64_t)a3 != -1` single-page stateless vs. probed/`MT_NONSTREAM`).
+
+### T17. Scoped `F_SETFL` Epochs, Lazily-Shared `SharedFastFds`, and BKL-Free `epoll_ctl` `-EPERM` *(Completed — 2027-01-02)*
+
+- **Root cause**: (1) Every `fcntl(F_SETFL)`/`FIONBIO`/`FIOASYNC`/`mq_getsetattr` bumped the global `open_fl_epoch`, invalidating BKL-free `F_GETFL` and `FastRoRegIo` across every thread in every process (Go sets `O_NONBLOCK` on nearly every newly opened fd); (2) on multi-threaded `CLONE_FILES` tables (`go`, `git grep`), sibling `openat`/`close` invalidated every other thread's private `Fast::{fd_metas,ro_regs}` `Vec`s, forcing BKL fallbacks and O(N) rebuilds; (3) Go's `runtime.netpollopen` calls `epoll_ctl(ADD)` on every regular file only to receive `-EPERM` under the BKL.
+- **Change**:
+  - Split `Kernel::ro_fl_epoch` (`Shared::ro_fl_epoch`) from `open_fl_epoch` (`kernel.rs`) and added `note_open_fl_changed` (`syscall/fs.rs`, wired from `F_SETFL`, `FIONBIO`, `FIOASYNC`, and `mqueue.rs::mq_getsetattr`): sole-owner descriptors (`FdTable::is_sole_owner`, `Rc::strong_count == 2`) update `FdTable` metadata in O(1) (`note_fd_flags_changed`) without touching either global epoch; aliased descriptors bump `open_fl_epoch` and bump `ro_fl_epoch` only when `O_NOATIME`/`O_ASYNC` changes.
+  - Added lazily-activated `FdTable::shared_fast: Option<Arc<RwLock<SharedFastFds>>>` (`fd.rs`), enabled only on `CLONE_FILES` (`syscall/proc.rs::do_clone`, zero cost for single-threaded tables) and kept in sync in O(1) (`sync_shared_fast_slot` / `rebuild_shared_fast` / `sync_shared_fast_fl`); `Fast` (`syscall/fast.rs`) skips per-thread `Vec` copies on shared tables and serves `fcntl`/`fstat`/`read`/`pread64`/`epoll_ctl` BKL-free under a read lock (`lookup_fd_meta`, `FastRoIoRef`).
+  - Added `FastFdMeta::epoll_eperm` (`is_epoll_eperm_open`, still 8 B), `Fast::native_epoll_ctl_eperm`, and `try_fast_native_epoll_ctl_rpc` (`native.rs`, wired into `is_fast_inline_syscall` for nr `21`, requiring 16 B `inline_in` on `ADD`/`MOD` to preserve Linux `EFAULT`-before-`EPERM` precedence).
+
+### T18. O(1) CLOCK `RoFileCache` (`cap <= 2048`) and Startup `raise_fd_limit` Order Fix *(Completed — 2027-01-02)*
+
+- **Root cause**: `RoFileCache` (`core/kernel/src/vfs/store.rs`) used a 128-entry linear-scan LRU (`O(N)` eviction), and `Machine::start_kernel` (`core/kernel/src/machine.rs`) called `appine_hal::raise_fd_limit()` *after* `Vfs::open_with_devices`, locking `RoFileCache` to `1024 / 16 = 64` entries in Docker containers (`ulimit -Sn = 1024`, `-Hn = 524288`) so `git-grep` (~1,000 files) thrashed the cache on every file.
+- **Change**: Replaced `RoFileCache` with an O(1) amortized CLOCK (second-chance) slab (`slots`, `free`, `index`, `hand`) capped at `(fd_limit() / 16).clamp(16, 2048)`, and moved `appine_hal::raise_fd_limit()` ahead of `Vfs::open_with_devices` in `Machine::start_kernel`.
+
+#### Phase 9 Same-Machine A/B Results & Verification (T15–T18)
+
+Same-machine ARM64 Linux 6.12 VM (`scripts/bench-proot --tier2 --tier3`, post-Phase-9 vs. Phase 7 `04bca33c` full-suite baseline):
+
+- **`git-grep`**: `appine` (Tier 1) `34.4 ms (1.38×)` → **`32.8 ms (1.31×)`** (`-4.7%`), `appine-t3` `38.5 ms (1.55×)` → **`33.3 ms (1.33×)`** (**`-13.5%`**), `appine-t3-all` `38.5 ms (1.54×)` → **`34.3 ms (1.37×)`** (**`-10.9%`**).
+- **`go-build`**: `appine-t3` `4949.5 ms (1.45×)` → **`4664.1 ms (1.38×)`** (**`-5.8%`**, min `4602.1 ms`; note: 1 of 3 timed samples hit a rare `compile` `exit_group` hang while 25/25 subsequent stress runs completed cleanly in `4.6–5.2 s`, tracked in `.agents/maps/kernel/native.md`), `appine-t3-all` `4910.2 ms (1.44×)` → **`4757.6 ms (1.41×)`** (`-3.1%`); single-worker `go build -p 1` dropped `8991 ms` → **`8546 ms`** (`-5.0%`) and 20× `compile -V` dropped `79.5 ms` → **`73.9 ms`** (`-7.1%`).
+- **`node-startup`**: `appine-t3-all` `38.3 ms (1.34×)` → **`34.7 ms (1.23×)`** (`t3` `35.6 ms / 1.26×`); **`sqlite-file`**: `t3` ratio `1.40×` → **`1.29×`** (`t3-all` `1.45×` → **`1.27×`**); **`java-startup`**: `t3-all` `28.5 ms (1.19×)` → **`27.0 ms (1.15×)`**; **`sys-open-close`**: `t1` `1.30×` → **`1.25×`**, `t3-all` `1.74×` → **`1.63×`**.
+- **Category geomeans**: `developer` `appine-t3` `1.16×` → **`1.15×`**, `appine-t3-all` `1.15×` → **`1.14×`**; `filesystem` `appine` `1.82×` → **`1.79×`**, `appine-t3` `1.98×` → **`1.96×`**; `syscalls_spawn` `appine` **`0.92×`**, `appine-t3` **`0.90×`**.
+- **Verification**: `cargo fmt --all --check`, `cargo clippy -p appine-kernel -p appine-run --all-targets -- -D warnings`, GCC 14 + Clang 19 `scripts/build-native-guest` + Android NDK `:app:buildNativeGuestDebug` (`verifyNativeGuestElf` + `objdump` zero FP/SIMD outside `save_live_fp_state`), `cargo test -p appine-kernel --lib` (1,158/1,158 incl. new `ro_file_cache_clock_eviction_reuse_and_replace`, `t17_scoped_setfl_epochs_shared_fast_fds_and_epoll_eperm`, and `phase9_epoll_ctl_fast_rpc_and_large_pie_svc_cap`), all 22/22 `tier3_*` CLI tests (`--test-threads=1`, incl. new `tier3_phase9_inline_io_mt_fast_fds_and_epoll_eperm`), `difftest -t 3` (21/21 targeted suites: `epoll`, `epoll-opt`, `signals`, `vectored-io`, `openat2`, `fork`, `processes`, `pipe-slots`, `go`, `node`, `python`, `c-programs`, `coreutils`, `edge-cases`, `nofile`, `vdso`, `seccomp`, `wakeups`, `vfs-612`, `p2-fs-612`, `p2-ns-poll-612`), and `ltp -t 3` (149 PASS, 10 CONF, 4 pre-existing FAIL `clone08`/`epoll_pwait03`/`preadv203`/`preadv203_64` reproduced identically on Tier 1, 0 regressions).
+
+---
+
+## 8. Deliberate Constraints and Diminishing Returns
 
 - **Multi-threaded `SYS_gettid` in `.Lfind_tctx_mt` (`core/kernel/native_guest/guest_asm.S`)**:
   Once `g_ever_multithreaded != 0`, every Fast-SVC call executes a real host `SYS_gettid` (`svc #0`) to look up `ThreadCtx` in `g_tid_hint`. This is an intentional security boundary (`.agents/decisions/kernel/native.md`, D1): because guest code shares the helper's address space and can freely overwrite `sp` and `tpidr_el0`, using an unforgeable kernel TID prevents one thread from spoofing another thread's `ThreadCtx` or racing on its `NativeSlot`. Do not replace this with a `tpidr_el0` lookup unless per-slot atomic ownership guards and full threat-model review prove equivalence.
@@ -420,7 +459,7 @@ Same-machine ARM64 Linux VM (`scripts/bench-proot --tier2 --tier3`, post-Route-A
 
 ---
 
-## 8. Recommended Phasing and Verification
+## 9. Recommended Phasing and Verification
 
 | Phase | Items | Expected Effect | Key Regression Checks |
 |---|---|---|---|
@@ -432,6 +471,7 @@ Same-machine ARM64 Linux VM (`scripts/bench-proot --tier2 --tier3`, post-Route-A
 | **Phase 6 (Off-BKL Regular I/O & Wider Inline Window)** *(Completed)* | **T11-a** *(Done)* (`write_regular_native` + off-BKL `pread_native_batch`), **T11-b** *(Done)* (BKL-free `FastRoRegIo` `pread64`/`read` + `FastRoPos` + atomic inotify/relatime gates), **T13** *(Done)* (SHM v4 `16/32/48 KiB` inline windows, lazy `NativeInlineIo`, CL0 `reply_flags`, `rpc_exchange` barrier audit) | Cut `filesystem` geomean `2.19×` → **`1.98×`** (`find-usr` `1.26×` → **`1.17×`**, `git-grep` `1.65×` → **`1.59×`** / `t3-all` **`1.53×`**), `developer` geomean `1.18×` → **`1.16×`** (`t3-all` **`1.15×`**; `gcc-j1` **`0.96×`**, `sqlite-file` **`1.18×`**, `java-startup` `t3-all` **`1.15×`**), and `syscalls_spawn` `0.91×` → **`0.85×`** (`t3-all` **`1.13×`**) | 1,150 kernel unit tests, 20/20 `tier3_*` CLI tests (`tier3_route_a_*`), GCC 14 + Clang 19 + NDK `:app:buildNativeGuestDebug` (`objdump` pure `stlr`/`ldar`), `difftest -t 3` (20/21; `inotify` pre-existing on T1), `ltp -t 3` (137 PASS, 0 regressions) |
 | **Phase 7 (`openat`/`close` Cross-Tier Fast Path)** *(Completed)* | **T12** *(Done)* (`RoFileCache` clean RO `Arc<File>` LRU, off-BKL `defer_file_close` in `Bkl::drop`, `Kernel::display_paths` 64-entry interner, BKL-free `fcntl(F_GETFD/F_GETFL)`) | Cut `sys-open-close` across all tiers: Tier 1 `2.47×` → **`1.33×`** (`-46%`), Tier 2 `2.54×` → **`1.37×`** (`-46%`), `appine-t3` `2.94×` → **`1.66×`** (`-43%`), `appine-t3-all` `2.90×` → **`1.64×`** (`-43%`) | `ro_file_cache_reuses_clean_handles_*`, `fast_ro_pos_coordinates_*`, `route_a_vm_write_partial_*`, `tier3_route_a_*`, `Vfs::trim()`/`oom::handle_memory_high` drain, `difftest -t 3`, `ltp -t 3` |
 | **Phase 8 (`--zygote` Direct-Handoff Warm Spare)** *(Completed)* | **T14** *(Done)* (`ZYGOTE_CMD_FORK_SPARE` + `BOOT_CMD_ATTACH_SHM` direct 1-RTT handoff, `WarmSpare`, `!android_phantom_restricted() && (cap == 0 || cap > 32)` gating, `trim_memory`/`kill_all`/BKL-safe OOM reclaim) | Cut back-to-back `sys-spawn` (`=1`) `109.6 ms` → **`94.7 ms`** (`-13.6%` / `-74 µs/exec`), `git-status` `5.42 ms` → **`5.13 ms`** (`-5.4%`, `bench-proot` ratio `2.35×` → **`2.11×`**), and `node-startup` ratio `1.32×` → **`1.22×`** | `zygote_warm_spare_gating_and_drop_protocol`, `tier3_t14_*`, 1,155 kernel unit tests, 21/21 `tier3_*` CLI tests, GCC + Clang + NDK `:app:buildNativeGuestDebug`, `difftest -t 3` (19/19), `ltp -t 3` (33 PASS, 0 regressions) |
+| **Phase 9 (Large PIEs, Extended Inline I/O, MT `SharedFastFds` & CLOCK `RoFileCache`)** *(Completed)* | **T15** *(Done)* (`MAX_SVC_SCAN_SEG_BYTES` `4 -> 32 MiB`), **T16** *(Done)* (`*at`/signal/epoll/vectored inline I/O), **T17** *(Done)* (sole-owner `F_SETFL`, split `ro_fl_epoch`, lazy MT `SharedFastFds`, BKL-free `epoll_ctl` `-EPERM`), **T18** *(Done)* (O(1) CLOCK `RoFileCache` `<= 2048` + `raise_fd_limit` before `Vfs::open_with_devices`) | Cut `git-grep` `1.55×` → **`1.33×`** (`-13.5%`; `t3-all` `1.54×` → **`1.37×`**; Tier 1 `1.38×` → **`1.31×`**), `go-build` `1.45×` → **`1.38×`** (`-5.8%`; `-p 1` `-5.0%`), `node-startup` `t3-all` `1.34×` → **`1.23×`**, `sqlite-file` `1.40×` → **`1.29×`**, `developer` geomean `1.16×` → **`1.15×`** (`t3-all` **`1.14×`**), and `filesystem` geomean `1.98×` → **`1.96×`** (Tier 1 **`1.79×`**) | `ro_file_cache_clock_*`, `t17_scoped_setfl_*`, `phase9_epoll_ctl_*`, `tier3_phase9_*`, 1,158 kernel unit tests, 22/22 `tier3_*` CLI tests, GCC + Clang + NDK `:app:buildNativeGuestDebug`, `difftest -t 3` (21/21), `ltp -t 3` (149 PASS, 0 regressions) |
 
 Measure every phase A/B with:
 

@@ -927,11 +927,19 @@ pub(super) fn mq_getsetattr(cx: &mut Cx<'_>, fd: i32, new: u64, old: u64) -> Sys
         put(cx, old, b)?;
     }
     if let Some(flags) = attr {
-        let mut f = file.borrow_mut();
-        let next = (f.flags & !oflags::O_NONBLOCK) | flags;
-        if next != f.flags {
-            f.flags = next;
-            cx.kr().open_fl_changed();
+        let flag_change = {
+            let mut f = file.borrow_mut();
+            let old = f.flags;
+            let next = (old & !oflags::O_NONBLOCK) | flags;
+            if next != old {
+                f.flags = next;
+                Some((old, next))
+            } else {
+                None
+            }
+        };
+        if let Some((old, next)) = flag_change {
+            super::fs::note_open_fl_changed(cx, fd, &file, old, next);
         }
         q.borrow_mut().touch_read();
     }

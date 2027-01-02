@@ -647,79 +647,134 @@ pub struct Store {
     dirty_objects: RefCell<HashSet<Ino>>,
     /// Set once `dirty_objects` reaches [`Cache::MAX_ENTRIES`] so the set stays bounded.
     dirty_all: Cell<bool>,
-    /// Bounded LRU cache of shared read-only host object `Arc<File>` handles for clean, unheld,
-    /// sole-user persistent regular files (`clamp(fd_limit / 16, 16, 128)` entries).
+    /// Bounded O(1)-eviction (CLOCK) cache of shared read-only host object `Arc<File>` handles for
+    /// clean, unheld, sole-user persistent regular files (`clamp(fd_limit / 16, 16, 2048)` entries).
     ro_files: RefCell<RoFileCache>,
 }
 
-/// Bounded LRU cache of clean read-only host object descriptors keyed by guest inode.
+struct RoFileSlot {
+    ino: Ino,
+    object: Ino,
+    file: Arc<File>,
+    referenced: bool,
+}
+
+/// Bounded O(1)-eviction (CLOCK) cache of clean read-only host object descriptors keyed by guest
+/// inode. Scaled to at most 1/16 of the host process FD limit (clamped to `[16, 2048]`) so large
+/// working sets (such as 1,023-file `git grep` repos and Go stdlib builds) stay warm without
+/// threatening FD exhaustion; drained on `Vfs::trim()` and memory-pressure reclaim.
 struct RoFileCache {
     cap: usize,
-    tick: u64,
-    entries: HashMap<Ino, (Ino, Arc<File>, u64)>,
+    hand: usize,
+    slots: Vec<Option<RoFileSlot>>,
+    free: Vec<usize>,
+    index: HashMap<Ino, usize>,
 }
 
 impl RoFileCache {
     fn new() -> Self {
-        let cap = (appine_hal::fd_limit() / 16).clamp(16, 128) as usize;
+        let cap = (appine_hal::fd_limit() / 16).clamp(16, 2048) as usize;
+        Self::with_cap(cap)
+    }
+
+    fn with_cap(cap: usize) -> Self {
         Self {
             cap,
-            tick: 0,
-            entries: HashMap::new(),
+            hand: 0,
+            slots: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
         }
     }
 
     fn get(&mut self, ino: Ino, object: Ino) -> Option<Arc<File>> {
-        let entry = self.entries.get_mut(&ino)?;
-        if entry.0 != object {
+        let &idx = self.index.get(&ino)?;
+        let slot = self.slots.get_mut(idx)?.as_mut()?;
+        if slot.object != object {
             return None;
         }
-        self.tick = self.tick.wrapping_add(1);
-        entry.2 = self.tick;
-        Some(Arc::clone(&entry.1))
+        slot.referenced = true;
+        Some(Arc::clone(&slot.file))
     }
 
     fn insert(&mut self, ino: Ino, object: Ino, file: Arc<File>) {
         if self.cap == 0 {
             return;
         }
-        if !self.entries.contains_key(&ino)
-            && self.entries.len() >= self.cap
-            && let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, _, t))| *t)
-                .map(|(&k, _)| k)
-            && let Some((_, old, _)) = self.entries.remove(&victim)
-            && let Some(raw) = Arc::into_inner(old)
+        if let Some(&idx) = self.index.get(&ino)
+            && let Some(slot) = self.slots[idx].as_mut()
         {
-            crate::fd::defer_file_close(raw);
+            let old = std::mem::replace(&mut slot.file, file);
+            slot.object = object;
+            slot.referenced = true;
+            if let Some(raw) = Arc::into_inner(old) {
+                crate::fd::defer_file_close(raw);
+            }
+            return;
         }
-        self.tick = self.tick.wrapping_add(1);
-        if let Some((_, old, _)) = self.entries.insert(ino, (object, file, self.tick))
-            && let Some(raw) = Arc::into_inner(old)
-        {
-            crate::fd::defer_file_close(raw);
+        let new_slot = RoFileSlot {
+            ino,
+            object,
+            file,
+            referenced: true,
+        };
+        if let Some(idx) = self.free.pop() {
+            self.slots[idx] = Some(new_slot);
+            self.index.insert(ino, idx);
+            return;
+        }
+        if self.slots.len() < self.cap {
+            let idx = self.slots.len();
+            self.slots.push(Some(new_slot));
+            self.index.insert(ino, idx);
+            return;
+        }
+        // CLOCK eviction: amortized O(1) across `slots[0..cap]`.
+        let n = self.slots.len();
+        loop {
+            let idx = self.hand % n;
+            self.hand = (idx + 1) % n;
+            if let Some(slot) = self.slots[idx].as_mut() {
+                if slot.referenced {
+                    slot.referenced = false;
+                    continue;
+                }
+                let victim_ino = slot.ino;
+                self.index.remove(&victim_ino);
+                let old = std::mem::replace(slot, new_slot);
+                self.index.insert(ino, idx);
+                if let Some(raw) = Arc::into_inner(old.file) {
+                    crate::fd::defer_file_close(raw);
+                }
+                return;
+            } else {
+                self.slots[idx] = Some(new_slot);
+                self.index.insert(ino, idx);
+                return;
+            }
         }
     }
 
     fn evict(&mut self, ino: Ino) {
-        if self.entries.is_empty() {
-            return;
-        }
-        if let Some((_, old, _)) = self.entries.remove(&ino)
-            && let Some(raw) = Arc::into_inner(old)
+        if let Some(idx) = self.index.remove(&ino)
+            && let Some(old) = self.slots[idx].take()
         {
-            crate::fd::defer_file_close(raw);
+            self.free.push(idx);
+            if let Some(raw) = Arc::into_inner(old.file) {
+                crate::fd::defer_file_close(raw);
+            }
         }
     }
 
     fn clear(&mut self) {
-        if self.entries.is_empty() {
+        if self.index.is_empty() && self.slots.is_empty() {
             return;
         }
-        for (_, (_, old, _)) in self.entries.drain() {
-            if let Some(raw) = Arc::into_inner(old) {
+        self.index.clear();
+        self.free.clear();
+        self.hand = 0;
+        for slot in self.slots.drain(..).flatten() {
+            if let Some(raw) = Arc::into_inner(slot.file) {
                 crate::fd::defer_file_close(raw);
             }
         }
@@ -11774,5 +11829,48 @@ mod tests {
         drop((r1, r2, a1, a2, r3, rb1, b1, rb2, rb3, b3));
         drop(s);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ro_file_cache_clock_eviction_reuse_and_replace() {
+        let mut cache = RoFileCache::with_cap(3);
+        let mk = || Arc::new(appine_hal::memfd(c"ro-cache-test").unwrap());
+        let (f1, f2, f3, f4, f5) = (mk(), mk(), mk(), mk(), mk());
+
+        cache.insert(1, 101, Arc::clone(&f1));
+        cache.insert(2, 102, Arc::clone(&f2));
+        cache.insert(3, 103, Arc::clone(&f3));
+        assert!(Arc::ptr_eq(&cache.get(1, 101).unwrap(), &f1));
+        assert!(cache.get(1, 999).is_none());
+
+        // All 3 slots have referenced=true; CLOCK clears bits on pass 1 and evicts slot 0 (ino 1).
+        cache.insert(4, 104, Arc::clone(&f4));
+        assert!(cache.get(1, 101).is_none());
+        assert!(Arc::ptr_eq(&cache.get(4, 104).unwrap(), &f4));
+        // Touch ino 2 so ino 3 is the next CLOCK victim (second-chance gives ino 2 a pass).
+        assert!(Arc::ptr_eq(&cache.get(2, 102).unwrap(), &f2));
+        cache.insert(5, 105, Arc::clone(&f5));
+        assert!(cache.get(3, 103).is_none());
+        assert!(Arc::ptr_eq(&cache.get(2, 102).unwrap(), &f2));
+        assert!(Arc::ptr_eq(&cache.get(5, 105).unwrap(), &f5));
+
+        // Evicting frees a slot that the next insert reuses without growing `slots`.
+        cache.evict(4);
+        assert!(cache.get(4, 104).is_none());
+        assert_eq!(cache.free.len(), 1);
+        cache.insert(6, 106, Arc::clone(&f1));
+        assert!(cache.free.is_empty());
+        assert_eq!(cache.slots.len(), 3);
+        assert!(Arc::ptr_eq(&cache.get(6, 106).unwrap(), &f1));
+
+        // In-place overwrite replaces the Arc without growing.
+        let f6_new = mk();
+        cache.insert(6, 106, Arc::clone(&f6_new));
+        assert!(Arc::ptr_eq(&cache.get(6, 106).unwrap(), &f6_new));
+        assert_eq!(cache.slots.len(), 3);
+
+        cache.clear();
+        assert!(cache.index.is_empty());
+        assert!(cache.slots.is_empty());
     }
 }

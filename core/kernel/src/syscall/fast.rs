@@ -72,7 +72,9 @@ use super::fs::{
 };
 use super::{PATH_MAX, SysResult};
 use crate::errno::Errno;
-use crate::fd::{FastFdMeta, FastInetFd, FastPipeFd, FastRoReg, FastRoRegIo, FastTtyFd};
+use crate::fd::{
+    FastFdMeta, FastInetFd, FastPipeFd, FastRoReg, FastRoRegIo, FastTtyFd, SharedFastFds,
+};
 use crate::futex::{Enqueued, Key};
 use crate::itimer::Expiry;
 use crate::kernel::{Shared, Tid};
@@ -705,6 +707,25 @@ pub(crate) fn record_native_stat_cache(
     }
 }
 
+/// Borrowed (zero-atomic ST) or owned (MT `SharedFastFds` read-lock) handle for BKL-free
+/// read-only regular-file I/O.
+pub(crate) enum FastRoIoRef<'a> {
+    Borrowed(&'a FastRoRegIo),
+    Owned(FastRoRegIo),
+}
+
+impl std::ops::Deref for FastRoIoRef<'_> {
+    type Target = FastRoRegIo;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(o) => o,
+        }
+    }
+}
+
 /// The state a thread records for syscalls without the BKL.
 pub(crate) struct Fast {
     /// [`Shared::fast_epoch`] when recorded.
@@ -717,6 +738,8 @@ pub(crate) struct Fast {
     fd_meta_epoch: Arc<AtomicU64>,
     fd_meta_epoch_seen: u64,
     open_fl_epoch_seen: u64,
+    ro_fl_epoch_seen: u64,
+    shared_fast: Option<Arc<RwLock<SharedFastFds>>>,
     pipes: Vec<Option<FastPipeFd>>,
     ttys: Vec<Option<FastTtyFd>>,
     inets: Vec<Option<FastInetFd>>,
@@ -850,6 +873,10 @@ impl Fast {
         };
         let fds = t.fds.borrow();
         let ro_regs_synced = task.native_exec.get();
+        let open_fl_epoch_seen = shared.open_fl_epoch();
+        let ro_fl_epoch_seen = shared.ro_fl_epoch();
+        fds.sync_shared_fast_fl(open_fl_epoch_seen, ro_fl_epoch_seen);
+        let shared_fast = fds.shared_fast().cloned();
         Fast {
             epoch,
             fd_epoch: fds.pipe_epoch().clone(),
@@ -859,16 +886,22 @@ impl Fast {
             ro_regs_synced,
             fd_meta_epoch: fds.meta_epoch().clone(),
             fd_meta_epoch_seen: fds.meta_epoch().load(Ordering::Acquire),
-            open_fl_epoch_seen: shared.open_fl_epoch(),
+            open_fl_epoch_seen,
+            ro_fl_epoch_seen,
+            shared_fast: shared_fast.clone(),
             pipes: fds.fast_pipes(),
             ttys: fds.fast_ttys(),
             inets: fds.fast_inets(),
-            ro_regs: if ro_regs_synced {
+            ro_regs: if ro_regs_synced && shared_fast.is_none() {
                 fds.fast_ro_regs()
             } else {
                 Vec::new()
             },
-            fd_metas: fds.fast_fd_metas(),
+            fd_metas: if shared_fast.is_none() {
+                fds.fast_fd_metas()
+            } else {
+                Vec::new()
+            },
             nofile_soft,
             pgid,
             traced: crate::debug::tracing(),
@@ -909,8 +942,36 @@ impl Fast {
         let meta_epoch = fds.meta_epoch();
         let meta_seen = meta_epoch.load(Ordering::Acquire);
         let fl_seen = shared.open_fl_epoch();
+        let ro_fl_seen = shared.ro_fl_epoch();
         let fl_changed = fl_seen != self.open_fl_epoch_seen;
-        if !Arc::ptr_eq(meta_epoch, &self.fd_meta_epoch) || fl_changed {
+        let ro_fl_changed = ro_fl_seen != self.ro_fl_epoch_seen;
+        let table_switched = !Arc::ptr_eq(meta_epoch, &self.fd_meta_epoch);
+        if table_switched || (self.shared_fast.is_none() && fds.shared_fast().is_some()) {
+            self.shared_fast = fds.shared_fast().cloned();
+        }
+        if self.shared_fast.is_some() {
+            // Multi-threaded `CLONE_FILES` table: `SharedFastFds` stays continuously up to date in
+            // O(1) on every slot mutation, so avoid per-thread O(N) `Vec` copies on every refresh.
+            fds.sync_shared_fast_fl(fl_seen, ro_fl_seen);
+            self.fd_meta_epoch = meta_epoch.clone();
+            self.fd_meta_epoch_seen = meta_seen.wrapping_sub(1);
+            self.open_fl_epoch_seen = fl_seen;
+            self.ro_fl_epoch_seen = ro_fl_seen;
+            if !self.fd_metas.is_empty() {
+                self.fd_metas.clear();
+            }
+            if task.native_exec.get() {
+                let reg_epoch = fds.ro_reg_epoch();
+                self.ro_reg_epoch = reg_epoch.clone();
+                self.ro_reg_epoch_seen = reg_epoch.load(Ordering::Acquire).wrapping_sub(1);
+                if !self.ro_regs.is_empty() {
+                    self.ro_regs.clear();
+                }
+                self.ro_regs_synced = true;
+            }
+            return;
+        }
+        if table_switched || fl_changed {
             self.fd_meta_epoch = meta_epoch.clone();
             self.fd_meta_epoch_seen = meta_seen;
             self.open_fl_epoch_seen = fl_seen;
@@ -936,9 +997,11 @@ impl Fast {
         if task.native_exec.get() {
             let reg_epoch = fds.ro_reg_epoch();
             let reg_seen = reg_epoch.load(Ordering::Acquire);
-            if !self.ro_regs_synced || fl_changed || !Arc::ptr_eq(reg_epoch, &self.ro_reg_epoch) {
+            if !self.ro_regs_synced || ro_fl_changed || !Arc::ptr_eq(reg_epoch, &self.ro_reg_epoch)
+            {
                 self.ro_reg_epoch = reg_epoch.clone();
                 self.ro_reg_epoch_seen = reg_seen;
+                self.ro_fl_epoch_seen = ro_fl_seen;
                 fds.fill_fast_ro_regs(&mut self.ro_regs);
                 self.ro_regs_synced = true;
             } else if reg_seen != self.ro_reg_epoch_seen {
@@ -960,6 +1023,8 @@ impl Fast {
                 }
                 self.ro_reg_epoch_seen = reg_seen;
             }
+        } else if ro_fl_changed {
+            self.ro_fl_epoch_seen = ro_fl_seen;
         }
     }
 
@@ -1281,6 +1346,27 @@ impl Fast {
         self.recvfrom(fd, len, flags, addr)
     }
 
+    /// Looks up `FastFdMeta` for `fd` from the zero-lock per-thread snapshot when valid, or from
+    /// the multi-threaded `SharedFastFds` read lock otherwise.
+    #[inline]
+    fn lookup_fd_meta(&self, shared: &Shared, fd: usize, need_fl: bool) -> Option<FastFdMeta> {
+        if self.shared_fast.is_none() {
+            if self.fd_meta_epoch.load(Ordering::Acquire) != self.fd_meta_epoch_seen {
+                return None;
+            }
+            if need_fl && shared.open_fl_epoch() != self.open_fl_epoch_seen {
+                return None;
+            }
+            return *self.fd_metas.get(fd)?;
+        }
+        let sf = self.shared_fast.as_ref()?;
+        let g = sf.read().unwrap_or_else(PoisonError::into_inner);
+        if need_fl && g.open_fl_epoch != shared.open_fl_epoch() {
+            return None;
+        }
+        *g.metas.get(fd)?
+    }
+
     /// BKL-free `fcntl(F_GETFD / F_GETFL)` fast path (shared across Tier 1/2/3).
     #[inline]
     fn fcntl(&self, shared: &Shared, fd: i32, cmd: u32) -> Option<SysResult> {
@@ -1289,14 +1375,8 @@ impl Fast {
         if cmd != F_GETFD && cmd != F_GETFL {
             return None;
         }
-        if self.fd_meta_epoch.load(Ordering::Acquire) != self.fd_meta_epoch_seen {
-            return None;
-        }
-        if cmd == F_GETFL && shared.open_fl_epoch() != self.open_fl_epoch_seen {
-            return None;
-        }
         let fd = usize::try_from(fd).ok()?;
-        let meta = (*self.fd_metas.get(fd)?)?;
+        let meta = self.lookup_fd_meta(shared, fd, cmd == F_GETFL)?;
         Some(Ok(if cmd == F_GETFD {
             u64::from(meta.cloexec)
         } else {
@@ -1318,6 +1398,44 @@ impl Fast {
         self.fcntl(shared, fd, cmd)
     }
 
+    /// BKL-free `epoll_ctl` `-EPERM` fast reject for known non-pollable descriptors (such as Go's
+    /// `os.newFile` probing regular files with `EPOLL_CTL_ADD` after `openat`). The caller must
+    /// have already verified `event` readability when `op != EPOLL_CTL_DEL`.
+    pub(crate) fn native_epoll_ctl_eperm(
+        &self,
+        task: &Task,
+        epfd: i32,
+        fd: i32,
+    ) -> Option<SysResult> {
+        if !self.native_fast_allowed(task) {
+            return None;
+        }
+        let epfd = usize::try_from(epfd).ok()?;
+        let fd = usize::try_from(fd).ok()?;
+        let (ep_exists, target_eperm) = if let Some(sf) = self.shared_fast.as_ref() {
+            let g = sf.read().unwrap_or_else(PoisonError::into_inner);
+            (
+                g.metas.get(epfd).and_then(|m| *m).is_some(),
+                g.metas
+                    .get(fd)
+                    .and_then(|m| *m)
+                    .is_some_and(|m| m.epoll_eperm),
+            )
+        } else {
+            if self.fd_meta_epoch.load(Ordering::Acquire) != self.fd_meta_epoch_seen {
+                return None;
+            }
+            (
+                self.fd_metas.get(epfd).and_then(|m| *m).is_some(),
+                self.fd_metas
+                    .get(fd)
+                    .and_then(|m| *m)
+                    .is_some_and(|m| m.epoll_eperm),
+            )
+        };
+        (ep_exists && target_eperm).then_some(Err(Errno::EPERM))
+    }
+
     /// BKL-free `getpeername` `ENOTCONN` fast path for Tier 3 native RPCs.
     pub(crate) fn native_getpeername(&self, task: &Task, fd: i32) -> Option<SysResult> {
         if !self.native_fast_allowed(task) {
@@ -1327,32 +1445,52 @@ impl Fast {
     }
 
     /// Returns the BKL-free read-only regular-file I/O handle for `fd` when eligible:
-    /// tracing/seccomp off, zero active inotify watches, matching epochs (`fast`, `ro_reg`,
-    /// `open_fl`), undetached clean store `FastRoRegIo`, and fresh `atime` (no update due).
-    pub(crate) fn native_ro_reg_io(
-        &self,
+    /// tracing/seccomp off, zero active inotify watches, matching epochs (`fast`,
+    /// `ro_reg`/`shared_fast`, `ro_fl`), undetached clean store `FastRoRegIo`, and fresh `atime`
+    /// (no update due).
+    pub(crate) fn native_ro_reg_io<'a>(
+        &'a self,
         shared: &Shared,
         task: &Task,
         fd: i32,
-    ) -> Option<&FastRoRegIo> {
+    ) -> Option<FastRoIoRef<'a>> {
         if !self.native_fast_allowed(task)
             || !self.ro_regs_synced
             || shared.has_inotify_watches()
             || shared.fast_epoch() != self.epoch
-            || shared.open_fl_epoch() != self.open_fl_epoch_seen
-            || self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen
         {
             return None;
         }
         let fd = usize::try_from(fd).ok()?;
+        let p = self.paths.as_ref()?;
+        if let Some(sf) = self.shared_fast.as_ref() {
+            let (ino, io) = {
+                let g = sf.read().unwrap_or_else(PoisonError::into_inner);
+                if g.ro_fl_epoch != shared.ro_fl_epoch() {
+                    return None;
+                }
+                let FastRoReg::Store { ino, io: Some(io) } = g.ro_regs.get(fd)?.as_ref()? else {
+                    return None;
+                };
+                (*ino, io.clone())
+            };
+            if io.pos.is_detached() || !p.vfs.atime_is_fresh(ino, io.noatime) {
+                return None;
+            }
+            return Some(FastRoIoRef::Owned(io));
+        }
+        if shared.ro_fl_epoch() != self.ro_fl_epoch_seen
+            || self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen
+        {
+            return None;
+        }
         let FastRoReg::Store { ino, io: Some(io) } = self.ro_regs.get(fd)?.as_ref()? else {
             return None;
         };
-        if io.pos.is_detached() {
+        if io.pos.is_detached() || !p.vfs.atime_is_fresh(*ino, io.noatime) {
             return None;
         }
-        let p = self.paths.as_ref()?;
-        p.vfs.atime_is_fresh(*ino, io.noatime).then_some(io)
+        Some(FastRoIoRef::Borrowed(io))
     }
 
     fn native_fstat(
@@ -1361,22 +1499,39 @@ impl Fast {
         args: &[u64; 6],
         out_buf: &mut [u8; NATIVE_FAST_OUT_MAX],
     ) -> Option<(SysResult, NativeFastOut)> {
-        if !self.ro_regs_synced
-            || self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen
-        {
+        if !self.ro_regs_synced {
             return None;
         }
         let fd = usize::try_from(args[0] as i32).ok()?;
-        let enc = match self.ro_regs.get(fd)?.as_ref()? {
-            FastRoReg::Store { ino, .. } => {
-                let st = self.paths.as_ref()?.vfs.stat_ino(*ino)?;
+        enum Target {
+            Store(Ino),
+            Overlay(u64, u64),
+        }
+        let target = if let Some(sf) = self.shared_fast.as_ref() {
+            let g = sf.read().unwrap_or_else(PoisonError::into_inner);
+            match g.ro_regs.get(fd)?.as_ref()? {
+                FastRoReg::Store { ino, .. } => Target::Store(*ino),
+                FastRoReg::Overlay { mnt, ovl } => Target::Overlay(*mnt, *ovl),
+            }
+        } else {
+            if self.ro_reg_epoch.load(Ordering::Acquire) != self.ro_reg_epoch_seen {
+                return None;
+            }
+            match self.ro_regs.get(fd)?.as_ref()? {
+                FastRoReg::Store { ino, .. } => Target::Store(*ino),
+                FastRoReg::Overlay { mnt, ovl } => Target::Overlay(*mnt, *ovl),
+            }
+        };
+        let enc = match target {
+            Target::Store(ino) => {
+                let st = self.paths.as_ref()?.vfs.stat_ino(ino)?;
                 encode_stat(&st, ROOT_DEV)
             }
-            FastRoReg::Overlay { mnt, ovl } => {
+            Target::Overlay(mnt, ovl) => {
                 let ovl_paths = self.ovl.as_ref()?;
                 shared
                     .ovl_stat()
-                    .get_fstat(&ovl_paths.host_writers, *mnt, *ovl)?
+                    .get_fstat(&ovl_paths.host_writers, mnt, ovl)?
             }
         };
         out_buf[..128].copy_from_slice(&enc);
@@ -8588,6 +8743,183 @@ mod tests {
         assert!(
             !hit3,
             "openat(O_RDONLY) autoloading /dev/loop42 must invalidate OverlayStatCache"
+        );
+    }
+
+    #[test]
+    fn t17_scoped_setfl_epochs_shared_fast_fds_and_epoll_eperm() {
+        use crate::vfs::store::ROOT;
+
+        let fx = VfsFastFixture::new("t17-shared-fast");
+        let shared = fx.shared.clone();
+        let path_addr = fx.page;
+        let buf_addr = fx.page + 0x400;
+
+        let (task, mut fast, ro_fd, rw_fd, opath_fd, pipe_rd, epfd) = {
+            let k = shared.lock();
+            let task = k.tasks[&fx.pid].clone();
+            task.native_exec.set(true);
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let vfs = cx.vfs().unwrap();
+            let store = vfs.store();
+            let dir = store.mkdir(ROOT, b"etc", 0o755, 0, 0).unwrap();
+            let (f_ino, _) = store.create_file(dir, b"file.txt", 0o644, 0, 0).unwrap();
+            let _ = store.stat(ROOT).unwrap();
+            let _ = store.stat(dir).unwrap();
+            let _ = store.stat(f_ino).unwrap();
+            drop(vfs);
+
+            write_cstr(&cx, path_addr, b"/etc/file.txt");
+            let ro_fd =
+                super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, 0, 0).unwrap() as i32;
+            let rw_fd = super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, oflags::O_RDWR, 0)
+                .unwrap() as i32;
+            let opath_fd = super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, oflags::O_PATH, 0)
+                .unwrap() as i32;
+            super::super::fs::pipe2(&mut cx, buf_addr, 0).unwrap();
+            let mut pbuf = [0u8; 8];
+            cx.mm()
+                .read(UserSlice::new(buf_addr, 8), &mut pbuf)
+                .unwrap();
+            let pipe_rd = i32::from_le_bytes(pbuf[..4].try_into().unwrap());
+            let epfd = super::super::poll::epoll_create1(&mut cx, 0).unwrap() as i32;
+            let fast = Fast::new(&shared, cx.task, cx.t);
+            (task.clone(), fast, ro_fd, rw_fd, opath_fd, pipe_rd, epfd)
+        };
+
+        // 1. Single-threaded F_SETFL on an unshared fd must NOT bump global open_fl_epoch or ro_fl_epoch.
+        let open_ep0 = shared.open_fl_epoch();
+        let ro_ep0 = shared.ro_fl_epoch();
+        {
+            let k = shared.lock();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            super::super::fs::fcntl(
+                &mut cx,
+                rw_fd,
+                4, /* F_SETFL */
+                oflags::O_NONBLOCK as u64,
+            )
+            .unwrap();
+            assert_eq!(
+                shared.open_fl_epoch(),
+                open_ep0,
+                "unshared F_SETFL must not bump global open_fl_epoch"
+            );
+            assert_eq!(
+                shared.ro_fl_epoch(),
+                ro_ep0,
+                "O_NONBLOCK F_SETFL must not bump global ro_fl_epoch"
+            );
+            fast.refresh(&shared, cx.task, cx.t);
+        }
+        assert_eq!(
+            fast.native_fcntl(&shared, &task, rw_fd, 3 /* F_GETFL */),
+            Some(Ok(
+                (oflags::O_RDWR | oflags::O_NONBLOCK | oflags::O_LARGEFILE) as u64
+            ))
+        );
+
+        // 2. BKL-free epoll_ctl EPERM fast reject covers RO & RW regular files, rejects O_PATH/pipe/bad epfd.
+        assert_eq!(
+            fast.native_epoll_ctl_eperm(&task, epfd, ro_fd),
+            Some(Err(Errno::EPERM))
+        );
+        assert_eq!(
+            fast.native_epoll_ctl_eperm(&task, epfd, rw_fd),
+            Some(Err(Errno::EPERM))
+        );
+        assert_eq!(fast.native_epoll_ctl_eperm(&task, epfd, opath_fd), None);
+        assert_eq!(fast.native_epoll_ctl_eperm(&task, epfd, pipe_rd), None);
+        assert_eq!(fast.native_epoll_ctl_eperm(&task, 999, ro_fd), None);
+
+        // 3. Aliased (dup) F_SETFL(O_NONBLOCK) bumps open_fl_epoch but NOT ro_fl_epoch;
+        //    aliased F_SETFL(O_NOATIME) bumps BOTH.
+        let dup_fd = {
+            let k = shared.lock();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let dup_fd = super::super::fs::dup(&mut cx, ro_fd).unwrap() as i32;
+            super::super::fs::fcntl(
+                &mut cx,
+                dup_fd,
+                4, /* F_SETFL */
+                oflags::O_NONBLOCK as u64,
+            )
+            .unwrap();
+            assert_eq!(shared.open_fl_epoch(), open_ep0 + 1);
+            assert_eq!(
+                shared.ro_fl_epoch(),
+                ro_ep0,
+                "aliased O_NONBLOCK must not bump ro_fl_epoch"
+            );
+            super::super::fs::fcntl(
+                &mut cx,
+                dup_fd,
+                4, /* F_SETFL */
+                (oflags::O_NONBLOCK | oflags::O_NOATIME) as u64,
+            )
+            .unwrap();
+            assert_eq!(shared.open_fl_epoch(), open_ep0 + 2);
+            assert_eq!(
+                shared.ro_fl_epoch(),
+                ro_ep0 + 1,
+                "aliased O_NOATIME must bump ro_fl_epoch"
+            );
+            dup_fd
+        };
+
+        // 4. Multi-threaded CLONE_FILES (`ensure_shared_fast`): once activated, sibling open/close/F_SETFL
+        //    mutations keep `Fast` lookups BKL-free WITHOUT requiring another `fast.refresh()`.
+        {
+            let k = shared.lock();
+            let mut state = task.state.borrow_mut();
+            let cx = Cx::new(&shared, k, &task, &mut state);
+            cx.fds_mut()
+                .ensure_shared_fast(shared.open_fl_epoch(), shared.ro_fl_epoch());
+            fast.refresh(&shared, cx.task, cx.t);
+        }
+        assert!(fast.shared_fast.is_some());
+
+        // Mutate the shared FdTable as a sibling thread (open a new fd, F_SETFL it, close dup_fd)
+        // WITHOUT calling `fast.refresh()` on our thread.
+        let new_ro = {
+            let k = shared.lock();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let new_ro =
+                super::super::fs::openat(&mut cx, AT_FDCWD, path_addr, 0, 0).unwrap() as i32;
+            super::super::fs::fcntl(
+                &mut cx,
+                new_ro,
+                4, /* F_SETFL */
+                oflags::O_NONBLOCK as u64,
+            )
+            .unwrap();
+            super::super::fs::close(&mut cx, dup_fd).unwrap();
+            new_ro
+        };
+
+        assert_eq!(
+            fast.native_fcntl(&shared, &task, new_ro, 3 /* F_GETFL */),
+            Some(Ok((oflags::O_NONBLOCK | oflags::O_LARGEFILE) as u64)),
+            "SharedFastFds must reflect sibling openat + unshared F_SETFL without refresh"
+        );
+        assert_eq!(
+            fast.native_fcntl(&shared, &task, dup_fd, 3 /* F_GETFL */),
+            None,
+            "SharedFastFds must immediately reflect sibling close"
+        );
+        assert_eq!(
+            fast.native_epoll_ctl_eperm(&task, epfd, new_ro),
+            Some(Err(Errno::EPERM))
+        );
+        let mut out = [0u8; 512];
+        assert!(
+            fast.native_fstat(&shared, &[new_ro as u64, buf_addr, 0, 0, 0, 0], &mut out)
+                .is_some(),
+            "SharedFastFds must keep native_fstat BKL-free across sibling fd mutations"
         );
     }
 }

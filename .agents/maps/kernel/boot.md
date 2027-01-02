@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: Machine::kill_all and Machine::trim_memory synchronously drop any idle --zygote warm spare)
+> Maintained: 2027-01-02 (targeted verification only since the full mapping; latest change: start_kernel raises host fd limit before Vfs::open_with_devices so RoFileCache sizes against the raised limit)
 
 ## Responsibilities
 
@@ -63,9 +63,9 @@ terminal bridge behaviour (`kernel/tty`).
   rejects `Tier::Dbt` / `Tier::DirectArena` / `Tier::Native` with `RunError::TierUnavailable` when
   `!Dbt::is_supported()`, `!direct_arena::is_supported()` (for `Tier::DirectArena`), or
   `native::resolve_helper_launch(options.native_guest.as_deref())` returns `None` (for
-  `Tier::Native`) before opening the store, opens `Vfs::open_with_devices(dir, gpu, audio,
-  display)`, raises the host fd limit, and installs the engine fault guard when `bug::contain()`
-  is enabled.
+  `Tier::Native`) before opening the store, raises the host fd limit
+  (`appine_hal::raise_fd_limit()`), opens `Vfs::open_with_devices(dir, gpu, audio, display)`, and
+  installs the engine fault guard when `bug::contain()` is enabled.
 - Under the BKL, startup installs the store's deferred-commit waker (`shared.timers.signal()`),
   `guard_with_bkl(shared.id())`, `Kernel::native_guest` (`Option<Arc<HelperLaunch>>`),
   `Kernel::dbt_cache` (`DbtDiskCache::new` using `options.dbt_cache_dir` or `vfs.store().dbt_cache_dir()` when `options.tier.uses_dbt()` and `vfs`

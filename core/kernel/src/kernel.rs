@@ -448,9 +448,13 @@ pub(crate) struct Kernel {
     shutting_down_flag: Arc<AtomicBool>,
     /// Shared with [`Shared::ovl_stat`]: generation-invalidated OverlayFS path-stat cache.
     ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
-    /// Shared with [`Shared::open_fl_epoch`]: bumped whenever `F_SETFL`, `FIONBIO`, `FIOASYNC`,
-    /// or `mq_getsetattr` mutates an `OpenFile::flags` value, invalidating BKL-free `F_GETFL`.
+    /// Shared with [`Shared::open_fl_epoch`]: bumped whenever an aliased `OpenFile::flags` is
+    /// mutated (`F_SETFL`/`FIONBIO`/`FIOASYNC`/`mq_getsetattr`), invalidating BKL-free `F_GETFL`.
     open_fl_epoch: Arc<AtomicU64>,
+    /// Shared with [`Shared::ro_fl_epoch`]: bumped only when an aliased `OpenFile`'s `O_NOATIME`
+    /// or `O_ASYNC` bit changes, invalidating BKL-free read-only regular-file I/O without letting
+    /// `O_NONBLOCK` updates thrash `FastRoRegIo`.
+    ro_fl_epoch: Arc<AtomicU64>,
     /// Shared with [`Shared::inotify_active`] and [`crate::syscall::inotify::Registry`]: true iff
     /// any inotify watch is registered anywhere in this kernel (gates BKL-free regular-file reads).
     inotify_active: Arc<AtomicBool>,
@@ -588,6 +592,7 @@ impl Kernel {
             shutting_down_flag: Arc::new(AtomicBool::new(false)),
             ovl_stat: Arc::new(crate::syscall::fast::OverlayStatCache::new()),
             open_fl_epoch: Arc::new(AtomicU64::new(0)),
+            ro_fl_epoch: Arc::new(AtomicU64::new(0)),
             inotify_active,
             display_paths: RefCell::new(std::array::from_fn(|_| None)),
         }
@@ -601,9 +606,15 @@ impl Kernel {
         self.ovl_stat.invalidate();
     }
 
-    /// Marks BKL-free `fcntl(F_GETFL)` snapshots stale after mutating an `OpenFile::flags`.
+    /// Marks BKL-free `fcntl(F_GETFL)` snapshots stale after mutating an aliased `OpenFile::flags`.
     pub(crate) fn open_fl_changed(&self) {
         self.open_fl_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Marks BKL-free read-only regular-file I/O snapshots stale after mutating `O_NOATIME` or
+    /// `O_ASYNC` on an aliased `OpenFile`.
+    pub(crate) fn ro_fl_changed(&self) {
+        self.ro_fl_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Interns a short clean canonical absolute `display_path` under the BKL.
@@ -1150,8 +1161,10 @@ pub(crate) struct Shared {
     /// Generation-invalidated BKL-free cache for OverlayFS path-stat/readlink/access lookups
     /// and read-only OverlayFS `fstat` inside container root filesystems.
     ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
-    /// Bumped whenever any `OpenFile::flags` is mutated (`F_SETFL`/`FIONBIO`/`FIOASYNC`/`mq_getsetattr`).
+    /// Bumped whenever an aliased `OpenFile::flags` is mutated (`F_SETFL`/`FIONBIO`/`FIOASYNC`/`mq_getsetattr`).
     open_fl_epoch: Arc<AtomicU64>,
+    /// Bumped only when an aliased `OpenFile`'s `O_NOATIME`/`O_ASYNC` bit changes.
+    ro_fl_epoch: Arc<AtomicU64>,
     /// True iff any inotify watch is registered (gates BKL-free regular-file `read`/`pread64`).
     inotify_active: Arc<AtomicBool>,
 }
@@ -1189,6 +1202,7 @@ impl Shared {
         let shutting_down = kernel.shutting_down_flag.clone();
         let ovl_stat = kernel.ovl_stat.clone();
         let open_fl_epoch = kernel.open_fl_epoch.clone();
+        let ro_fl_epoch = kernel.ro_fl_epoch.clone();
         let inotify_active = kernel.inotify_active.clone();
         Shared {
             kernel: Mutex::new(kernel),
@@ -1206,6 +1220,7 @@ impl Shared {
             futexes: Futexes::new(),
             ovl_stat,
             open_fl_epoch,
+            ro_fl_epoch,
             inotify_active,
         }
     }
@@ -1340,9 +1355,14 @@ impl Shared {
         self.fast.load(Ordering::Acquire)
     }
 
-    /// Generation of `OpenFile::flags` mutations (checked by BKL-free `fcntl(F_GETFL)`).
+    /// Generation of aliased `OpenFile::flags` mutations (checked by BKL-free `fcntl(F_GETFL)`).
     pub(crate) fn open_fl_epoch(&self) -> u64 {
         self.open_fl_epoch.load(Ordering::Acquire)
+    }
+
+    /// Generation of aliased `O_NOATIME`/`O_ASYNC` mutations (checked by BKL-free regular reads).
+    pub(crate) fn ro_fl_epoch(&self) -> u64 {
+        self.ro_fl_epoch.load(Ordering::Acquire)
     }
 
     /// True iff any inotify watch is registered anywhere in this kernel.

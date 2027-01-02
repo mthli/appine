@@ -7646,6 +7646,443 @@ fn tier3_t14_inproc_trim_and_shutdown() {
 }
 
 #[test]
+fn tier3_phase9_inline_io_mt_fast_fds_and_epoll_eperm() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("skipping tier3_phase9_inline_io_mt_fast_fds_and_epoll_eperm: no C compiler");
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_p9.so");
+    let (_, guest_src_base) = output("tier3_p9_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_p9_bin");
+    let (_, rootfs_dir) = output("tier3_p9_rootfs");
+    let (_, tar_base) = output("tier3_p9_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let (_, store_dir) = output("tier3_p9_store");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        rootfs_dir.clone(),
+        tar_path.clone(),
+        store_dir.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+#include <stddef.h>
+
+#define SYS_epoll_create1  20
+#define SYS_epoll_ctl      21
+#define SYS_epoll_pwait    22
+#define SYS_dup            23
+#define SYS_fcntl          25
+#define SYS_mkdirat        34
+#define SYS_unlinkat       35
+#define SYS_fchmodat       53
+#define SYS_openat         56
+#define SYS_close          57
+#define SYS_pipe2          59
+#define SYS_read           63
+#define SYS_write          64
+#define SYS_fstat          80
+#define SYS_utimensat      88
+#define SYS_exit           93
+#define SYS_exit_group     94
+#define SYS_futex          98
+#define SYS_sigaltstack    132
+#define SYS_rt_sigaction   134
+#define SYS_rt_sigprocmask 135
+#define SYS_clone          220
+#define SYS_mmap           222
+#define SYS_preadv2        286
+#define SYS_pwritev2       287
+
+#define AT_FDCWD           (-100)
+#define AT_REMOVEDIR       0x200
+#define O_RDONLY           0
+#define O_RDWR             2
+#define O_CREAT            0100
+#define O_TRUNC            01000
+#define O_NONBLOCK         04000
+#define O_NOATIME          01000000
+#define O_PATH             010000000
+#define F_GETFD            1
+#define F_GETFL            3
+#define F_SETFL            4
+#define EPOLL_CTL_ADD      1
+#define EPOLL_CTL_DEL      2
+#define EPOLLIN            1u
+#define RWF_NOAPPEND       0x20
+#define SIGUSR1            10
+#define SIG_BLOCK          0
+#define SIG_UNBLOCK        1
+#define SIG_SETMASK        2
+#define SS_DISABLE         2u
+#define PROT_NONE          0
+#define PROT_READ          1
+#define PROT_WRITE         2
+#define MAP_PRIVATE        0x02
+#define MAP_ANONYMOUS      0x20
+#define EPERM              1
+#define EBADF              9
+#define EFAULT             14
+#define CLONE_VM           0x00000100ULL
+#define CLONE_FS           0x00000200ULL
+#define CLONE_FILES        0x00000400ULL
+#define CLONE_SIGHAND      0x00000800ULL
+#define CLONE_THREAD       0x00010000ULL
+#define FUTEX_WAIT         0
+#define FUTEX_WAKE         1
+
+struct k_iovec { void *base; size_t len; };
+struct k_sigaction { uint64_t handler; uint64_t flags; uint64_t restorer; uint64_t mask; };
+struct k_stack { uint64_t sp; uint32_t flags; uint32_t pad; uint64_t size; };
+struct k_epoll_event { uint32_t events; uint32_t pad; uint64_t data; };
+struct k_timespec { int64_t sec; int64_t nsec; };
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory");
+    return x0;
+}
+
+static void die(const char *msg, int code) {
+    size_t n = 0;
+    while (msg[n]) n++;
+    sc6(SYS_write, 2, (long)msg, (long)n, 0, 0, 0);
+    sc6(SYS_exit_group, code, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+extern long spawn_thread(uint64_t flags, void *stack_top, void (*fn)(void *), void *arg);
+__asm__(
+    ".global spawn_thread\n"
+    ".type spawn_thread, %function\n"
+    "spawn_thread:\n"
+    "  stp x29, x30, [sp, #-32]!\n"
+    "  stp x19, x20, [sp, #16]\n"
+    "  mov x19, x2\n"
+    "  mov x20, x3\n"
+    "  mov x8, #220\n"
+    "  mov x2, #0\n"
+    "  mov x3, #0\n"
+    "  mov x4, #0\n"
+    "  svc #0\n"
+    "  cbnz x0, 1f\n"
+    "  mov x0, x20\n"
+    "  blr x19\n"
+    "  mov x0, #0\n"
+    "  mov x8, #93\n"
+    "  svc #0\n"
+    "1:\n"
+    "  ldp x19, x20, [sp, #16]\n"
+    "  ldp x29, x30, [sp], #32\n"
+    "  ret\n"
+);
+
+static void dummy_sig_handler(int s) { (void)s; }
+
+struct WorkerArg {
+    int id;
+    int epfd;
+    int shared_ro_fd;
+    volatile uint32_t *done;
+    volatile int *fail_code;
+};
+
+static void fmt_ro_path(char *dst, int idx) {
+    const char *pfx = "/ro/f";
+    int n = 0;
+    while (pfx[n]) { dst[n] = pfx[n]; n++; }
+    dst[n++] = (char)('0' + (idx / 100) % 10);
+    dst[n++] = (char)('0' + (idx / 10) % 10);
+    dst[n++] = (char)('0' + idx % 10);
+    dst[n] = '\0';
+}
+
+static void mt_worker(void *arg) {
+    struct WorkerArg *w = (struct WorkerArg *)arg;
+    char path[32];
+    uint8_t buf[64];
+    uint8_t st[128];
+    struct k_epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.pad = 0;
+    ev.data = (uint64_t)w->id;
+
+    for (int iter = 0; iter < 40; iter++) {
+        int idx = (w->id * 40 + iter) % 160;
+        fmt_ro_path(path, idx);
+        long fd = sc6(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+        if (fd < 0) { *w->fail_code = 101; break; }
+
+        /* Exercise unshared F_SETFL + F_GETFL + epoll_ctl EPERM + fstat + read under MT CLONE_FILES. */
+        if (sc6(SYS_fcntl, fd, F_SETFL, O_NONBLOCK, 0, 0, 0) != 0) { *w->fail_code = 102; break; }
+        long fl = sc6(SYS_fcntl, fd, F_GETFL, 0, 0, 0, 0);
+        if ((fl & O_NONBLOCK) == 0) { *w->fail_code = 103; break; }
+        if (sc6(SYS_epoll_ctl, w->epfd, EPOLL_CTL_ADD, fd, (long)&ev, 0, 0) != -EPERM) {
+            *w->fail_code = 104; break;
+        }
+        if (sc6(SYS_fstat, fd, (long)st, 0, 0, 0, 0) != 0) { *w->fail_code = 105; break; }
+        long r = sc6(SYS_read, fd, (long)buf, sizeof(buf), 0, 0, 0);
+        if (r != 16 || buf[0] != (uint8_t)(idx & 0xff) || buf[15] != (uint8_t)((idx ^ 0x5a) & 0xff)) {
+            *w->fail_code = 106; break;
+        }
+        /* Also test MT rt_sigaction pure-query + bad-oact fault isolation. */
+        struct k_sigaction q;
+        if (sc6(SYS_rt_sigaction, SIGUSR1, 0, (long)&q, 8, 0, 0) != 0) { *w->fail_code = 107; break; }
+        if (q.handler != (uint64_t)(uintptr_t)dummy_sig_handler) { *w->fail_code = 108; break; }
+
+        /* Read from shared_ro_fd concurrently while sibling threads open/close. */
+        struct k_iovec riv;
+        riv.base = buf;
+        riv.len = 16;
+        if (sc6(SYS_preadv2, w->shared_ro_fd, (long)&riv, 1, 0, 0, 0) != 16 || buf[0] != 0) {
+            *w->fail_code = 109; break;
+        }
+        if (sc6(SYS_close, fd, 0, 0, 0, 0, 0) != 0) { *w->fail_code = 110; break; }
+    }
+    __atomic_fetch_add(w->done, 1u, __ATOMIC_RELEASE);
+    sc6(SYS_futex, (long)w->done, FUTEX_WAKE, 1, 0, 0, 0);
+}
+
+void _start(void) {
+    /* Map an inaccessible guard page for hostile EFAULT checks. */
+    long guard = sc6(SYS_mmap, 0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (guard < 0) die("mmap guard\n", 1);
+    long ro_page = sc6(SYS_mmap, 0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ro_page < 0) die("mmap ro\n", 2);
+
+    /* 1. T16: rt_sigaction set-only, query-only, swap, and EFAULT-before-mutation. */
+    struct k_sigaction act = { (uint64_t)(uintptr_t)dummy_sig_handler, 0, 0, 0 };
+    struct k_sigaction old = { 0, 0, 0, 0 };
+    if (sc6(SYS_rt_sigaction, SIGUSR1, (long)&act, 0, 8, 0, 0) != 0) die("sigact set\n", 3);
+    if (sc6(SYS_rt_sigaction, SIGUSR1, 0, (long)&old, 8, 0, 0) != 0) die("sigact query\n", 4);
+    if (old.handler != (uint64_t)(uintptr_t)dummy_sig_handler) die("sigact handler\n", 5);
+    struct k_sigaction act_ign = { 1, 0, 0, 0 };
+    if (sc6(SYS_rt_sigaction, SIGUSR1, (long)&act_ign, ro_page, 8, 0, 0) != -EFAULT) {
+        die("sigact ro oact\n", 6);
+    }
+    if (sc6(SYS_rt_sigaction, SIGUSR1, 0, (long)&old, 8, 0, 0) != 0 ||
+        old.handler != (uint64_t)(uintptr_t)dummy_sig_handler) {
+        die("sigact mutated on efault\n", 7);
+    }
+    if (sc6(SYS_rt_sigaction, SIGUSR1, guard, 0, 8, 0, 0) != -EFAULT) die("sigact bad act\n", 8);
+
+    /* 2. T16: rt_sigprocmask set/query/swap + EFAULT-before-mutation. */
+    uint64_t m_usr1 = 1ULL << (SIGUSR1 - 1);
+    uint64_t m_old = 0;
+    if (sc6(SYS_rt_sigprocmask, SIG_BLOCK, (long)&m_usr1, 0, 8, 0, 0) != 0) die("sigmask set\n", 9);
+    if (sc6(SYS_rt_sigprocmask, SIG_SETMASK, 0, (long)&m_old, 8, 0, 0) != 0 ||
+        (m_old & m_usr1) == 0) die("sigmask query\n", 10);
+    if (sc6(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)&m_usr1, ro_page, 8, 0, 0) != -EFAULT) {
+        die("sigmask ro oset\n", 11);
+    }
+    m_old = 0;
+    if (sc6(SYS_rt_sigprocmask, SIG_SETMASK, 0, (long)&m_old, 8, 0, 0) != 0 ||
+        (m_old & m_usr1) == 0) die("sigmask mutated on efault\n", 12);
+    if (sc6(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)&m_usr1, (long)&m_old, 8, 0, 0) != 0) {
+        die("sigmask swap\n", 13);
+    }
+
+    /* 3. T16: sigaltstack query + EFAULT-before-mutation. */
+    struct k_stack oss = { 0, 0, 0, 0 };
+    if (sc6(SYS_sigaltstack, 0, (long)&oss, 0, 0, 0, 0) != 0 || (oss.flags & SS_DISABLE) == 0) {
+        die("sigaltstack query\n", 14);
+    }
+    if (sc6(SYS_sigaltstack, guard, 0, 0, 0, 0, 0) != -EFAULT) die("sigaltstack bad uss\n", 15);
+    if (sc6(SYS_sigaltstack, 0, ro_page, 0, 0, 0, 0) != -EFAULT) die("sigaltstack ro uoss\n", 16);
+
+    /* 4. T16: pwritev2 / preadv2 (musl pwrite/pread ABI) + EFAULT + single-path *at inline syscalls. */
+    if (sc6(SYS_mkdirat, AT_FDCWD, (long)"/tmp_p9", 0755, 0, 0, 0) != 0) die("mkdirat\n", 17);
+    if (sc6(SYS_fchmodat, AT_FDCWD, (long)"/tmp_p9", 0700, 0, 0, 0) != 0) die("fchmodat\n", 18);
+    struct k_timespec ts[2] = { { 1700000000, 0 }, { 1700000001, 0 } };
+    if (sc6(SYS_utimensat, AT_FDCWD, (long)"/tmp_p9", (long)ts, 0, 0, 0) != 0) die("utimensat\n", 19);
+    if (sc6(SYS_unlinkat, AT_FDCWD, guard, 0, 0, 0, 0) != -EFAULT) die("unlinkat efault\n", 20);
+
+    long rw_fd = sc6(SYS_openat, AT_FDCWD, (long)"/tmp_p9/db.bin",
+                     O_RDWR | O_CREAT | O_TRUNC, 0644, 0, 0);
+    if (rw_fd < 0) die("open rw\n", 21);
+    static uint8_t wbuf[4096];
+    static uint8_t rbuf[4096];
+    for (size_t i = 0; i < sizeof(wbuf); i++) wbuf[i] = (uint8_t)((i * 13u) ^ 0xa5u);
+    struct k_iovec wiv = { wbuf, sizeof(wbuf) };
+    if (sc6(SYS_pwritev2, rw_fd, (long)&wiv, 1, 0, 0, RWF_NOAPPEND) != 4096) die("pwritev2 4k\n", 22);
+    uint8_t tail4[4] = { 0x11, 0x22, 0x33, 0x44 };
+    struct k_iovec wiv4 = { tail4, 4 };
+    if (sc6(SYS_pwritev2, rw_fd, (long)&wiv4, 1, 4096, 0, RWF_NOAPPEND) != 4) die("pwritev2 4b\n", 23);
+    struct k_iovec bad_iv = { (void *)(uintptr_t)guard, 16 };
+    if (sc6(SYS_pwritev2, rw_fd, (long)&bad_iv, 1, 0, 0, RWF_NOAPPEND) != -EFAULT) {
+        die("pwritev2 efault\n", 24);
+    }
+    struct k_iovec riv = { rbuf, sizeof(rbuf) };
+    if (sc6(SYS_preadv2, rw_fd, (long)&riv, 1, 0, 0, 0) != 4096) die("preadv2 4k\n", 25);
+    for (size_t i = 0; i < sizeof(rbuf); i++) {
+        if (rbuf[i] != wbuf[i]) die("preadv2 mismatch\n", 26);
+    }
+    uint8_t t_out[4] = { 0 };
+    struct k_iovec riv4 = { t_out, 4 };
+    if (sc6(SYS_preadv2, rw_fd, (long)&riv4, 1, 4096, 0, 0) != 4 ||
+        t_out[0] != 0x11 || t_out[3] != 0x44) die("preadv2 tail\n", 27);
+
+    /* 5. T17: epoll_ctl BKL-free -EPERM + EFAULT/EBADF/O_PATH/pipe semantics. */
+    long epfd = sc6(SYS_epoll_create1, 0, 0, 0, 0, 0, 0);
+    if (epfd < 0) die("epoll_create1\n", 28);
+    struct k_epoll_event ev = { EPOLLIN, 0, 0x1234 };
+    if (sc6(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, rw_fd, (long)&ev, 0, 0) != -EPERM) {
+        die("epoll rw reg eperm\n", 29);
+    }
+    /* Invalid event pointer MUST return -EFAULT before -EPERM. */
+    if (sc6(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, rw_fd, guard, 0, 0) != -EFAULT) {
+        die("epoll efault prec\n", 30);
+    }
+    /* Bad epfd MUST return -EBADF. */
+    if (sc6(SYS_epoll_ctl, 999, EPOLL_CTL_ADD, rw_fd, (long)&ev, 0, 0) != -EBADF) {
+        die("epoll bad epfd\n", 31);
+    }
+    long opath_fd = sc6(SYS_openat, AT_FDCWD, (long)"/tmp_p9/db.bin", O_PATH, 0, 0, 0);
+    if (opath_fd < 0) die("open opath\n", 32);
+    if (sc6(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, opath_fd, (long)&ev, 0, 0) != -EBADF) {
+        die("epoll opath ebadf\n", 33);
+    }
+    sc6(SYS_close, opath_fd, 0, 0, 0, 0, 0);
+
+    int pfds[2] = { -1, -1 };
+    if (sc6(SYS_pipe2, (long)pfds, 0, 0, 0, 0, 0) != 0) die("pipe2\n", 34);
+    if (sc6(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, pfds[0], (long)&ev, 0, 0) != 0) die("epoll pipe add\n", 35);
+    uint8_t ping = 0x77;
+    if (sc6(SYS_write, pfds[1], (long)&ping, 1, 0, 0, 0) != 1) die("pipe write\n", 36);
+    struct k_epoll_event out_ev = { 0, 0, 0 };
+    if (sc6(SYS_epoll_pwait, epfd, (long)&out_ev, 1, 0, 0, 8) != 1 || out_ev.data != 0x1234) {
+        die("epoll_pwait\n", 37);
+    }
+    sc6(SYS_epoll_ctl, epfd, EPOLL_CTL_DEL, pfds[0], 0, 0, 0);
+    sc6(SYS_close, pfds[0], 0, 0, 0, 0, 0);
+    sc6(SYS_close, pfds[1], 0, 0, 0, 0, 0);
+
+    /* 6. T18: open/read 160 distinct clean files (> old 128 cap) across 2 passes + dup aliased F_SETFL. */
+    long ro0 = sc6(SYS_openat, AT_FDCWD, (long)"/ro/f000", O_RDONLY, 0, 0, 0);
+    if (ro0 < 0) die("open ro0\n", 38);
+    long dup0 = sc6(SYS_dup, ro0, 0, 0, 0, 0, 0);
+    if (dup0 < 0) die("dup ro0\n", 39);
+    if (sc6(SYS_fcntl, dup0, F_SETFL, O_NONBLOCK | O_NOATIME, 0, 0, 0) != 0) die("dup setfl\n", 40);
+    long fl0 = sc6(SYS_fcntl, ro0, F_GETFL, 0, 0, 0, 0);
+    if ((fl0 & (O_NONBLOCK | O_NOATIME)) != (O_NONBLOCK | O_NOATIME)) die("dup fl vis\n", 41);
+    sc6(SYS_close, dup0, 0, 0, 0, 0, 0);
+
+    /* 7. T17 MT CLONE_FILES stress: 4 threads concurrently open/setfl/epoll/fstat/read/close. */
+    volatile uint32_t done = 0;
+    volatile int fail_code = 0;
+    struct WorkerArg wargs[4];
+    for (int t = 0; t < 4; t++) {
+        long stk = sc6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (stk < 0) die("mmap stack\n", 42);
+        wargs[t].id = t;
+        wargs[t].epfd = (int)epfd;
+        wargs[t].shared_ro_fd = (int)ro0;
+        wargs[t].done = &done;
+        wargs[t].fail_code = &fail_code;
+        uint64_t cflags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+        if (spawn_thread(cflags, (void *)(uintptr_t)(stk + 65536), mt_worker, &wargs[t]) < 0) {
+            die("spawn_thread\n", 43);
+        }
+    }
+    while (__atomic_load_n(&done, __ATOMIC_ACQUIRE) < 4u) {
+        uint32_t cur = __atomic_load_n(&done, __ATOMIC_ACQUIRE);
+        if (cur < 4u) sc6(SYS_futex, (long)&done, FUTEX_WAIT, (long)cur, 0, 0, 0);
+    }
+    if (fail_code != 0) die("mt worker failed\n", fail_code);
+
+    /* Cleanup temp files via inline-path unlinkat. */
+    sc6(SYS_close, ro0, 0, 0, 0, 0, 0);
+    sc6(SYS_close, rw_fd, 0, 0, 0, 0, 0);
+    sc6(SYS_close, epfd, 0, 0, 0, 0, 0);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/tmp_p9/db.bin", 0, 0, 0, 0) != 0) die("unlink file\n", 44);
+    if (sc6(SYS_unlinkat, AT_FDCWD, (long)"/tmp_p9", AT_REMOVEDIR, 0, 0, 0) != 0) die("rmdir\n", 45);
+
+    const char ok[] = "phase9 ok\n";
+    sc6(SYS_write, 1, (long)ok, sizeof(ok) - 1, 0, 0, 0);
+    sc6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    let st = Command::new(&cc)
+        .args([
+            "-nostdlib",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-mno-outline-atomics",
+            "-static",
+            "-no-pie",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wl,--build-id=none",
+            "-o",
+        ])
+        .arg(&guest_bin_path)
+        .arg(&guest_src_path)
+        .status()
+        .expect("compile phase9 guest");
+    assert!(st.success(), "compiling phase9 guest failed");
+
+    create_empty_rootfs_tar(&rootfs_dir, &tar_path);
+    let _ = std::fs::remove_dir_all(&store_dir);
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    let bin_bytes = std::fs::read(&guest_bin_path).unwrap();
+    appine_kernel::write_file(&store_dir, "/p9_guest", &bin_bytes, 0o755, true, 0, 0).unwrap();
+    for idx in 0..160u32 {
+        let mut data = [0u8; 16];
+        data[0] = (idx & 0xff) as u8;
+        data[15] = ((idx ^ 0x5a) & 0xff) as u8;
+        let path = format!("/ro/f{idx:03}");
+        appine_kernel::write_file(&store_dir, &path, &data, 0o644, true, 0, 0).unwrap();
+    }
+
+    for (label, fast_svc) in [("fast_svc=1", "1"), ("fast_svc=0", "0")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .env("APPINE_NATIVE_EXEC", "1")
+            .env("APPINE_NATIVE_FAST_SVC", fast_svc)
+            .args(["--tier", "3", "--native-guest"])
+            .arg(&helper_path)
+            .args(["--rootfs"])
+            .arg(&store_dir)
+            .arg("/p9_guest")
+            .output()
+            .expect("run p9_guest");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label}: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "phase9 ok\n", "{label}");
+        assert!(
+            !stderr(&out).contains("appine: internal error"),
+            "{label}: stderr={}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");

@@ -1310,6 +1310,10 @@ pub struct FdTable {
     meta_epoch: Arc<AtomicU64>,
     /// Single-slot delta `(new_epoch, fd, meta)` so `Fast::refresh` updates `fd_metas` in O(1).
     meta_last_delta: Option<(u64, usize, Option<FastFdMeta>)>,
+    /// Shared read-mostly fast-fd view, lazily enabled when `CLONE_FILES` shares this table
+    /// across multiple threads so BKL-free readers (`read`/`pread64`/`fstat`/`fcntl`/`epoll_ctl`)
+    /// stay BKL-free even while sibling threads mutate other fds (zero cost when single-threaded).
+    shared_fast: Option<Arc<std::sync::RwLock<SharedFastFds>>>,
     slots: Vec<Option<Slot>>,
     /// Logical table capacity (`fdt->max_fds`): starts at 64 and grows in powers of two, capped
     /// at the kernel's `nr_open` rounded up to 64 when expanding. Closing a file clears its slot
@@ -1334,6 +1338,7 @@ impl Default for FdTable {
             ro_reg_last_delta: None,
             meta_epoch: Arc::default(),
             meta_last_delta: None,
+            shared_fast: None,
             slots: Vec::new(),
             capacity: MIN_CAPACITY,
             reserved: Vec::new(),
@@ -1376,6 +1381,55 @@ fn is_fast_fd(file: &FileRef) -> bool {
 pub(crate) struct FastFdMeta {
     pub flags: u32,
     pub cloexec: bool,
+    /// True when `epoll_ctl` on this open file description always fails with `EPERM` (non-`O_PATH`
+    /// regular file, directory, FUSE snapshot, or non-pollable null/zero/full/loop device).
+    pub epoll_eperm: bool,
+}
+
+pub(crate) struct SharedFastFds {
+    pub metas: Vec<Option<FastFdMeta>>,
+    pub ro_regs: Vec<Option<FastRoReg>>,
+    /// Global `open_fl_epoch` when `metas` was last synced for aliased `OpenFile` flag edits.
+    pub open_fl_epoch: u64,
+    /// Global `ro_fl_epoch` when `ro_regs` was last synced for aliased `O_NOATIME`/`O_ASYNC` edits.
+    pub ro_fl_epoch: u64,
+}
+
+fn is_epoll_eperm_open(file: &OpenFile) -> bool {
+    if file.flags & oflags::O_PATH != 0 {
+        return false;
+    }
+    matches!(
+        file.kind,
+        FileKind::Regular { .. }
+            | FileKind::FsContext(_)
+            | FileKind::FuseSnapshot(_)
+            | FileKind::Directory { .. }
+            | FileKind::Device {
+                dev: crate::vfs::dev::Device::Null
+                    | crate::vfs::dev::Device::Zero
+                    | crate::vfs::dev::Device::Full
+                    | crate::vfs::dev::Device::Loop
+                    | crate::vfs::dev::Device::LoopControl,
+                ..
+            }
+    )
+}
+
+fn fast_fd_meta_of(file: &OpenFile, cloexec: bool) -> FastFdMeta {
+    FastFdMeta {
+        flags: file.flags,
+        cloexec,
+        epoll_eperm: is_epoll_eperm_open(file),
+    }
+}
+
+fn drop_fast_ro_reg_deferred(reg: Option<FastRoReg>) {
+    if let Some(FastRoReg::Store { io: Some(io), .. }) = reg
+        && let Some(raw) = Arc::into_inner(io.file)
+    {
+        defer_file_close(raw);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1553,6 +1607,139 @@ impl FdTable {
         self.meta_last_delta
     }
 
+    pub(crate) fn shared_fast(&self) -> Option<&Arc<std::sync::RwLock<SharedFastFds>>> {
+        self.shared_fast.as_ref()
+    }
+
+    /// Lazily activates the shared `RwLock` fast-fd view when this `FdTable` becomes shared across
+    /// threads (`CLONE_FILES`). Single-threaded tables keep `shared_fast == None` at zero cost.
+    pub(crate) fn ensure_shared_fast(&mut self, open_fl_epoch: u64, ro_fl_epoch: u64) {
+        if self.shared_fast.is_some() {
+            return;
+        }
+        let mut state = SharedFastFds {
+            metas: Vec::new(),
+            ro_regs: Vec::new(),
+            open_fl_epoch,
+            ro_fl_epoch,
+        };
+        self.fill_fast_fd_metas(&mut state.metas);
+        self.fill_fast_ro_regs(&mut state.ro_regs);
+        self.shared_fast = Some(Arc::new(std::sync::RwLock::new(state)));
+    }
+
+    /// Refreshes `shared_fast` after an aliased `OpenFile::flags` change bumped global
+    /// `open_fl_epoch` or `ro_fl_epoch`. Called under the BKL.
+    pub(crate) fn sync_shared_fast_fl(&self, open_fl_epoch: u64, ro_fl_epoch: u64) {
+        let Some(sf) = self.shared_fast.as_ref() else {
+            return;
+        };
+        let (need_meta, need_ro) = {
+            let g = sf.read().unwrap_or_else(|e| e.into_inner());
+            (
+                g.open_fl_epoch != open_fl_epoch,
+                g.ro_fl_epoch != ro_fl_epoch,
+            )
+        };
+        if !need_meta && !need_ro {
+            return;
+        }
+        let mut old_ro = Vec::new();
+        {
+            let mut g = sf.write().unwrap_or_else(|e| e.into_inner());
+            if g.open_fl_epoch != open_fl_epoch {
+                self.fill_fast_fd_metas(&mut g.metas);
+                g.open_fl_epoch = open_fl_epoch;
+            }
+            if g.ro_fl_epoch != ro_fl_epoch {
+                std::mem::swap(&mut old_ro, &mut g.ro_regs);
+                self.fill_fast_ro_regs(&mut g.ro_regs);
+                g.ro_fl_epoch = ro_fl_epoch;
+            }
+        }
+        for reg in old_ro {
+            drop_fast_ro_reg_deferred(reg);
+        }
+    }
+
+    /// True when `file` (a single local clone obtained from `self.get(fd)`) is not aliased by any
+    /// other descriptor slot in this table or any other process's table (`Rc::strong_count == 2`).
+    pub(crate) fn is_sole_owner(&self, fd: i32, file: &FileRef) -> bool {
+        usize::try_from(fd)
+            .ok()
+            .and_then(|i| self.slots.get(i))
+            .and_then(Option::as_ref)
+            .is_some_and(|s| Rc::ptr_eq(&s.file, file) && Rc::strong_count(file) == 2)
+    }
+
+    fn sync_shared_fast_slot(
+        &self,
+        i: usize,
+        meta: Option<FastFdMeta>,
+        ro_update: Option<Option<FastRoReg>>,
+    ) {
+        let Some(sf) = self.shared_fast.as_ref() else {
+            return;
+        };
+        if i >= FAST_PIPE_MAX_FD {
+            return;
+        }
+        let prev_ro = {
+            let mut g = sf.write().unwrap_or_else(|e| e.into_inner());
+            if meta.is_some() && g.metas.len() <= i {
+                g.metas.resize(i + 1, None);
+            }
+            if i < g.metas.len() {
+                g.metas[i] = meta;
+            }
+            match ro_update {
+                Some(new_ro) => {
+                    if new_ro.is_some() && g.ro_regs.len() <= i {
+                        g.ro_regs.resize(i + 1, None);
+                    }
+                    if i < g.ro_regs.len() {
+                        std::mem::replace(&mut g.ro_regs[i], new_ro)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        drop_fast_ro_reg_deferred(prev_ro);
+    }
+
+    /// Records an in-place `OpenFile::flags` change on a non-aliased descriptor in O(1) without
+    /// bumping the kernel-wide `open_fl_epoch` (and touching `ro_reg_epoch` only when `ro_changed`).
+    pub(crate) fn note_fd_flags_changed(&mut self, fd: i32, flags: u32, ro_changed: bool) {
+        let Ok(i) = usize::try_from(fd) else {
+            return;
+        };
+        let Some(slot) = self.slots.get(i).and_then(Option::as_ref) else {
+            return;
+        };
+        let (meta, new_ro_entry, has_ro) = {
+            let f = slot.file.borrow();
+            let meta = FastFdMeta {
+                flags,
+                cloexec: slot.cloexec,
+                epoll_eperm: is_epoll_eperm_open(&f),
+            };
+            let has_ro = is_fast_ro_reg_open(&f);
+            let new_ro_entry = if ro_changed && has_ro && i < FAST_PIPE_MAX_FD {
+                fast_ro_reg_entry(&f)
+            } else {
+                None
+            };
+            (meta, new_ro_entry, has_ro)
+        };
+        self.note_meta_fd_delta(i, Some(meta));
+        if ro_changed {
+            self.note_ro_reg_fd_delta(i, has_ro);
+        }
+        self.sync_shared_fast_slot(i, Some(meta), ro_changed.then_some(new_ro_entry));
+    }
+
     fn invalidate_pipe_fds(&self, changed: bool) {
         if changed {
             self.pipe_epoch.fetch_add(1, Ordering::Release);
@@ -1600,10 +1787,7 @@ impl FdTable {
         for (fd, slot) in self.slots.iter().take(FAST_PIPE_MAX_FD).enumerate() {
             if let Some(slot) = slot {
                 out.resize_with(fd + 1, || None);
-                out[fd] = Some(FastFdMeta {
-                    flags: slot.file.borrow().flags,
-                    cloexec: slot.cloexec,
-                });
+                out[fd] = Some(fast_fd_meta_of(&slot.file.borrow(), slot.cloexec));
             }
         }
     }
@@ -1807,20 +1991,26 @@ impl FdTable {
                     .as_ref()
                     .is_some_and(|old| is_fast_fd(&old.file)),
         );
-        let (new_ro, new_flags) = {
+        let (new_ro, new_meta, new_ro_entry) = {
             let f = slot.file.borrow();
-            (is_fast_ro_reg_open(&f), f.flags)
+            let ro = is_fast_ro_reg_open(&f);
+            let meta = fast_fd_meta_of(&f, slot.cloexec);
+            let ro_entry = if self.shared_fast.is_some() && ro && i < FAST_PIPE_MAX_FD {
+                fast_ro_reg_entry(&f)
+            } else {
+                None
+            };
+            (ro, meta, ro_entry)
         };
         let old_ro = self.slots[i]
             .as_ref()
             .is_some_and(|old| is_fast_ro_reg(&old.file));
         self.note_ro_reg_fd_delta(i, new_ro || old_ro);
-        self.note_meta_fd_delta(
+        self.note_meta_fd_delta(i, Some(new_meta));
+        self.sync_shared_fast_slot(
             i,
-            Some(FastFdMeta {
-                flags: new_flags,
-                cloexec: slot.cloexec,
-            }),
+            Some(new_meta),
+            (new_ro || old_ro).then_some(new_ro_entry),
         );
         let old = self.slots[i].replace(slot).map(|old| old.file);
         if i == self.next_fd {
@@ -1855,7 +2045,7 @@ impl FdTable {
     /// Sets the close-on-exec flag.
     pub fn set_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), Errno> {
         let i = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
-        let flags = {
+        let meta = {
             let slot = self
                 .slots
                 .get_mut(i)
@@ -1865,9 +2055,10 @@ impl FdTable {
                 return Ok(());
             }
             slot.cloexec = cloexec;
-            slot.file.borrow().flags
+            fast_fd_meta_of(&slot.file.borrow(), cloexec)
         };
-        self.note_meta_fd_delta(i, Some(FastFdMeta { flags, cloexec }));
+        self.note_meta_fd_delta(i, Some(meta));
+        self.sync_shared_fast_slot(i, Some(meta), None);
         Ok(())
     }
 
@@ -1877,9 +2068,11 @@ impl FdTable {
         let slot = self.slots.get_mut(i).ok_or(Errno::EBADF)?;
         let file = slot.take().ok_or(Errno::EBADF)?.file;
         self.next_fd = self.next_fd.min(i);
+        let was_ro = is_fast_ro_reg(&file);
         self.invalidate_pipe_fds(is_fast_fd(&file));
-        self.note_ro_reg_fd_delta(i, is_fast_ro_reg(&file));
+        self.note_ro_reg_fd_delta(i, was_ro);
         self.note_meta_fd_delta(i, None);
+        self.sync_shared_fast_slot(i, None, was_ro.then_some(None));
         Ok(file)
     }
 
@@ -1893,9 +2086,11 @@ impl FdTable {
             }
         }
         if !closed.is_empty() {
+            let ro_changed = closed.iter().any(is_fast_ro_reg);
             self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
-            self.invalidate_ro_reg_fds(closed.iter().any(is_fast_ro_reg));
+            self.invalidate_ro_reg_fds(ro_changed);
             self.invalidate_meta_fds();
+            self.rebuild_shared_fast(true, ro_changed);
         }
         closed
     }
@@ -1921,12 +2116,35 @@ impl FdTable {
                 None => {}
             }
         }
+        let ro_changed = closed.iter().any(is_fast_ro_reg);
+        let meta_changed = !closed.is_empty() || cloexec_changed;
         self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
-        self.invalidate_ro_reg_fds(closed.iter().any(is_fast_ro_reg));
-        if !closed.is_empty() || cloexec_changed {
+        self.invalidate_ro_reg_fds(ro_changed);
+        if meta_changed {
             self.invalidate_meta_fds();
+            self.rebuild_shared_fast(true, ro_changed);
         }
         closed
+    }
+
+    fn rebuild_shared_fast(&self, metas: bool, ro_regs: bool) {
+        let Some(sf) = self.shared_fast.as_ref() else {
+            return;
+        };
+        let mut old_ro = Vec::new();
+        {
+            let mut g = sf.write().unwrap_or_else(|e| e.into_inner());
+            if metas {
+                self.fill_fast_fd_metas(&mut g.metas);
+            }
+            if ro_regs {
+                std::mem::swap(&mut old_ro, &mut g.ro_regs);
+                self.fill_fast_ro_regs(&mut g.ro_regs);
+            }
+        }
+        for reg in old_ro {
+            drop_fast_ro_reg_deferred(reg);
+        }
     }
 
     /// Linux's dup_fd sizes the copy from the highest open bitmap bit. Reservations count
@@ -1951,6 +2169,7 @@ impl FdTable {
             ro_reg_last_delta: None,
             meta_epoch: Arc::default(),
             meta_last_delta: None,
+            shared_fast: None,
             slots: self.slots[..len].to_vec(),
             capacity: capacity_for(len, nr_open),
             reserved: Vec::new(),

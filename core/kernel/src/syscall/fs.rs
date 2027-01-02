@@ -2363,6 +2363,28 @@ pub(super) fn memfd_create(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult 
         .map(|fd| fd as u64)
 }
 
+/// Propagates an `OpenFile::flags` edit (`F_SETFL`, `FIONBIO`, `FIOASYNC`, `mq_getsetattr`) to
+/// BKL-free `Fast` snapshots without triggering kernel-wide `open_fl_epoch` invalidation storms
+/// when the open file description is not aliased by any other descriptor or process.
+pub(super) fn note_open_fl_changed(
+    cx: &mut Cx<'_>,
+    fd: i32,
+    file: &FileRef,
+    old_flags: u32,
+    next_flags: u32,
+) {
+    let ro_changed = (old_flags ^ next_flags) & (oflags::O_NOATIME | oflags::O_ASYNC) != 0;
+    if cx.fds().is_sole_owner(fd, file) {
+        cx.fds_mut()
+            .note_fd_flags_changed(fd, next_flags, ro_changed);
+    } else {
+        cx.kr().open_fl_changed();
+        if ro_changed {
+            cx.kr().ro_fl_changed();
+        }
+    }
+}
+
 pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
     let file = cx.fds().get(fd)?;
     // Linux check_fcntl_cmd permits these commands on O_PATH descriptors.
@@ -2404,7 +2426,7 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
             .map(|()| 0),
         F_GETFL => Ok(file.borrow().flags as u64),
         F_SETFL => {
-            let async_on = {
+            let (flag_change, async_on) = {
                 let mut f = file.borrow_mut();
                 if (arg as u32 ^ f.flags) & oflags::O_APPEND != 0 {
                     reject_flags(file_inode_flags(cx, &f)?, inode_flags::APPEND)?;
@@ -2419,15 +2441,21 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
                         return Err(Errno::EPERM);
                     }
                 }
+                let old_flags = f.flags;
                 let next_flags =
-                    (f.flags & !oflags::SETFL_MASK) | (arg as u32 & oflags::SETFL_MASK);
-                if next_flags != f.flags {
+                    (old_flags & !oflags::SETFL_MASK) | (arg as u32 & oflags::SETFL_MASK);
+                let changed = if next_flags != old_flags {
                     f.flags = next_flags;
                     f.sync_fast_flags();
-                    cx.kr().open_fl_changed();
-                }
-                f.flags & oflags::O_ASYNC != 0
+                    Some((old_flags, next_flags))
+                } else {
+                    None
+                };
+                (changed, f.flags & oflags::O_ASYNC != 0)
             };
+            if let Some((old_flags, next_flags)) = flag_change {
+                note_open_fl_changed(cx, fd, &file, old_flags, next_flags);
+            }
             if async_on {
                 super::poll::register_fasync(cx, &file, fd);
             }
@@ -2928,30 +2956,44 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         }
         FIONBIO => {
             let on = u32::from_le_bytes(get(cx, arg)?) != 0;
-            let mut f = file.borrow_mut();
-            let next_flags =
-                (f.flags & !oflags::O_NONBLOCK) | if on { oflags::O_NONBLOCK } else { 0 };
-            if next_flags != f.flags {
-                f.flags = next_flags;
-                f.sync_fast_flags();
-                cx.kr().open_fl_changed();
+            let flag_change = {
+                let mut f = file.borrow_mut();
+                let old_flags = f.flags;
+                let next_flags =
+                    (old_flags & !oflags::O_NONBLOCK) | if on { oflags::O_NONBLOCK } else { 0 };
+                if next_flags != old_flags {
+                    f.flags = next_flags;
+                    f.sync_fast_flags();
+                    Some((old_flags, next_flags))
+                } else {
+                    None
+                }
+            };
+            if let Some((old_flags, next_flags)) = flag_change {
+                note_open_fl_changed(cx, fd, &file, old_flags, next_flags);
             }
             return Ok(0);
         }
         FIOASYNC => {
             let on = u32::from_le_bytes(get(cx, arg)?) != 0;
-            let was = {
+            let (was, flag_change) = {
                 let mut f = file.borrow_mut();
-                let was = f.flags & oflags::O_ASYNC != 0;
+                let old_flags = f.flags;
+                let was = old_flags & oflags::O_ASYNC != 0;
                 let next_flags =
-                    (f.flags & !oflags::O_ASYNC) | if on { oflags::O_ASYNC } else { 0 };
-                if next_flags != f.flags {
+                    (old_flags & !oflags::O_ASYNC) | if on { oflags::O_ASYNC } else { 0 };
+                let changed = if next_flags != old_flags {
                     f.flags = next_flags;
                     f.sync_fast_flags();
-                    cx.kr().open_fl_changed();
-                }
-                was
+                    Some((old_flags, next_flags))
+                } else {
+                    None
+                };
+                (was, changed)
             };
+            if let Some((old_flags, next_flags)) = flag_change {
+                note_open_fl_changed(cx, fd, &file, old_flags, next_flags);
+            }
             if on && !was {
                 super::poll::register_fasync(cx, &file, fd);
             }

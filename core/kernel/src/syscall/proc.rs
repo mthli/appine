@@ -430,6 +430,8 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         cx.mm_mut().fork()?
     };
     let fds = if flags & CLONE_FILES != 0 {
+        cx.fds_mut()
+            .ensure_shared_fast(cx.shared.open_fl_epoch(), cx.shared.ro_fl_epoch());
         cx.t.fds.clone()
     } else {
         Rc::new(RefCell::new(cx.fds().clone_capped(cx.kr().nr_open)))
